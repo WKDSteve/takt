@@ -7,30 +7,76 @@
 # macOS laeuft mit, obwohl es kein Testgeraet gibt. Ein gruener Build ist keine
 # Zusage, dass es dort gut laeuft — aber ein roter Build ist der Beweis, dass
 # es das nicht tut.
+#
+# The jobs run side by side on GitHub's runners after the job plan (appkit ci-kit/plan; plan
+# ALL/ci-der-app-familie-vorlage-und-optimierung of the tasks-vault): `testing ci reuse` of testing.nvim decides per
+# job whether an earlier push run of this workflow had it green for an ancestor with its paths unchanged since; such a
+# job is skipped (shown as "reuse" in the summary of plan, and as skipped in the run, never silently green). The paths
+# of every job are named once, in .github/ci-plan.txt: a change of the player alone does not build FFmpeg's crates
+# again. A job over several systems or crates is a job in parts (`test (1/3)`): the part names the system or the crate
+# (the maps below), because plan finds a job of an earlier run by its name. A run by hand with `full` takes nothing over.
 name: CI
 
 on:
   push:
-    branches: [main]
+    # A branch ci/<name> runs the same CI before its commits land on main; the rolling build reads only main.
+    branches: [main, "ci/**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: "run every job, take nothing over from earlier runs"
+        type: boolean
+        default: false
 
 # No job writes to the repository: the token of a run may read it and nothing else.
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # On main a run that started is finished, so that busy days still give green runs (and rolling builds); GitHub keeps
+  # one newer run waiting and drops the older waiting ones, and the newer run takes over what the finished ones had
+  # green (plan). Other refs cancel the run they replace; its jobs that were green before the cancel count too.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  # Which jobs this run needs (appkit ci-kit/plan): the paths of every job are in .github/ci-plan.txt. In doubt (API or
+  # git error, job never seen, `full`) a job runs: the plan never fails the run for a failed query.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the job results of earlier runs
+      contents: read # the commits they ran on
+    outputs:
+      results: ${{ steps.plan.outputs.results }}
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
+        with:
+          persist-credentials: false
+      - id: plan
+        uses: WKDSteve/appkit/ci-kit/plan@552ff9b50a45b80f3428eb0efb836ae7a3546a59 # v0.88.0
+        with:
+          full: ${{ inputs.full }}
+          token: ${{ github.token }}
+
+  # Part 1 Linux, 2 Windows, 3 macOS.
   test:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).test != 'reuse' }}
+    name: test (${{ matrix.part }}/3)
+    runs-on: ${{ fromJSON('{"1":"ubuntu-latest","2":"windows-latest","3":"macos-latest"}')[format('{0}', matrix.part)] }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        part: ${{ fromJSON(needs.plan.outputs.parts).test }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       # The branch `stable` of the action at its commit of that day; the toolchain is an input then.
@@ -51,9 +97,9 @@ jobs:
         run: cargo test --workspace --all-features 2>&1 | tee test.log
       # Ignored tests are no evidence (TST-16): their number and reasons go into the summary of the run.
       - name: SKIPs in die Zusammenfassung
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
-        run: python3 scripts/ci-skip-summary.py test.log --title "Tests ${{ matrix.os }}"
+        run: python3 scripts/ci-skip-summary.py test.log --title "Tests ${{ runner.os }}"
       # takt-gpu on an adapter: the shader against the reference pictures, four layers, and the import of a texture
       # another device wrote (D3D11, shared) against the upload of its planes. The runners have no GPU; on Windows the
       # software adapter of DX12 (WARP) renders it. Linux and macOS keep these tests ignored.
@@ -96,24 +142,34 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
 
   text:
-    name: Keine Steuerzeichen in Textdateien
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).text != 'reuse' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
+      # The shape of this workflow (appkit ci-kit/check, from the pinned kit): every action on a commit, the kit on one,
+      # plan first and read by every job, every job of .github/ci-plan.txt present, no always().
+      - uses: WKDSteve/appkit/ci-kit/check@552ff9b50a45b80f3428eb0efb836ae7a3546a59 # v0.88.0
       - name: Steuerzeichen-Guard (NREL-14)
+        if: ${{ !cancelled() }}
         run: python3 scripts/check-control-chars.py
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
+        if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py
       # scripts/uninstall-entry.ps1 is the file of appkit's release kit at the commit the workflows pin it to (copy of
       # appkit's tools/check-release-kit-copy.py).
       - name: uninstall-entry.ps1 ist die Datei des gepinnten release-kit
+        if: ${{ !cancelled() }}
         run: python3 scripts/check-release-kit-copy.py
 
   # libmpv from the distribution (a GPL build, accepted for zone 2 on 2026-10-31): the link smoke test runs for
   # real here; without it the test says SKIP. FFmpeg of Ubuntu is a GPL build and stays out (build_is_lgpl).
   libmpv-linux:
-    name: libmpv gelinkt (Ubuntu, apt)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results)['libmpv-linux'] != 'reuse' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
         with:
@@ -148,7 +204,7 @@ jobs:
           grep -q "test mpv::backend::tests::a_core_for_files_fetches_nothing_from_the_network ... ok" test.log
           grep -q "test session::tests::a_file_swaps_the_clock_and_the_test_picture_swaps_it_back ... ok" test.log
       - name: SKIPs in die Zusammenfassung
-        if: always()
+        if: ${{ !cancelled() }}
         run: python3 scripts/ci-skip-summary.py test.log --title "libmpv (Ubuntu)"
 
   # libmpv on Windows: the very build the measurements in docs/reviews/phase-0.md were made with (docs/BUILD.md,
@@ -163,8 +219,10 @@ jobs:
   # and the two backends are swapped while a file plays. Without the FFmpeg archive those tests do not exist; the
   # job says SKIP for them then and stays what it was.
   libmpv-windows:
-    name: libmpv gelinkt (Windows, Archiv gepinnt)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results)['libmpv-windows'] != 'reuse' }}
     runs-on: windows-latest
+    timeout-minutes: 60
     env:
       MPV_TAG: "20261111"
       MPV_ARCHIVE: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
@@ -239,7 +297,7 @@ jobs:
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "TAKT_LIBMPV_DIR=$dir"
           # The DLL is found through PATH when the tests start.
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $dir
-      # The cache of the job "takt-demux und takt-decode mit FFmpeg 9.0" for Windows: the same file under the same key.
+      # The cache of the job ffmpeg for Windows: the same file under the same key.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, resolved 2026-11-14
         if: steps.archive.outputs.available == 'true'
         with:
@@ -320,7 +378,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: SKIPs in die Zusammenfassung
-        if: always() && steps.archive.outputs.available == 'true'
+        if: ${{ !cancelled() && steps.archive.outputs.available == 'true' }}
         shell: bash
         run: python scripts/ci-skip-summary.py test.log --title "libmpv (Windows)"
 
@@ -331,21 +389,21 @@ jobs:
   # FFmpeg 9.0 from BtbN/FFmpeg-Builds (docs/BUILD.md), a monthly release their publisher keeps, taken only with
   # the SHA-256 below. Should an archive be gone, the job says SKIP in a warning and in the summary and counts as
   # no evidence (TST-16); then pin a newer one here and in docs/BUILD.md. A file with another hash fails the job.
+  # Part 1 Linux, 2 Windows.
   ffmpeg:
-    name: takt-demux und takt-decode mit FFmpeg 9.0 (${{ matrix.os }}, Archiv gepinnt)
-    runs-on: ${{ matrix.os }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).ffmpeg != 'reuse' }}
+    name: ffmpeg (${{ matrix.part }}/2)
+    runs-on: ${{ fromJSON('{"1":"ubuntu-latest","2":"windows-latest"}')[format('{0}', matrix.part)] }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            archive: ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-lgpl-shared-9.0.tar.xz
-            sha256: 5a58e2dffad4835ee3418939f2676d6898489f8e047299f5f62ee0da3f8dd5dc
-          - os: windows-latest
-            archive: ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip
-            sha256: e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0
+        part: ${{ fromJSON(needs.plan.outputs.parts).ffmpeg }}
     env:
       FFMPEG_TAG: autobuild-2026-10-31-12-59
+      ARCHIVE: ${{ fromJSON('{"1":"ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-lgpl-shared-9.0.tar.xz","2":"ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip"}')[format('{0}', matrix.part)] }}
+      SHA256: ${{ fromJSON('{"1":"5a58e2dffad4835ee3418939f2676d6898489f8e047299f5f62ee0da3f8dd5dc","2":"e907b01fa4783913151237e37df2a10fa97d99a1598a021bf59d4ae62ffed4c0"}')[format('{0}', matrix.part)] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
         # The tests load a library that is not ours: the token of the run does not stay in the checkout.
@@ -359,13 +417,10 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, resolved 2026-11-14
         with:
           path: ffmpeg-archive
-          key: ffmpeg-${{ matrix.sha256 }}
+          key: ffmpeg-${{ env.SHA256 }}
       - name: Archiv holen und gegen den SHA-256 pruefen
         id: archive
         shell: bash
-        env:
-          ARCHIVE: ${{ matrix.archive }}
-          SHA256: ${{ matrix.sha256 }}
         run: |
           file=ffmpeg-archive
           if [ ! -f "$file" ]; then
@@ -373,10 +428,10 @@ jobs:
             status=$(curl -sSL --retry 3 --retry-delay 5 -o "$file" -w '%{http_code}' "$url")
             if [ "$status" = 404 ]; then
               rm -f "$file"
-              why="$ARCHIVE is gone from its publisher (HTTP 404): nothing of takt-demux and takt-decode was built or tested with FFmpeg on ${{ matrix.os }}. Pin a newer archive in ci.yml and docs/BUILD.md."
-              echo "::warning title=SKIP takt-demux und takt-decode mit FFmpeg (${{ matrix.os }})::$why"
+              why="$ARCHIVE is gone from its publisher (HTTP 404): nothing of takt-demux and takt-decode was built or tested with FFmpeg on $RUNNER_OS. Pin a newer archive in ci.yml and docs/BUILD.md."
+              echo "::warning title=SKIP takt-demux und takt-decode mit FFmpeg ($RUNNER_OS)::$why"
               {
-                echo "### takt-demux und takt-decode mit FFmpeg (${{ matrix.os }}): SKIP"
+                echo "### takt-demux und takt-decode mit FFmpeg ($RUNNER_OS): SKIP"
                 echo
                 echo "$why"
               } >> "$GITHUB_STEP_SUMMARY"
@@ -400,8 +455,6 @@ jobs:
       - name: Entpacken und FFMPEG_DIR setzen (Rezept aus BUILD.md)
         if: steps.archive.outputs.available == 'true'
         shell: bash
-        env:
-          ARCHIVE: ${{ matrix.archive }}
         run: |
           # Under Windows the path gets forward slashes (D:/a/_temp): bash and Rust both take that.
           if [ "$RUNNER_OS" = Windows ]; then
@@ -447,26 +500,34 @@ jobs:
           grep -q "test with_ffmpeg::the_backend_plays_every_picture_of_a_file_on_a_clock_that_does_not_drop ... ok" test.log
           grep -q "test with_ffmpeg::the_ffmpeg_of_the_helper_is_an_lgpl_build_with_dav1d ... ok" test.log
       - name: SKIPs in die Zusammenfassung
-        if: always() && steps.archive.outputs.available == 'true'
+        if: ${{ !cancelled() && steps.archive.outputs.available == 'true' }}
         shell: bash
-        run: python scripts/ci-skip-summary.py test.log --title "takt-demux und takt-decode mit FFmpeg (${{ matrix.os }})"
+        run: python scripts/ci-skip-summary.py test.log --title "takt-demux und takt-decode mit FFmpeg ($RUNNER_OS)"
 
   licenses:
-    name: Lizenzen und Sicherheitshinweise
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).licenses != 'reuse' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2, resolved 2026-11-12
         with:
           command: check all
 
+  # Part 1 takt-core, 2 takt-clock, 3 takt-audio, 4 takt-ipc.
   zone1:
-    name: Zone 1 baut allein und bleibt frei von Copyleft
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).zone1 != 'reuse' }}
+    name: zone1 (${{ matrix.part }}/4)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        crate: [takt-core, takt-clock, takt-audio, takt-ipc]
+        part: ${{ fromJSON(needs.plan.outputs.parts).zone1 }}
+    env:
+      CRATE: ${{ fromJSON('{"1":"takt-core","2":"takt-clock","3":"takt-audio","4":"takt-ipc"}')[format('{0}', matrix.part)] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, resolved 2026-11-12
@@ -474,16 +535,18 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, resolved 2026-11-12
       - name: Bauen ohne den Rest des Workspace
-        run: cargo build -p ${{ matrix.crate }} --locked
+        run: cargo build -p "$CRATE" --locked
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2, resolved 2026-11-12
         with:
-          manifest-path: crates/${{ matrix.crate }}/Cargo.toml
+          manifest-path: crates/${{ env.CRATE }}/Cargo.toml
           arguments: --config deny-zone1.toml
           command: check licenses
 
   msrv:
-    name: Mindest-Rust-Version
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.results).msrv != 'reuse' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: dtolnay/rust-toolchain@7dcc700092a1a8b9c17ba0e140b4e34e93000946 # 1.90.0, resolved 2026-11-12

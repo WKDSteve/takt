@@ -1,0 +1,23 @@
+# The paths every job of ci.yml reads (git pathspecs), named once: the job `plan` (appkit ci-kit/plan, format in
+# ci-kit/ci_plan.py) marks a job `reuse` when an earlier run of an ancestor had it green and none of its paths changed
+# since. ci-kit/check (job text) holds ci.yml to this file.
+visibility: public
+
+# What changes every job: the scripts of the CI, the workflows, the manifests and locks, the toolchain and the policy.
+@common = scripts,.github,.gitattributes,Cargo.toml,Cargo.lock,rust-toolchain.toml,rustfmt.toml,deny.toml
+# What takt-demux and takt-decode are built from, and the test files of the repository they read.
+@ffmpeg = crates/takt-core,crates/takt-ipc,crates/takt-clock,crates/takt-backend,crates/takt-demux,crates/takt-decode,apps/takt-player/tests/data
+
+# The workspace on Linux, Windows and macOS (parts 1, 2, 3).
+test x3 = @common,crates,apps
+# The player with libmpv; its tests compare the license state with docs/BUILD.md.
+libmpv-linux = @common,crates,apps/takt-player,docs/BUILD.md
+libmpv-windows = @common,crates,apps/takt-player,docs/BUILD.md
+# takt-demux and takt-decode with FFmpeg on Linux and Windows (parts 1, 2): a change of the player alone leaves them.
+ffmpeg x2 = @common,@ffmpeg
+licenses = @common,crates,apps
+# takt-core, takt-clock, takt-audio, takt-ipc (parts 1 to 4) alone and free of copyleft.
+zone1 x4 = @common,crates,deny-zone1.toml
+msrv = @common,crates,apps
+# No paths: text runs for every new tree (it is the cheap one, and it reads the whole tree).
+text =
