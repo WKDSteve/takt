@@ -36,8 +36,8 @@ on:
         description: A green commit of main to build again (full id); empty - the newest green commit
         required: false
 
-# `prepare` picks the newest green commit of main at the start of each run (appkit release-kit), and `latest` only
-# moves forward. Concurrency is kept per job, never for the whole workflow: a workflow-level `cancel-in-progress`
+# `prepare` picks the newest green commit of main at the start of each run (appkit release-kit), builds nothing while
+# a descendant of it is still in CI, and `latest` only moves forward. Concurrency is kept per job, never for the whole workflow: a workflow-level `cancel-in-progress`
 # would also kill a `publish` that is halfway through replacing the zip and the checksums, and the pre-release would
 # be left without a file. So a newer `build` cancels an older one (group `rolling-build-true`; a run that builds
 # nothing has `current` false and lands in a group of its own), and `publish` is never cancelled: a newer publish
@@ -55,19 +55,22 @@ defaults:
 
 jobs:
   prepare:
-    # Only a green run that came from a push to main (not a pull request).
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
+    # Every completed CI run of a push to main (not a pull request), red ones too: while a descendant of the newest green
+    # commit is still in CI, prepare builds nothing, and that descendant's run decides: it builds the descendant when it
+    # is green and the older commit it waited for when it is red (appkit release-kit/README.md).
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'push' }}
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read        # the CI runs of main: which are green, which still run
     outputs:
       current: ${{ steps.prepare.outputs.current }}
       sha: ${{ steps.prepare.outputs.sha }}
       short: ${{ steps.prepare.outputs.short }}
     steps:
       - id: prepare
-        uses: WKDSteve/appkit/release-kit/prepare@70df3786e91757f71666cfda1b254847c247c3fe # v0.75.0
+        uses: WKDSteve/appkit/release-kit/prepare@5e74b0985577e03fb9e880d2263af3329d7a080d # v0.91.0
         with:
           sha: ${{ github.event.inputs.sha }}
           channels: latest
@@ -213,7 +216,7 @@ jobs:
           if [ -f dist/takt-macos-aarch64.tar.gz ]; then count=3; else echo "no macOS archive in this run (experimental leg)"; fi
           echo "count=$count" >> "$GITHUB_OUTPUT"
       - if: ${{ steps.tip.outputs.current == 'true' }}
-        uses: WKDSteve/appkit/release-kit/publish@70df3786e91757f71666cfda1b254847c247c3fe # v0.75.0
+        uses: WKDSteve/appkit/release-kit/publish@5e74b0985577e03fb9e880d2263af3329d7a080d # v0.91.0
         with:
           token: ${{ github.token }}
           tag: latest
