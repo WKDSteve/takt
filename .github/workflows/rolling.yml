@@ -70,7 +70,7 @@ jobs:
       short: ${{ steps.prepare.outputs.short }}
     steps:
       - id: prepare
-        uses: WKDSteve/appkit/release-kit/prepare@f638a71b6b449923d7b0572d9d04c0a4737a01ff # v0.95.0
+        uses: WKDSteve/appkit/release-kit/prepare@2d7993793bfa61998f9032031f5e43cb809299ae # v0.96.0
         with:
           sha: ${{ github.event.inputs.sha }}
           channels: latest
@@ -216,7 +216,7 @@ jobs:
           if [ -f dist/takt-macos-aarch64.tar.gz ]; then count=3; else echo "no macOS archive in this run (experimental leg)"; fi
           echo "count=$count" >> "$GITHUB_OUTPUT"
       - if: ${{ steps.tip.outputs.current == 'true' }}
-        uses: WKDSteve/appkit/release-kit/publish@f638a71b6b449923d7b0572d9d04c0a4737a01ff # v0.95.0
+        uses: WKDSteve/appkit/release-kit/publish@2d7993793bfa61998f9032031f5e43cb809299ae # v0.96.0
         with:
           token: ${{ github.token }}
           tag: latest
