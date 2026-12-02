@@ -25,6 +25,7 @@
 
 mod app;
 mod audio;
+mod check_start;
 // The own pipeline against libmpv, picture by picture: only in a build that has both.
 #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
 mod compare;
@@ -90,6 +91,16 @@ fn main() -> ExitCode {
     if std::env::args().skip(1).any(|arg| arg == "--keys") {
         print!("{}", app::keys_markdown());
         return ExitCode::SUCCESS;
+    }
+    // `--check-start`: would the player start? One line `appkit-check-start/1`, no window, no
+    // sound (`check_start`). The console is attached above, as the kit's answer expects.
+    let rest: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(asked) = appkit_check_start::requested(&rest) {
+        let code = match asked {
+            Ok(()) => appkit_check_start::answer(&check_start::this()),
+            Err(why) => appkit_check_start::usage(&format!("takt-player: {why}")),
+        };
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     let args: Vec<String> = std::env::args().collect();
     // `--headless [--fps N[/D]] [--hz N[/D]] [--seconds N]`: the measuring loop without a window.

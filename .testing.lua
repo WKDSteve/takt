@@ -13,6 +13,8 @@ return {
             ["takt-test-picture"] = {
                 build = { "python", "scripts/build-sheet-app.py", "plain" },
                 run = { "target/sheets-plain/debug/takt-player.exe", "--overlay" },
+                -- `testing check-start`: the same program asked without a window (appkit-check-start/1: the GPU).
+                check_start = { exe = "target/sheets-plain/debug/takt-player.exe", args = { "--check-start" } },
                 env = { TAKT_AUDIO = "sim" },
                 window = "Takt",
             },
@@ -44,6 +46,8 @@ return {
                 build = { "python", "scripts/build-sheet-app.py", "own" },
                 prepare = { "python", "scripts/sheet-prepare.py", "film", "${temp}" },
                 run = { "target/sheets-own/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
+                -- `testing check-start`: the GPU and, with TAKT_PIPELINE=own of this env, the two helpers beside it.
+                check_start = { exe = "target/sheets-own/debug/takt-player.exe", args = { "--check-start" } },
                 env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
                 window = "Takt",
             },
