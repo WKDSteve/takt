@@ -14,7 +14,7 @@ Eine modulare Medien-Suite in Rust: ein gemeinsamer Kern aus Dekodierung, GPU-Co
 
 > **Das Bild auf der GPU (2026-11-17):** `takt-gpu` ist der Render-Code des Players als eigenes Crate, mit der Naht zum Decoder: ein `GpuFrame` ist eine Textur im VRAM (unter Windows importiert über wgpu-hal, ohne Kopie durch den Systemspeicher) oder, als Fallback, ein Frame im Systemspeicher. Ein Shader für alle Formate rechnet BT.601, BT.709 und BT.2020 um und bildet HDR (PQ, HLG) mit der Kurve aus BT.2390 auf SDR ab; ein Compositor legt mehrere Lagen übereinander. Geprüft gegen Referenzbilder und, für den Import, gegen den Kopierweg (gleiche Prüfsumme). Details: [docs/GPU.md](docs/GPU.md).
 
-**English.** Takt is a modular media suite written in Rust: one shared core for decoding, GPU compositing and audio processing, with four modes on top (player, live studio, video editor and, as a long-term goal, a DAW). It is a personal, non-commercial project in an early stage (phase 0: foundation and timing, no usable player yet). The documentation is in German on purpose; code, comments and commit messages are in English.
+**English.** Takt is a media player written in Rust that is to become a live studio, a video editor and later an audio workstation, all on one core for decoding, the picture on the GPU and the sound. Built with libmpv, the player already plays video files with sound: open them by drag and drop or from the command line, seek, switch subtitle and audio tracks, keep a playlist. Its own pipeline is under way: demuxing and decoding run in separate helper processes, and the GPU composites the picture and maps HDR to SDR. An early alpha; the documentation is in German.
 
 ## Dokumentation und Planung
 
