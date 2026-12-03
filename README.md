@@ -4,9 +4,9 @@
 
 [![wkd](https://img.shields.io/badge/wkd-family-c6ff3d)](https://wkdsteve.github.io/wkd/apps/takt/)
 
-Eine modulare Medien-Suite in Rust: ein gemeinsamer Kern aus Dekodierung, GPU-Compositing und Audio-Verarbeitung, auf dem vier Betriebsmodi aufsetzen — Player, Live-Studio, Video-Editor und, als Fernziel, eine Digital Audio Workstation.
+Ein Medienplayer in Rust, der zu einem Live-Studio, einem Video-Editor und später einer Digital Audio Workstation ausgebaut werden soll, alle auf einem gemeinsamen Kern aus Dekodierung, GPU-Compositing und Audio-Verarbeitung.
 
-*Takt* bedeutet gleichzeitig den musikalischen Takt und den Taktgeber. Die Master-Clock ist die Komponente, an der dieses Projekt technisch hängt: Alles Schwere in Takt ist ein Zeitproblem.
+*Takt* heißt hier beides: der musikalische Takt und der Taktgeber. Die Master-Clock, nach der sich Bild und Ton richten, ist der technisch zentrale Teil.
 
 > **Status (2026-11-14): Alpha, Phase 0.** Das Fundament steht: `takt-core`, `takt-clock`, `takt-backend`, `takt-audio` (wartefreier Ring, Ausgabe über `cpal`, die die Audio-Master-Uhr stellt) und `takt-player` mit einem Fenster (egui über wgpu: Play/Pause, Zeitleiste, Lautstärke, Playlist, Diagnose-Overlay; `--headless` für die Messschleife), CI grün auf Windows, Linux und macOS. In einem Build mit libmpv (`TAKT_LIBMPV_DIR`, [docs/BUILD.md](docs/BUILD.md)) spielt der Player Dateien mit Ton über das `MpvBackend`: Drag & Drop oder `takt-player film.mkv`, Sprünge, Untertitel- und Tonspur per Taste. Der Rolling-Build `latest` ist ohne libmpv gebaut und zeigt nur das Testbild; das bleibt vorerst so (entschieden am 2026-11-14: libmpv kommt nicht ins Zip, Dateien spielt der Build aus dem Checkout); die vier Wochen Alltagsnutzung vor Gate 0 haben noch nicht begonnen. Details: [docs/PHASE-0.md](docs/PHASE-0.md).
 
