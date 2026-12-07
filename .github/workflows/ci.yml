@@ -61,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
       - id: plan
-        uses: WKDSteve/appkit/ci-kit/plan@2d7993793bfa61998f9032031f5e43cb809299ae # v0.96.0
+        uses: WKDSteve/appkit/ci-kit/plan@921f792fe83a6a49fc08007baaa59f4ed6a82e3e # v0.99.0
         with:
           full: ${{ inputs.full }}
           token: ${{ github.token }}
@@ -150,7 +150,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       # The shape of this workflow (appkit ci-kit/check, from the pinned kit): every action on a commit, the kit on one,
       # plan first and read by every job, every job of .github/ci-plan.txt present, no always().
-      - uses: WKDSteve/appkit/ci-kit/check@2d7993793bfa61998f9032031f5e43cb809299ae # v0.96.0
+      - uses: WKDSteve/appkit/ci-kit/check@921f792fe83a6a49fc08007baaa59f4ed6a82e3e # v0.99.0
       - name: Steuerzeichen-Guard (NREL-14)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-control-chars.py
