@@ -52,14 +52,19 @@ fn stream(codec: &str) -> StreamInfo {
 /// The program that uses the decoder must not load FFmpeg: that is what the helper process is
 /// for. This test program links the library of `takt-decode` like any user of it, so its own file
 /// must not ask the system for libavcodec (the import of a DLL under Windows, a needed library
-/// elsewhere). In a build without FFmpeg this holds trivially; with `FFMPEG_DIR` it is the check.
+/// elsewhere; macOS names the major version in the file, `libavcodec.63.dylib`). In a build without FFmpeg this holds trivially; with `FFMPEG_DIR` it is the check.
 #[test]
 fn the_client_links_no_ffmpeg() {
     // Spelled backwards, so that this file does not contain what it looks for.
-    let needles: Vec<Vec<u8>> = ["lld.36-cedocva", "os.cedocvabil", "bilyd.cedocvabil"]
-        .iter()
-        .map(|name| name.bytes().rev().collect())
-        .collect();
+    let needles: Vec<Vec<u8>> = [
+        "lld.36-cedocva",
+        "os.cedocvabil",
+        "bilyd.cedocvabil",
+        "bilyd.36.cedocvabil",
+    ]
+    .iter()
+    .map(|name| name.bytes().rev().collect())
+    .collect();
     let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     for needle in &needles {
         assert!(
