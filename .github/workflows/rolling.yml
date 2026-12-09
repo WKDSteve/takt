@@ -11,10 +11,9 @@
 #   SHA256SUMS                the checksums of the files
 #
 # Runs on the hosted runners (takt is public and has no runner of its own, unlike pult). Windows and Linux must
-# build for the pre-release to move; macOS is built too but does not hold it back (`experimental` in the matrix:
-# there is no test device, the build is only known to compile and to answer `--keys`). Make it required once it
-# has been green for a while. The Linux and macOS archives are scripts/package-release.py, their install
-# scripts scripts/install.sh and uninstall.sh (appkit's own install.sh is for a single program or an AppImage,
+# build for the pre-release to move, and so must macOS (it was `experimental` until it had been green in ten runs in
+# a row; there is no test device, the build is only known to compile and to answer `--keys`). The Linux and macOS
+# archives are scripts/package-release.py, their install scripts scripts/install.sh and uninstall.sh (appkit's own install.sh is for a single program or an AppImage,
 # takt is a payload of several files, like its Windows zip). appkit is public and read without credentials.
 #
 # Deciding (the newest green commit of main is built) and publishing (SHA256SUMS first, the words of the page last) are
@@ -86,7 +85,8 @@ jobs:
       cancel-in-progress: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
-    # A leg that is `experimental` may fail without the run failing: the pre-release moves without its file.
+    # A leg marked `experimental` may fail without the run failing: the pre-release then moves without its file.
+    # None is at the moment; the field stays for a platform that is added later.
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -94,7 +94,7 @@ jobs:
         include:
           - { name: windows, os: windows-latest, experimental: false }
           - { name: linux, os: ubuntu-latest, experimental: false }
-          - { name: macos, os: macos-latest, experimental: true }
+          - { name: macos, os: macos-latest, experimental: false }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0 (node24)
         with:
@@ -203,7 +203,7 @@ jobs:
           pattern: rolling-*
           path: dist
           merge-multiple: true
-      # Windows and Linux are required; the macOS archive is there when its (experimental) leg succeeded.
+      # All three archives are required: a run whose macOS build failed does not move the pre-release.
       - name: Which files are there
         id: files
         if: ${{ steps.tip.outputs.current == 'true' }}
@@ -212,9 +212,8 @@ jobs:
           ls -la dist
           test -f dist/takt-windows-x86_64.zip
           test -f dist/takt-linux-x86_64.tar.gz
-          count=2
-          if [ -f dist/takt-macos-aarch64.tar.gz ]; then count=3; else echo "no macOS archive in this run (experimental leg)"; fi
-          echo "count=$count" >> "$GITHUB_OUTPUT"
+          test -f dist/takt-macos-aarch64.tar.gz
+          echo "count=3" >> "$GITHUB_OUTPUT"
       - if: ${{ steps.tip.outputs.current == 'true' }}
         uses: WKDSteve/appkit/release-kit/publish@34481d1690d839bca0912053068b61029c1e3c00 # v0.106.0
         with:
