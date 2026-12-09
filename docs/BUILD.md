@@ -122,7 +122,7 @@ export LD_LIBRARY_PATH="$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" PA
 cargo test -p takt-demux
 ```
 
-Mit der FFmpeg einer Distribution (`FFMPEG_DIR=/usr` unter Arch, sofern sie 9.0 ist) laufen die Demux-Tests ebenfalls, nur `the_ffmpeg_of_the_helper_is_an_lgpl_build` scheitert dann mit Absicht: Distributionen bauen mit `--enable-gpl`. In der CI läuft das im Job „takt-demux mit FFmpeg 9.0“ unter Ubuntu und Windows, mit dem Monats-Build `autobuild-2026-10-31-12-59` von BtbN (`ffmpeg-n9.0.2-39-g7adfbe40dc-…-lgpl-shared-9.0`), der nur mit seinem dort gepinnten SHA-256 angenommen wird. BtbN hält die Monats-Builds rund zwei Jahre vor; ist das Archiv fort, meldet der Job `SKIP`, und es wird dort und hier ein neueres eingetragen. macOS hat keinen Job mit FFmpeg (kein vorgebautes LGPL-Archiv, kein Testgerät).
+Mit der FFmpeg einer Distribution (`FFMPEG_DIR=/usr` unter Arch, sofern sie 9.0 ist) laufen die Demux-Tests ebenfalls, nur `the_ffmpeg_of_the_helper_is_an_lgpl_build` scheitert dann mit Absicht: Distributionen bauen mit `--enable-gpl`. In der CI läuft das im Job „takt-demux mit FFmpeg 9.0“ unter Ubuntu und Windows, mit dem Monats-Build `autobuild-2026-10-31-12-59` von BtbN (`ffmpeg-n9.0.2-39-g7adfbe40dc-…-lgpl-shared-9.0`), der nur mit seinem dort gepinnten SHA-256 angenommen wird. BtbN hält die Monats-Builds rund zwei Jahre vor; ist das Archiv fort, meldet der Job `SKIP`, und es wird dort und hier ein neueres eingetragen. macOS läuft im selben Job (Teil 3), mit einer aus dem Quelltext gebauten FFmpeg (Abschnitt macOS).
 
 Den Protokoll-Parser der Leseseite prüft außerdem ein Fuzz-Ziel: [`fuzz/README.md`](../fuzz/README.md).
 
@@ -212,7 +212,21 @@ Unter Windows fordert `cpal` über `audio_thread_priority` die MMCSS-Klasse „A
 
 ## macOS
 
-Ungetestet, es gibt kein Testgerät. Der naheliegende Weg ist Homebrew (`brew install mpv`, dann `export TAKT_LIBMPV_DIR="$(brew --prefix mpv)/lib"`). `FFMPEG_DIR` wie unter Linux ungesetzt lassen: Homebrew-FFmpeg ist ein GPL-Build.
+Es gibt kein Testgerät; was läuft, läuft in der CI. Der naheliegende Weg ist Homebrew (`brew install mpv`, dann `export TAKT_LIBMPV_DIR="$(brew --prefix mpv)/lib"`). Mit `FFMPEG_DIR` für Homebrew nicht: dessen FFmpeg ist ein GPL-Build, und seine Hauptversion springt ohne Änderung in diesem Repository.
+
+Für `takt-demux` und `takt-decode` mit FFmpeg gibt es für macOS kein vorgebautes LGPL-Archiv; die CI (Job `ffmpeg`, Teil 3) baut FFmpeg n9.0.2 und dav1d 1.5.5 aus dem Quelltext, jeweils an einem Commit, den die Tags am 2026-12-09 hatten (`FFMPEG_COMMIT`, `DAV1D_COMMIT` in `.github/workflows/ci.yml`; das Skript verweigert jeden anderen):
+
+```bash
+brew install meson ninja nasm pkgconf
+FFMPEG_TAG=n9.0.2 FFMPEG_COMMIT=946fcce07b6dcd0331c8cc609192aeff5e1924f8 \
+DAV1D_TAG=1.5.5 DAV1D_COMMIT=6c7bee685677fd997a431302be4fea8ea4017606 \
+    sh scripts/build-ffmpeg-macos.sh "$HOME/takt-ffmpeg"
+export FFMPEG_DIR="$HOME/takt-ffmpeg" PATH="$HOME/takt-ffmpeg/bin:$PATH"
+cargo test -p takt-demux -p takt-decode
+python3 scripts/check-layout-offsets.py   # die von Hand geschriebenen Offsets gegen die Header dieses Rechners
+```
+
+Das Ergebnis ist ein LGPL-Build (`--enable-version3`, ohne `--enable-gpl`, geteilt gelinkt, die Bibliotheken tragen den Installationspfad als Namen, `DYLD_LIBRARY_PATH` ist nicht nötig). Die Offsets des Layout-Probes (`crates/takt-demux/layout/README.md`) sind damit auch für `aarch64-apple-darwin` gegen die Header geprüft.
 
 ---
 

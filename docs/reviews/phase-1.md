@@ -469,9 +469,12 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    aber mit den Rechten des Benutzers: kein eingeschränktes Token oder AppContainer unter Windows, kein seccomp
    oder Landlock unter Linux, keine Sandbox unter macOS. Die Vorarbeit ist da (er braucht keinen Pfad, kein
    Netz und keine weiteren Dateien), der Schritt selbst fehlt (`takt/takt-ipc-os-sandbox`).
-2. **macOS**: kein Speicherlimit, kein Verbot eigener Prozesse, kein Lauf mit FFmpeg in der CI; `takt-ipc` und
-   der Demuxer ohne FFmpeg sind dort getestet. Der FFmpeg-Lauf bleibt offen, bis macOS ein Zielgerät wird
-   (`takt/ci-takt-demux-mit-ffmpeg-auf-macos`); Limits gehören zu `takt/takt-ipc-os-sandbox`.
+2. **macOS**: kein Speicherlimit, kein Verbot eigener Prozesse; `takt-ipc` und der
+   Demuxer ohne FFmpeg sind dort getestet. Der Lauf mit FFmpeg ist seit 2026-12-09 in der CI (Job `ffmpeg`, Teil 3,
+   arm64): FFmpeg n9.0.2 und dav1d 1.5.5 aus dem Quelltext an gepinnten Commits (`scripts/build-ffmpeg-macos.sh`),
+   `cargo test -p takt-demux -p takt-decode` mit den Bindings gegen die echte Bibliothek, und die Offsets beider
+   Hilfsprozesse gegen die Header (`scripts/check-layout-offsets.py`). Ein Zielgerät gibt es weiterhin nicht
+   (kein Handlauf, nur CI); Limits gehören zu `takt/takt-ipc-os-sandbox`.
 3. **Unter Unix erbt ein Hilfsprozess**, was im Hauptprozess ohne close-on-exec offen ist. std öffnet alles
    mit dem Flag; eine C-Bibliothek im Hauptprozess (libmpv) muss das nicht tun (`takt/takt-ipc-os-sandbox`).
 4. **Zwischen Start und Job-Zuweisung** läuft ein Hilfsprozess unter Windows einen Augenblick ohne Job; er hat

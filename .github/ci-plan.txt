@@ -13,8 +13,8 @@ test x3 = @common,crates,apps
 # The player with libmpv; its tests compare the license state with docs/BUILD.md.
 libmpv-linux = @common,crates,apps/takt-player,docs/BUILD.md
 libmpv-windows = @common,crates,apps/takt-player,docs/BUILD.md
-# takt-demux and takt-decode with FFmpeg on Linux and Windows (parts 1, 2): a change of the player alone leaves them.
-ffmpeg x2 = @common,@ffmpeg
+# takt-demux and takt-decode with FFmpeg on Linux, Windows and macOS (parts 1, 2, 3): a change of the player alone leaves them.
+ffmpeg x3 = @common,@ffmpeg
 licenses = @common,crates,apps
 # takt-core, takt-clock, takt-audio, takt-ipc (parts 1 to 4) alone and free of copyleft.
 zone1 x4 = @common,crates,deny-zone1.toml
