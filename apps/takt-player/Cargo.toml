@@ -44,7 +44,7 @@ audio_thread_priority = { version = "0.35", default-features = false }
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 # `takt-player --check-start` (src/check_start.rs): the answer `appkit-check-start/1` of the author's kit (MIT), a
 # crate for Rust 1.90 like appkit-uninstall, by tag; Cargo.lock pins the commit. Zone 2 only.
-appkit-check-start = { git = "https://github.com/WKDSteve/appkit", tag = "v0.103.0", version = "0.0.0" }
+appkit-check-start = { git = "https://github.com/WKDSteve/appkit", tag = "v0.106.0", version = "0.0.0" }
 # The check opens a device as the GPU tests do; already in the tree through takt-gpu's tests.
 pollster = "0.4"
 # The name of the demux helper the check looks for beside the player; already in the tree through takt-decode.
@@ -59,7 +59,7 @@ serde_json = "1"
 # install in its own process. A crate of the author's kit (MIT, no dependency of its own), by tag; Cargo.lock
 # pins the commit. Zone 2 only: the zone 1 crates never see it.
 # The version is the one the kit's crates carry (the tag is the version); named so cargo deny sees no wildcard.
-appkit-uninstall = { git = "https://github.com/WKDSteve/appkit", tag = "v0.103.0", version = "0.0.0" }
+appkit-uninstall = { git = "https://github.com/WKDSteve/appkit", tag = "v0.106.0", version = "0.0.0" }
 
 [lints]
 workspace = true
