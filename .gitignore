@@ -26,3 +26,6 @@ TESTS/sheets/out/
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+
+# Agent worktrees (marksman reads only .gitignore)
+.claude/worktrees/
