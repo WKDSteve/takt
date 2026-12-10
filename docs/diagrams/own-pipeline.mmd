@@ -1,0 +1,10 @@
+%% The own pipeline: demuxer and decoder in helper processes, one audio clock decides when a picture is shown.
+flowchart TD
+    file[(video file)] --> demux[demuxer]
+    demux -->|packets| decode[decoder]
+    decode -->|ring| pool[frame pool]
+    pool --> sched[scheduler]
+    sound[sound device] -->|drives| clock[audio clock]
+    clock --> sched
+    sched --> gpu[GPU]
+    gpu --> win[window]

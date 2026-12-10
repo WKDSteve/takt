@@ -7,5 +7,12 @@
   },
   "commits": {
     "limit": 5
-  }
+  },
+  "diagrams": [
+    {
+      "file": "docs/diagrams/own-pipeline.mmd",
+      "title": "How the own pipeline shows a picture",
+      "alt": "The demuxer reads the file and passes packets to the decoder; both run in helper processes. Decoded pictures come back through a ring into a frame pool of fixed size. The sound device drives the one audio clock, and the scheduler holds each frame against that clock before the GPU draws it in the window."
+    }
+  ]
 }
