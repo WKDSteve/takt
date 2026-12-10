@@ -22,23 +22,55 @@ fn clip(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// What a program that links FFmpeg names, up to (not including) the major version, so that a new
+/// major version (`libavformat.64.dylib`, `avformat-64.dll`) is still found. Spelled backwards, so that
+/// this file does not contain what it looks for.
+fn ffmpeg_needles() -> Vec<Vec<u8>> {
+    ["-tamrofva", ".tamrofvabil"]
+        .iter()
+        .map(|name| name.bytes().rev().collect())
+        .collect()
+}
+
+fn names_ffmpeg(file: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles.iter().any(|needle| {
+        file.windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    })
+}
+
+/// A detector that finds nothing needs a positive case: every spelling of a linked FFmpeg, of
+/// today's major version and of the next one, must be found by the needles.
+#[test]
+fn the_ffmpeg_needles_would_catch_a_real_import() {
+    let needles = ffmpeg_needles();
+    // Spelled backwards as well: this program must not contain the names itself.
+    for reversed in [
+        "lld.36-tamrofva",
+        "lld.46-tamrofva",
+        "36.os.tamrofvabil",
+        "46.os.tamrofvabil",
+        "bilyd.36.tamrofvabil",
+        "bilyd.46.tamrofvabil",
+        "bilyd.tamrofvabil",
+    ] {
+        let name: String = reversed.chars().rev().collect();
+        let mut file = b"\0some bytes\0".to_vec();
+        file.extend_from_slice(name.as_bytes());
+        assert!(names_ffmpeg(&file, &needles), "{name} is not found");
+    }
+    assert!(!names_ffmpeg(b"no library is named here", &needles));
+}
+
 /// The program that uses the demuxer must not load FFmpeg: that is what the helper process is
 /// for. This test program links the library of `takt-demux` like any user of it, so its own file
 /// must not ask the system for libavformat (the import of a DLL under Windows, a needed library
-/// elsewhere; macOS names the major version in the file, `libavformat.63.dylib`). In a build without FFmpeg this holds
+/// elsewhere; the needles stop before any major version: macOS and Windows put it in the file name). In a build without FFmpeg this holds
 /// trivially; with `FFMPEG_DIR` it is the check.
 #[test]
 fn the_client_links_no_ffmpeg() {
     // Spelled backwards, so that this file does not contain what it looks for.
-    let needles: Vec<Vec<u8>> = [
-        "lld.36-tamrofva",
-        "os.tamrofvabil",
-        "bilyd.tamrofvabil",
-        "bilyd.36.tamrofvabil",
-    ]
-    .iter()
-    .map(|name| name.bytes().rev().collect())
-    .collect();
+    let needles = ffmpeg_needles();
     let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     for needle in &needles {
         assert!(
@@ -50,12 +82,7 @@ fn the_client_links_no_ffmpeg() {
     }
     // The helper is the program that does (in a build with FFmpeg).
     let helper = std::fs::read(env!("CARGO_BIN_EXE_takt-demux-helper")).unwrap();
-    let links = needles.iter().any(|needle| {
-        helper
-            .windows(needle.len())
-            .any(|window| window == needle.as_slice())
-    });
-    assert_eq!(links, cfg!(takt_ffmpeg));
+    assert_eq!(names_ffmpeg(&helper, &needles), cfg!(takt_ffmpeg));
 }
 
 #[cfg(not(takt_ffmpeg))]
