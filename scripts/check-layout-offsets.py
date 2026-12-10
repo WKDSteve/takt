@@ -36,9 +36,22 @@ ASSERT = re.compile(r"offset_of!\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*==\s*(\d+)")
 PRINTED = re.compile(r"^(AV\w+)\s+(\w+)\s+(\d+)\s*$")
 
 
+CALL = re.compile(r"\boffset_of!\s*\(")
+COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
 def asserted(text):
-    """`{(type, field): offset}` of every `offset_of!(T, f) == N` in the text."""
-    return {(t, f): int(n) for t, f, n in ASSERT.findall(text)}
+    """`{(type, field): offset}` of every `offset_of!(T, f) == N` in the text, comments left out.
+
+    Raises ValueError when the text calls `offset_of!` more often than the pattern captured an assert: a form the
+    pattern does not know (`<=`, a constant, a line break in the wrong place) would otherwise be compared with nothing.
+    """
+    code = COMMENT.sub("", text)
+    found = ASSERT.findall(code)
+    calls = len(CALL.findall(code))
+    if calls != len(found):
+        raise ValueError(f"{calls} offset_of! calls, but only {len(found)} are of the form offset_of!(T, f) == N")
+    return {(t, f): int(n) for t, f, n in found}
 
 
 def printed(text):
@@ -73,6 +86,16 @@ def selftest():
     assert len(problems(asserts, wrong)) == 1 and "headers say 12" in problems(asserts, wrong)[0]
     missing = printed("AVPacket pts 8\n")
     assert len(problems(asserts, missing)) == 1 and "does not print" in problems(asserts, missing)[0]
+    # A commented-out assert is not counted, and a call the pattern does not know is an error, not a silent skip.
+    commented = asserted("// assert!(offset_of!(AVPacket, dts) == 16);\nassert!(offset_of!(AVPacket, pts) == 8); /* offset_of!(A, b) == 1 */")
+    assert commented == {("AVPacket", "pts"): 8}, commented
+    for odd in ("assert!(offset_of!(AVPacket, pts) <= 8);", "const N: usize = offset_of!(AVPacket, pts);", "offset_of!(AVPacket, pts) == 8 && offset_of!(AVPacket, dts) >= 1"):
+        try:
+            asserted(odd)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"not reported: {odd}")
     print("selftest ok")
     return 0
 
@@ -84,7 +107,11 @@ def run():
         return 2
     failed = False
     for crate, ffi in CRATES.items():
-        asserts = asserted((ROOT / "crates" / crate / ffi).read_text(encoding="utf-8"))
+        try:
+            asserts = asserted((ROOT / "crates" / crate / ffi).read_text(encoding="utf-8"))
+        except ValueError as err:
+            print(f"{crate}: {ffi}: {err}", file=sys.stderr)
+            return 1
         if not asserts:
             print(f"{crate}: no offset_of! assert found in {ffi}: the check would pass on nothing", file=sys.stderr)
             return 1
