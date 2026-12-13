@@ -51,4 +51,8 @@ panic = "abort"
 opt-level = 2
 
 [profile.dev]
+# Line tables only in debug and test builds: backtraces keep file and line, a clean build is about
+# a third faster and target/ half the size. For a debugger session that needs local variables,
+# build once with CARGO_PROFILE_DEV_DEBUG=full.
+debug = "line-tables-only"
 opt-level = 1
