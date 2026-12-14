@@ -2196,6 +2196,8 @@ mod tests {
 
     #[test]
     fn only_a_libmpv_before_0_42_counts_as_hanging_while_it_lists_devices() {
+        // what Ubuntu's libmpv says on ubuntu-latest (2026-12)
+        assert!(!lists_devices_safely("mpv v0.41.0"));
         assert!(!lists_devices_safely("mpv 0.41.0-2ubuntu4"));
         assert!(!lists_devices_safely("mpv v0.40.0"));
         assert!(lists_devices_safely("mpv v0.42.0"));
