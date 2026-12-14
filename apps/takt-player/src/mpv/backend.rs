@@ -2481,6 +2481,9 @@ mod tests {
             let _ = backend.seek(Timestamp::new(500_000, Rational::MICROS), SeekMode::Exact);
             let clock = backend.clock();
             let started = Instant::now();
+            // The jump back to 0.5 s shows first: until then `time-pos` may
+            // still be where the track before ended, past 0.8 s.
+            let mut back = false;
             while started.elapsed() < Duration::from_secs(10) {
                 let _ = backend.next_frame(clock.as_ref());
                 if let Some(text) = backend.mpv.string(c"sub-text")
@@ -2489,8 +2492,10 @@ mod tests {
                 {
                     texts.push(text);
                 }
-                if backend.mpv.double(c"time-pos").is_some_and(|at| at >= 0.8) {
-                    break;
+                match backend.mpv.double(c"time-pos") {
+                    Some(at) if at < 0.8 => back = true,
+                    Some(_) if back => break,
+                    _ => {}
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
