@@ -2174,20 +2174,80 @@ mod tests {
         assert_eq!(label_text(&"x".repeat(200)).chars().count(), LABEL_CHARS);
     }
 
+    /// Whether a libmpv of this `mpv-version` can list the audio devices
+    /// without hanging. Before 0.42 mpv started its PipeWire loop before it
+    /// connected; without a PipeWire daemon, stopping that loop again can
+    /// hang for good (mpv 1a78f9fa8e, in 0.42.0). Listing the devices probes
+    /// every output, PipeWire too, whatever `ao` says (`audio/out/ao.c`).
+    /// A version it cannot read counts as safe: the watchdog of the test
+    /// still catches a hang.
+    fn lists_devices_safely(version: &str) -> bool {
+        let number = version
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .trim_start_matches('v');
+        let mut parts = number.split(['.', '-']).map(str::parse::<u32>);
+        match (parts.next(), parts.next()) {
+            (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (0, 42),
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn only_a_libmpv_before_0_42_counts_as_hanging_while_it_lists_devices() {
+        assert!(!lists_devices_safely("mpv 0.41.0-2ubuntu4"));
+        assert!(!lists_devices_safely("mpv v0.40.0"));
+        assert!(lists_devices_safely("mpv v0.42.0"));
+        assert!(lists_devices_safely("mpv v0.42.0-123-gabcdef"));
+        assert!(lists_devices_safely("mpv 1.0.0"));
+        assert!(lists_devices_safely("mpv git-2026-12-01"));
+        assert!(lists_devices_safely(""));
+    }
+
     #[test]
     fn a_device_that_does_not_exist_is_silent_never_the_default() {
-        let config = Config {
-            sources: Sources::Any,
-            sound: Sound::Named("takt-no-such-device".to_owned()),
-            early: Early::Fixed(0),
+        let version = backend(Sources::Any)
+            .mpv
+            .string(c"mpv-version")
+            .unwrap_or_default();
+        if cfg!(target_os = "linux") && !lists_devices_safely(&version) {
+            println!(
+                "SKIP a_device_that_does_not_exist_is_silent_never_the_default: {version} can hang \
+                 for good while it lists the audio devices without a PipeWire daemon (mpv \
+                 1a78f9fa8e, fixed in 0.42.0)"
+            );
+            return;
+        }
+        // A watchdog: a hang of libmpv fails here within seconds, not when the
+        // job runs out of time. The core is made and dropped on a thread of
+        // its own; a hung one is left behind and ends with the process.
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let config = Config {
+                sources: Sources::Any,
+                sound: Sound::Named("takt-no-such-device".to_owned()),
+                early: Early::Fixed(0),
+            };
+            let mut backend = MpvBackend::new(config, Arc::new(SystemMonotonic::new())).unwrap();
+            let line = backend.sound_line().to_owned();
+            let ao = backend.mpv.string(c"ao");
+            drop(backend);
+            let _ = done.send((line, ao));
+        });
+        let (line, ao) = match result.recv_timeout(Duration::from_secs(20)) {
+            Ok(seen) => seen,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "MpvBackend::new with a named device and its drop took more than 20 s: \
+                 libmpv {version} hangs, most likely while it lists the audio devices"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => unreachable!("the worker sends before it ends"),
+            },
         };
-        let mut backend = MpvBackend::new(config, Arc::new(SystemMonotonic::new())).unwrap();
-        assert!(
-            backend.sound_line().starts_with("mpv: silent"),
-            "{}",
-            backend.sound_line()
-        );
-        assert_eq!(backend.mpv.string(c"ao").as_deref(), Some("null"));
+        assert!(line.starts_with("mpv: silent"), "{line}");
+        assert_eq!(ao.as_deref(), Some("null"));
     }
 
     #[test]

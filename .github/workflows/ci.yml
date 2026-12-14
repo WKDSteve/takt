@@ -172,7 +172,8 @@ jobs:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.results)['libmpv-linux'] != 'reuse' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A run takes 2 to 8 minutes; a hang of libmpv ends the job after 20, not after 45.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
         with:
