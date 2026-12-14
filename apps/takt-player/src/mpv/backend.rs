@@ -2441,10 +2441,17 @@ mod tests {
         }
     }
 
-    /// Plays the film of `folder` for a second with every subtitle track
+    /// Plays the film of `folder` from 0.5 s on with every subtitle track
     /// that came from a file of its own switched on in turn, and returns the
     /// number of such tracks and every text mpv showed. `references` allows
     /// what the backend forbids (`access-references`), for the control.
+    ///
+    /// Each track is watched until mpv has played past 0.8 s of the clip
+    /// (the cue runs from 0 to 3 s), not for a fixed time: on a busy runner
+    /// the seek and the first frames took longer than the one second this
+    /// waited before, and no text came at all (run 49145578935, `[]`). A
+    /// track that shows nothing still ends once the clip is past 0.8 s; the
+    /// budget of 10 s only ends a run that does not play.
     fn external_subtitles(folder: &Folder, references: bool) -> (usize, Vec<String>) {
         let mut backend = backend(Sources::Files);
         if references {
@@ -2474,13 +2481,16 @@ mod tests {
             let _ = backend.seek(Timestamp::new(500_000, Rational::MICROS), SeekMode::Exact);
             let clock = backend.clock();
             let started = Instant::now();
-            while started.elapsed() < Duration::from_millis(1_000) {
+            while started.elapsed() < Duration::from_secs(10) {
                 let _ = backend.next_frame(clock.as_ref());
                 if let Some(text) = backend.mpv.string(c"sub-text")
                     && !text.is_empty()
                     && !texts.contains(&text)
                 {
                     texts.push(text);
+                }
+                if backend.mpv.double(c"time-pos").is_some_and(|at| at >= 0.8) {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
@@ -2553,9 +2563,14 @@ mod tests {
             drawing >= Duration::from_millis(50),
             "drawing took only {drawing:?}"
         );
+        // A pass that waited for the drawing takes as long as it: the
+        // limit is half the drawing, and at least the 50 ms a pass may take
+        // on a machine that is busy with other things (a busy runner made
+        // a fixed 50 ms fail while the drawing took far longer, 2026-12-13).
+        let limit = (drawing / 2).max(Duration::from_millis(50));
         assert!(
-            longest < Duration::from_millis(50),
-            "a pass took {longest:?} while drawing took up to {drawing:?}"
+            longest < limit,
+            "a pass took {longest:?} while drawing took up to {drawing:?} (limit {limit:?})"
         );
     }
 
@@ -2928,8 +2943,11 @@ mod tests {
             let clock = backend.clock();
             let (mut opened, mut picture) = (false, None);
             let started = Instant::now();
-            // A pass as the window makes it: the load, then the frame.
-            while picture.is_none() && started.elapsed() < Duration::from_secs(2) {
+            // A pass as the window makes it: the load, then the frame. The
+            // loop ends with the first picture; the 10 s only end a run that
+            // never gets one (2 s were too short on a busy runner, Linux and
+            // Windows, 2026-12-13).
+            while picture.is_none() && started.elapsed() < Duration::from_secs(10) {
                 if let Some(ended) = backend.poll_open() {
                     ended.unwrap();
                     opened = true;
