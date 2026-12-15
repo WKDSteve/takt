@@ -2979,9 +2979,18 @@ mod tests {
     /// picture may wait at mpv together with the news that the file is
     /// loaded. It must not be taken for a picture of the file before and
     /// thrown away: nothing would follow it.
+    ///
+    /// Both pass in the same order: `next_frame` takes the events of mpv
+    /// itself, so when the news comes after `poll_open` took them and before
+    /// `next_frame` does, the file opens inside `next_frame`, which hands out
+    /// the picture at once and keeps the news for the next `poll_open`
+    /// (seen on a busy runner, 2026-12-15). Every other round takes that
+    /// way on purpose: it asks only for frames until the picture comes, then
+    /// for the news.
     #[test]
     fn the_first_picture_of_a_file_opened_while_paused_is_shown() {
         for round in 0..5 {
+            let window_order = round % 2 == 0;
             let mut backend = backend(Sources::Files);
             backend.set_paused(true).unwrap();
             backend.begin_open(&long_gop()).unwrap();
@@ -2992,15 +3001,19 @@ mod tests {
             let (mut opened, mut picture) = (false, None);
             let started = Instant::now();
             // A pass as the window makes it: the load, then the frame. The
-            // loop ends with the first picture; the 10 s only end a run that
-            // never gets one (2 s were too short on a busy runner, Linux and
-            // Windows, 2026-12-13).
-            while picture.is_none() && started.elapsed() < Duration::from_secs(10) {
-                if let Some(ended) = backend.poll_open() {
+            // loop ends once both came; the 10 s only end a run that misses
+            // one (2 s were too short on a busy runner, Linux and Windows,
+            // 2026-12-13).
+            while (picture.is_none() || !opened) && started.elapsed() < Duration::from_secs(10) {
+                if (window_order || picture.is_some())
+                    && let Some(ended) = backend.poll_open()
+                {
                     ended.unwrap();
                     opened = true;
                 }
-                picture = backend.next_frame(clock.as_ref()).unwrap();
+                if picture.is_none() {
+                    picture = backend.next_frame(clock.as_ref()).unwrap();
+                }
                 std::thread::sleep(Duration::from_millis(4));
             }
             assert!(opened, "round {round}");
