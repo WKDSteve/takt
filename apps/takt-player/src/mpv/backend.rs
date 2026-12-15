@@ -2555,11 +2555,11 @@ mod tests {
         backend.add_subtitles(&subtitles).unwrap();
         let clock = backend.clock();
         let started = Instant::now();
-        let mut longest = Duration::ZERO;
+        let mut passes = Vec::new();
         while started.elapsed() < Duration::from_secs(2) && !backend.is_eof() {
             let pass = Instant::now();
             let _ = backend.next_frame(clock.as_ref()).unwrap();
-            longest = longest.max(pass.elapsed());
+            passes.push(pass.elapsed());
             std::thread::sleep(Duration::from_millis(4));
         }
         // The file is costly indeed: else the test would show nothing.
@@ -2568,15 +2568,58 @@ mod tests {
             drawing >= Duration::from_millis(50),
             "drawing took only {drawing:?}"
         );
-        // A pass that waited for the drawing takes as long as it: the
-        // limit is half the drawing, and at least the 50 ms a pass may take
-        // on a machine that is busy with other things (a busy runner made
-        // a fixed 50 ms fail while the drawing took far longer, 2026-12-13).
+        if let Some(held) = held_up(&passes, drawing) {
+            panic!("{held}");
+        }
+    }
+
+    /// Why the passes of [`subtitles_that_are_costly_to_draw_do_not_hold_up_the_window`] say the window was held
+    /// up, or `None`. A pass that waited for the drawing takes as long as it, and so does every pass while the
+    /// core draws: nine passes in ten must take less than half the drawing (at least the 50 ms a pass may take on
+    /// a machine that is busy with other things), and none a whole drawing. Not the longest pass alone against
+    /// half the drawing: on a busy runner the scheduler takes the window thread away for one pass now and then
+    /// (75 ms and 91 ms against 168 ms and 163 ms of drawing, 2026-12-02 and 2026-12-09), while the other passes
+    /// of the same run took a few milliseconds.
+    fn held_up(passes: &[Duration], drawing: Duration) -> Option<String> {
         let limit = (drawing / 2).max(Duration::from_millis(50));
-        assert!(
-            longest < limit,
-            "a pass took {longest:?} while drawing took up to {drawing:?} (limit {limit:?})"
-        );
+        let mut sorted = passes.to_vec();
+        sorted.sort_unstable();
+        let longest = sorted.last().copied()?;
+        let ninth = sorted[(sorted.len() * 9 / 10).min(sorted.len() - 1)];
+        if longest >= drawing {
+            return Some(format!(
+                "a pass took {longest:?}, as long as drawing ({drawing:?})"
+            ));
+        }
+        (ninth >= limit).then(|| {
+            format!(
+                "one pass in ten took {ninth:?} or more while drawing took up to {drawing:?} (limit {limit:?}, \
+                 {} passes)",
+                sorted.len()
+            )
+        })
+    }
+
+    /// The rule of [`held_up`] with passes of known length: one pass the scheduler held up is not the window
+    /// waiting for the drawing; passes that each wait for it, or one that took a whole drawing, are.
+    #[test]
+    fn one_slow_pass_is_the_scheduler_many_are_the_window_waiting() {
+        let ms = Duration::from_millis;
+        let drawing = ms(163);
+        let mut busy_runner = vec![ms(4); 200];
+        busy_runner[57] = Duration::from_micros(90_800);
+        assert_eq!(held_up(&busy_runner, drawing), None);
+        let waiting = vec![ms(150); 30];
+        assert!(held_up(&waiting, drawing).is_some());
+        let mut every_fifth = vec![ms(4); 100];
+        for pass in every_fifth.iter_mut().step_by(5) {
+            *pass = ms(120);
+        }
+        assert!(held_up(&every_fifth, drawing).is_some());
+        let mut one_whole = vec![ms(4); 200];
+        one_whole[3] = ms(170);
+        assert!(held_up(&one_whole, drawing).is_some());
+        assert_eq!(held_up(&[], drawing), None);
     }
 
     /// A measurement, not a check (`cargo test -p takt-player
