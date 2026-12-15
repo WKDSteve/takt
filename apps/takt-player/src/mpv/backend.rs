@@ -2980,7 +2980,7 @@ mod tests {
     /// loaded. It must not be taken for a picture of the file before and
     /// thrown away: nothing would follow it.
     ///
-    /// Both pass in the same order: `next_frame` takes the events of mpv
+    /// The picture may come before the news: `next_frame` takes the events of mpv
     /// itself, so when the news comes after `poll_open` took them and before
     /// `next_frame` does, the file opens inside `next_frame`, which hands out
     /// the picture at once and keeps the news for the next `poll_open`
