@@ -69,7 +69,7 @@ jobs:
       short: ${{ steps.prepare.outputs.short }}
     steps:
       - id: prepare
-        uses: WKDSteve/appkit/release-kit/prepare@34481d1690d839bca0912053068b61029c1e3c00 # v0.106.0
+        uses: WKDSteve/appkit/release-kit/prepare@8c56bb15be53dc9c13d1239c96ff08d3a7d7fcc2 # v0.109.0
         with:
           sha: ${{ github.event.inputs.sha }}
           channels: latest
@@ -215,7 +215,7 @@ jobs:
           test -f dist/takt-macos-aarch64.tar.gz
           echo "count=3" >> "$GITHUB_OUTPUT"
       - if: ${{ steps.tip.outputs.current == 'true' }}
-        uses: WKDSteve/appkit/release-kit/publish@34481d1690d839bca0912053068b61029c1e3c00 # v0.106.0
+        uses: WKDSteve/appkit/release-kit/publish@8c56bb15be53dc9c13d1239c96ff08d3a7d7fcc2 # v0.109.0
         with:
           token: ${{ github.token }}
           tag: latest
