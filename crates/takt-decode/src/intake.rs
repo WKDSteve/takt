@@ -89,6 +89,8 @@ pub struct Intake {
     /// Whether the last look found the pool empty: the stall is counted once.
     starved: bool,
     serial: u32,
+    /// The end record of this serial has come: no picture follows until the next flush.
+    ended: bool,
     sent: u64,
     consumed: u64,
     /// Pictures with a timestamp below this many ticks are counted and not copied.
@@ -113,6 +115,7 @@ impl Intake {
             spare: None,
             starved: false,
             serial: 0,
+            ended: false,
             sent: 0,
             consumed: 0,
             skip_before: None,
@@ -163,6 +166,7 @@ impl Intake {
     /// here on. A limit of [`skip_before`](Self::skip_before) ends with it.
     pub const fn flush(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
+        self.ended = false;
         self.skip_before = None;
         self.serial
     }
@@ -231,12 +235,17 @@ impl Intake {
         }
         match record {
             Record::Status => Ok(Taken::Nothing),
-            Record::End => Ok(Taken::End),
+            Record::End => {
+                self.ended = true;
+                Ok(Taken::End)
+            }
             Record::Error(code, text) => {
                 self.stats.errors += 1;
                 self.last_error = Some((code, text));
                 Ok(Taken::Nothing)
             }
+            // A drained decoder has nothing more to say until the next flush.
+            Record::Frame(..) if self.ended => Err(ProtocolError::Invalid("picture after the end")),
             Record::Frame(head, planes) => self.frame(&head, planes),
         }
     }
@@ -705,6 +714,26 @@ mod tests {
             intake.accept(&status_record(0, 0)).unwrap_err(),
             ProtocolError::Invalid("packets taken")
         );
+    }
+
+    #[test]
+    fn a_picture_after_the_end_is_a_lie_until_the_next_flush() {
+        let mut intake = Intake::new(BASE, Layout::Planar, 2);
+        intake.sent();
+        intake.sent();
+        let end = crate::proto::end_tail(0, 1);
+        assert!(matches!(intake.accept(&end), Ok(Taken::End)));
+        // A second drain may be answered with a second end.
+        assert!(matches!(intake.accept(&end), Ok(Taken::End)));
+        let record = picture(WireFormat::Yuv420P8, 4, 4, 0, 1);
+        assert_eq!(
+            intake.accept(&record).unwrap_err(),
+            ProtocolError::Invalid("picture after the end")
+        );
+        // After a flush the helper decodes again.
+        let serial = intake.flush();
+        let again = picture(WireFormat::Yuv420P8, 4, 4, serial, 1);
+        assert!(matches!(intake.accept(&again), Ok(Taken::Frame(_))));
     }
 
     #[test]

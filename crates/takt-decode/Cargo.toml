@@ -27,5 +27,13 @@ path = "src/bin/takt-decode-helper/main.rs"
 test = false
 doc = false
 
+# A helper that lies, and the tests of what the parent does about it. Its own `main`: the same program is
+# the parent that runs the cases and, started by itself, the lying helper (the test harness would write
+# to stdout, which is the control pipe).
+[[test]]
+name = "liar"
+path = "tests/liar.rs"
+harness = false
+
 [lints]
 workspace = true
