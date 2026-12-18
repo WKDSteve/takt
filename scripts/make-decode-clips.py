@@ -15,9 +15,9 @@ bytes:
     decode-av1-10bit.mkv   AV1 in Matroska, 130x74, 10 bit
     decode-vp9.webm        VP9 in WebM, 160x90, 8 bit
 
-Every file has a keyframe every second and names the BT.709 matrix and the limited range (the primaries and the
-transfer function stay unnamed, as in the other test files). The tests compare each decoded picture
-with what the `ffmpeg` program decodes from the same file, byte for byte, and with what libmpv shows of it (PSNR).
+Every file has a keyframe every second and names the BT.709 matrix, primaries and transfer function and the
+limited range: in the bitstream of the H.264 and HEVC files, in the container alone for AV1 and VP9 (so a frame
+of those must take them from the container). The tests compare each decoded picture with what the `ffmpeg` program decodes from the same file, byte for byte, and with what libmpv shows of it (PSNR).
 
 The files are kept in the repository (about 40 kB each), so the tests need no encoder: this script is how they were
 made and how they are made again. Needs ffmpeg in PATH (lavfi, libx264, libx265 with 10 bit, libsvtav1, libvpx-vp9). Exit 1 when
@@ -33,12 +33,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "apps" / "takt-player" / "tests" / "data"
 SECONDS = 2
 FPS = 25
-X265 = "log-level=error:bframes=2:keyint=25:min-keyint=25:scenecut=0:open-gop=0"
+COLOUR = "colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"
+X265 = "log-level=error:bframes=2:keyint=25:min-keyint=25:scenecut=0:open-gop=0:" + COLOUR
+SVTAV1 = "lp=1"
 # name: size, pixel format, the encoder and its options.
 CASES = {
-    "decode-h264.mp4": ("160x90", "yuv420p", ["-c:v", "libx264", "-preset", "slow", "-crf", "20", "-bf", "2"]),
+    "decode-h264.mp4": ("160x90", "yuv420p", ["-c:v", "libx264", "-preset", "slow", "-crf", "20", "-bf", "2", "-x264-params", COLOUR]),
     "decode-hevc.mp4": ("160x90", "yuv420p", ["-c:v", "libx265", "-preset", "medium", "-crf", "22", "-x265-params", X265]),
-    "decode-av1.mkv": ("160x90", "yuv420p", ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-svtav1-params", "lp=1"]),
+    "decode-av1.mkv": ("160x90", "yuv420p", ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-svtav1-params", SVTAV1]),
     "decode-hevc-10bit.mp4": (
         "130x74",
         "yuv420p10le",
@@ -47,7 +49,7 @@ CASES = {
     "decode-av1-10bit.mkv": (
         "130x74",
         "yuv420p10le",
-        ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-svtav1-params", "lp=1"],
+        ["-c:v", "libsvtav1", "-preset", "6", "-crf", "28", "-svtav1-params", SVTAV1],
     ),
     "decode-vp9.webm": (
         "160x90",
@@ -93,6 +95,25 @@ def command(out, size, pixel_format, encoder):
     ]
 
 
+def name_in_container(target):
+    """Copies the file once more with the primaries and the transfer named in the container only.
+
+    SVT-AV1 and libvpx-vp9 as ffmpeg drives them leave the primaries and the transfer out of the bitstream (the
+    matrix and the range stay in it), so these files say them in the Matroska colour element alone: the frames must
+    carry them anyway (`Intake::container_color`)."""
+    named = target.with_name("named-" + target.name)
+    call = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(target), "-c", "copy",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+        str(named),
+    ]
+    done = subprocess.run(call, check=False)
+    if done.returncode != 0 or not named.is_file():
+        return False
+    named.replace(target)
+    return True
+
+
 def main():
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT
     if shutil.which("ffmpeg") is None:
@@ -104,6 +125,9 @@ def main():
         done = subprocess.run(command(target, size, pixel_format, encoder), check=False)
         if done.returncode != 0 or not target.is_file():
             print(f"make-decode-clips: ffmpeg failed for {name} ({done.returncode})", file=sys.stderr)
+            return 1
+        if target.suffix in (".mkv", ".webm") and not name_in_container(target):
+            print(f"make-decode-clips: ffmpeg failed to name the colour of {name}", file=sys.stderr)
             return 1
         print(f"make-decode-clips: {target} ({target.stat().st_size} bytes)")
     return 0

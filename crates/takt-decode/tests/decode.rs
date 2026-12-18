@@ -360,8 +360,10 @@ mod with_ffmpeg {
                     PixelFormat::Yuv420P
                 };
                 assert_eq!(meta.format, format, "{name}");
-                // The clips name their matrix and their range, not their primaries.
-                assert_eq!(meta.primaries, takt_core::ColorPrimaries::Unknown, "{name}");
+                // The clips name all four: in the bitstream (H.264, HEVC) or in the
+                // container alone (AV1, VP9), and the frames carry them either way.
+                assert_eq!(meta.primaries, takt_core::ColorPrimaries::Bt709, "{name}");
+                assert_eq!(meta.transfer, takt_core::TransferFunction::Bt709, "{name}");
                 assert_eq!(meta.range, takt_core::ColorRange::Limited, "{name}");
                 assert_eq!(decoded.matrix, 1, "{name}: BT.709");
                 assert!(decoded.timed, "{name}");
