@@ -6,6 +6,42 @@
 -- the private machine only (a window and a build), never on the workstation and not in the CI.
 
 return {
+    -- `testing ci`: the steps of CLAUDE.md ("Vor fertig") that run on one machine; the jobs that need FFmpeg, libmpv, a GPU
+    -- or another system (ci.yml) stay with the hosted CI. `cargo test --workspace` runs without FFMPEG_DIR: the tests that
+    -- need FFmpeg say SKIP and the helpers say "built without FFmpeg".
+    ci = {
+        default = "full",
+        profiles = {
+            quick = { "fmt", "control-chars", "action-pins" },
+            full = { "quick", "clippy", "test", "doc", "deny" },
+        },
+        steps = {
+            fmt = { run = { "cargo", "fmt", "--all", "--check" } },
+            ["control-chars"] = { run = { "python", "scripts/check-control-chars.py" }, timeout = "2m" },
+            ["action-pins"] = { run = { "python", "scripts/check-action-pins.py" }, timeout = "2m" },
+            clippy = {
+                run = {
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--locked",
+                    "--",
+                    "-D",
+                    "warnings",
+                },
+                timeout = "40m",
+            },
+            test = { run = { "cargo", "test", "--workspace", "--all-features", "--locked" }, timeout = "40m" },
+            doc = {
+                run = { "cargo", "doc", "--workspace", "--no-deps", "--locked" },
+                env = { RUSTDOCFLAGS = "-D warnings" },
+                timeout = "20m",
+            },
+            deny = { run = { "cargo", "deny", "check", "all" }, needs = { "cargo-deny" }, timeout = "10m" },
+        },
+    },
     sheets = {
         apps = {
             -- The window with the test picture: the build the CI makes (no libmpv, whatever the shell sets; built by
