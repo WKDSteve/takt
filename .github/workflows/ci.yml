@@ -154,6 +154,9 @@ jobs:
       - name: Steuerzeichen-Guard (NREL-14)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-control-chars.py
+      - name: Test des Steuerzeichen-Guards
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p "test_check_control_chars.py"
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py

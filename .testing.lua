@@ -12,12 +12,16 @@ return {
     ci = {
         default = "full",
         profiles = {
-            quick = { "fmt", "control-chars", "action-pins" },
+            quick = { "fmt", "control-chars", "control-chars-test", "action-pins" },
             full = { "quick", "clippy", "test", "doc", "deny" },
         },
         steps = {
             fmt = { run = { "cargo", "fmt", "--all", "--check" } },
             ["control-chars"] = { run = { "python", "scripts/check-control-chars.py" }, timeout = "2m" },
+            ["control-chars-test"] = {
+                run = { "python", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_check_control_chars.py" },
+                timeout = "2m",
+            },
             ["action-pins"] = { run = { "python", "scripts/check-action-pins.py" }, timeout = "2m" },
             clippy = {
                 run = {

@@ -6,7 +6,8 @@
 A tab and a backspace in the path of a README (an install folder) went by
 unseen; a bidirectional override in source hides what the code does (the
 "Trojan Source" trick). This reads every file `git ls-files` lists, skips
-binary files (a NUL byte, or not UTF-8), and rejects:
+binary files (a NUL byte), and rejects invalid UTF-8 (a stray Latin-1 byte
+makes editors refuse the file) and:
 
   * C0 controls except line feed and carriage return, and DEL; a TAB too, except in the files
     whose format needs it (Makefile, *.mk, *.tsv, .gitmodules);
@@ -85,8 +86,9 @@ def problems(path, data):
         return []
     try:
         text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return []
+    except UnicodeDecodeError as error:
+        # Line of the first bad byte; code None means "not valid UTF-8".
+        return [(data.count(b"\n", 0, error.start) + 1, None)]
     # A byte order mark at the start of a file is the way some editors say UTF-8.
     if text.startswith(chr(0xFEFF)):
         text = text[1:]
@@ -123,7 +125,8 @@ def main():
             continue
         for line, code in problems(path, data):
             bad += 1
-            print(f"{path}:{line}: U+{code:04X}")
+            what = "invalid UTF-8" if code is None else f"U+{code:04X}"
+            print(f"{path}:{line}: {what}")
     if bad:
         print(f"{bad} control character(s) in tracked text files", file=sys.stderr)
         return 1
