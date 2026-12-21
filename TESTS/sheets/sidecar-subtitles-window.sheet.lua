@@ -7,7 +7,7 @@
 return {
     id = "takt.sidecar-subtitles-window",
     feature = "takt.window-file",
-    task = "takt/mpv-backend-im-fenster-von-hand-abnehmen",
+    task = "takt/abnahme-runde-takt-in-der-echten-app-im-browser-und-an",
     title = "takt: the subtitle file beside a film is its third subtitle track, and the sound track is in its menu",
     engine = "desktop",
     app = "takt-film-with-sidecar",

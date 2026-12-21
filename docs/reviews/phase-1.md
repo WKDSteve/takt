@@ -162,7 +162,7 @@ Zähler in der Quellzeile des Overlays (`pool empty Nx`).
 4K60 HEVC 10 bit kommt als P010 an und wird gezeigt, hält im Debug-Build aber die 60 Bilder/s nicht (332 gezeigt,
 19 verworfen, 15 wiederholt; die Kopien kosten dort 13,6 ms je Bild, im Release-Build 8,5 ms). Ein Messlauf mit
 Release-Build, fünf Minuten und dem Vergleich gegen `mpv` steht aus (`takt/eigene-pipeline-timing-und-cpu-last-messen`),
-ebenso die Abnahme von Hand (`takt/eigene-pipeline-im-fenster-von-hand-abnehmen`). Dass eine Datei im echten
+ebenso die Abnahme von Hand (`takt/abnahme-runde-takt-in-der-echten-app-im-browser-und-an`). Dass eine Datei im echten
 Fenster über die eigene Pipeline spielt und der Knopf der Leiste zu libmpv und zurück wechselt, prüft seither das
 Sheet `takt.own-pipeline-window` (`TESTS/sheets`, nicht in der CI).
 
@@ -481,7 +481,7 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    bis dahin nichts Fremdes gelesen (die Datei liest er erst nach dem Handshake).
 5. **Polling statt Ereignis**: ein leerer oder voller Ring wird mit Pausen bis 1 ms abgefragt. Für einen
    Demuxer, der dem Decoder vorausliest, genügt das (Durchsatz siehe Performance); die Latenz eines Pakets
-   bei leerem Ring ist nicht gemessen (`takt/takt-ipc-latenz-bei-leerem-ring-messen`; mit dem Decoder im
+   bei leerem Ring ist nicht gemessen (`takt/ruhige-messlaeufe-und-luecke-im-fenster`; mit dem Decoder im
    Hilfsprozess wird die Zahl gebraucht).
 6. **Seitendaten der Pakete** (neue Codec-Konfiguration mitten im Strom, dynamische HDR-Metadaten, zu
    verwerfende Samples) überträgt das Protokoll noch nicht (`takt/takt-demux-seitendaten-der-pakete`). Der

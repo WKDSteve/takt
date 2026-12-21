@@ -8,7 +8,7 @@
 return {
     id = "takt.broken-file-window",
     feature = "takt.window-broken-file",
-    task = "takt/mpv-backend-im-fenster-von-hand-abnehmen",
+    task = "takt/abnahme-runde-takt-in-der-echten-app-im-browser-und-an",
     title = "takt: a file that cannot play is named in the bar, and the next entry plays",
     engine = "desktop",
     app = "takt-broken-then-file",

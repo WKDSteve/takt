@@ -11,7 +11,7 @@
 return {
     id = "takt.own-pipeline-window",
     feature = "takt.window-own-pipeline",
-    task = "takt/eigene-pipeline-im-fenster-von-hand-abnehmen",
+    task = "takt/abnahme-runde-takt-in-der-echten-app-im-browser-und-an",
     title = "takt: a file plays through the own pipeline, and the bar switches to libmpv and back",
     engine = "desktop",
     app = "takt-own-pipeline",
