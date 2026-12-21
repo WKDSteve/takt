@@ -69,8 +69,9 @@ pub mod kind {
     pub const PACKET: u16 = APP + 2;
     /// Parent to helper: drop everything, the payload is the new serial (`u32`).
     pub const FLUSH: u16 = APP + 3;
-    /// Parent to helper, no payload: no more packets until the next flush; hand out what the
-    /// decoder holds and write an end record.
+    /// Parent to helper, no payload: no more packets for now; hand out what the decoder holds and
+    /// write an end record. A packet after it makes the helper flush by itself, under the same
+    /// serial.
     pub const DRAIN: u16 = APP + 4;
 }
 

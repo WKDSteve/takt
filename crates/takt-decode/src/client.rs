@@ -335,8 +335,11 @@ impl Decoder {
         Ok(Sent::Taken)
     }
 
-    /// Says that no more packets come until the next flush: the helper hands out the pictures
-    /// the decoder still holds, then [`Next::End`].
+    /// Says that no more packets come for now: the helper hands out the pictures the decoder still
+    /// holds, then [`Next::End`].
+    ///
+    /// A packet sent after it without a [`flush`](Self::flush) starts the decoder anew, so it has to
+    /// be a keyframe; unlike after a flush, every picture from before the drain still comes out.
     ///
     /// # Errors
     /// [`DecodeError::Helper`] when the helper is gone.

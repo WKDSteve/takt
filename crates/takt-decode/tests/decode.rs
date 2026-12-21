@@ -580,6 +580,50 @@ mod with_ffmpeg {
     }
 
     #[test]
+    fn packets_after_a_drain_decode_without_a_flush() {
+        let (name, ..) = CLIPS[0];
+        let mut demuxer = Demuxer::open_path(clip(name), &demux_options()).unwrap();
+        let stream = demuxer.info().streams[0].clone();
+        let mut decoder = Decoder::open(&stream, &options()).unwrap();
+        let mut packets = Vec::new();
+        loop {
+            match demuxer.next(WAIT).unwrap() {
+                Some(Event::Packet(packet)) => packets.push(packet),
+                Some(Event::End { .. }) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        // The clip twice, a drain after each. The second round begins as soon as the window has
+        // room, so its first packets may be on their way before the first end is read.
+        let (mut sent, mut pictures, mut ends) = (0, Vec::new(), 0);
+        let deadline = Instant::now() + WAIT;
+        while ends < 2 {
+            assert!(Instant::now() < deadline, "{pictures:?}, {ends} ends");
+            while sent < 2 * packets.len() && decoder.can_send() {
+                let packet = &packets[sent % packets.len()];
+                assert_eq!(decoder.send(packet).unwrap(), Sent::Taken);
+                sent += 1;
+                if sent % packets.len() == 0 {
+                    decoder.drain().unwrap();
+                }
+            }
+            match decoder.try_next().unwrap() {
+                Next::Frame(decoded) => pictures.push(decoded.frame.get().meta().pts),
+                Next::End => {
+                    ends += 1;
+                    assert_eq!(pictures.len(), ends * FRAMES);
+                }
+                Next::Idle | Next::PoolExhausted => {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+        assert_eq!(pictures[..FRAMES], pictures[FRAMES..]);
+        assert_eq!(decoder.stats().errors, 0);
+        assert_eq!(decoder.close(), Some(0));
+    }
+
+    #[test]
     fn damaged_packets_are_counted_and_the_decoder_goes_on() {
         for (name, ..) in [CLIPS[0], CLIPS[1], CLIPS[2]] {
             let mut demuxer = Demuxer::open_path(clip(name), &demux_options()).unwrap();
