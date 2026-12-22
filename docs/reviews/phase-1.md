@@ -135,15 +135,34 @@ Was die Zahlen sagen:
   Elffachen. Das ist der Durchsatz der ganzen Strecke (Demuxer, zwei Prozessgrenzen, Decoder), nicht die Last beim
   Abspielen.
 * **Die Kopie ist nicht umsonst.** Die Entscheidung für den Hilfsprozess nannte als Preis „eine Kopie je Frame“.
-  Gemessen sind es drei: eine im Hilfsprozess (aus dem Puffer des Decoders in den Ring) und zwei im Hauptprozess
+  Gemessen waren es drei: eine im Hilfsprozess (aus dem Puffer des Decoders in den Ring) und zwei im Hauptprozess
   (aus dem Ring in einen Puffer, weil auf den geteilten Speicher nie eine Referenz zeigt, und von dort Zeile für
-  Zeile in das Frame des Pools, dessen Zeilen anders ausgerichtet sind). Im Hauptprozess kosten sie bei 4K60 HEVC
+  Zeile in das Frame des Pools, dessen Zeilen anders ausgerichtet sind). Im Hauptprozess kosteten sie bei 4K60 HEVC
   10 bit zusammen 8,5 ms je Bild, also bei 60 Bildern/s rund einen halben Kern nur fürs Kopieren, und frei laufend
-  ist der kopierende Thread der Engpass, nicht der Decoder. Bei 1080p sind es 1,2 ms je Bild.
-* Die zweite Kopie im Hauptprozess lässt sich sparen, ohne die Leseregeln aufzugeben (den Kopf des Records
-  herauskopieren und prüfen, dann die Ebenen direkt in das Frame lesen): eine Erweiterung von `takt-ipc`, nicht
-  gebaut (`takt/takt-decode-eine-kopie-je-bild-sparen`). Ob der Hilfsprozess für 4K bleibt, entscheidet erst die
-  Messung des Gates (CPU-Last über einen Film gegen `mpv`); der Hardware-Pfad geht diesen Weg ohnehin nicht.
+  war der kopierende Thread der Engpass, nicht der Decoder. Bei 1080p waren es 1,2 ms je Bild.
+* Die zweite Kopie im Hauptprozess ist seit 2026-12-22 weg (nächster Abschnitt). Ob der Hilfsprozess für 4K bleibt,
+  entscheidet erst die Messung des Gates (CPU-Last über einen Film gegen `mpv`); der Hardware-Pfad geht diesen Weg
+  ohnehin nicht.
+
+**Eine Kopie statt zwei im Hauptprozess (2026-12-22, `takt/takt-decode-eine-kopie-je-bild-sparen`).** Das Ende des
+Records wird einmal herauskopiert und geprüft, dann gehen die Zeilen der Ebenen aus dem Ring direkt in das Frame
+(`RingReader::peek`, `Intake::accept`). Gemessen mit `decode-speed` auf **STEVESPC** (i5-12400F, Windows 11,
+FFmpeg 9.0 von BtbN, LGPL); vorher ist `a2b8e71`, nachher `22fcb30`. Beide Programme liefen im Wechsel, drei Runden,
+**unter fremder Last** (andere Builds auf demselben Rechner, CPU vor und nach der Messung bei 99 bis 100 %): die
+Werte vergleichen vorher mit nachher, nicht mit der Tabelle vom 2026-11-17. Neue Clips aus `testsrc2` (1080p60
+H.264, 20 s, x264 veryfast; 4K60 HEVC 10 bit, 10 s, x265 ultrafast).
+
+| Datei | Layout | Kopieren je Bild vorher (Ring + Pool) | nachher | Bilder/s vorher | nachher |
+|---|---|---|---|---|---|
+| 1080p60 H.264 8 bit | planar | 1,14 bis 1,28 ms | 0,59 bis 0,68 ms | 626 bis 705 | 609 bis 983 |
+| 1080p60 H.264 8 bit | NV12 | 1,17 bis 1,37 ms | 0,65 bis 0,73 ms | 667 bis 769 | 842 bis 1006 |
+| 4K60 HEVC 10 bit | planar | 9,5 bis 10,5 ms | 5,3 bis 5,6 ms | 92 bis 102 | 151 bis 171 |
+| 4K60 HEVC 10 bit | P010 | 9,7 bis 10,5 ms | 5,5 bis 6,7 ms | 92 bis 100 | 117 bis 168 |
+
+Das Kopieren kostet im Hauptprozess also gut 40 % weniger; bei 4K60 10 bit und 60 Bildern/s ist es unter dieser Last
+rund ein Drittel eines Kerns statt knapp zwei Drittel. Der Durchsatz streut unter der fremden Last stärker als die
+Kopierzeit (eine Runde 1080p planar war nachher nicht schneller), in allen anderen Paaren ist er höher. Nicht
+gemessen: dasselbe auf der ruhigen Maschine.
 
 **Pool-Erschöpfung ist ein Messwert.** Der Pool wächst nie: Sind alle Frames ausgegeben, bleibt das nächste Bild im
 Ring, `Decoder::try_next` meldet `PoolExhausted`, und `DecodeStats::pool_exhausted` zählt den Stau (einmal je Stau,
@@ -364,7 +383,10 @@ ging dabei kein Mal verloren: libavformat 9.0 kommt mit ihnen zurecht).
 * Ring: jede Seite führt ihren Zähler für sich und liest den der anderen als Behauptung (höchstens die
   Kapazität voraus, Vielfaches von 8); der Kopf eines Records trägt ein Prüfwort, passt in das Limit und in
   das, was der Schreiber geschrieben haben will. Die Nutzlast wird herauskopiert, bevor sie angesehen wird;
-  auf den geteilten Speicher gibt es nie eine Referenz.
+  auf den geteilten Speicher gibt es nie eine Referenz. Ein Record lässt sich auch in Teilen lesen
+  (`RingReader::peek`): seine Länge ist dann die einmal kopierte und geprüfte, und jeder Teil wird gegen sie geprüft,
+  auch wenn der Schreiber Kopf und Zähler inzwischen ändert
+  (`a_writer_that_changes_a_record_under_the_reader_changes_no_boundary`).
 * Demux-Nachrichten: ein Stream-Index muss existieren, eine Zeitbasis ein positiver Bruch aus zwei Zahlen
   unter 2^31 sein, ein Zeitstempel nie die „kein Wert“-Zahl, Dauern und Positionen nie negativ, reservierte
   Bytes null; Namen sind druckbares ASCII, Titel und Fehlertexte werden gekürzt und von Steuerzeichen befreit.
@@ -401,6 +423,9 @@ Daten):
   diese Geometrie es verlangt; reservierte Bytes sind null, ein Zeitstempel ist nie die „kein Wert“-Zahl. Erst dann
   wird kopiert, und kopiert wird in ein Frame, dessen Geometrie mit dem Record verglichen ist
   (`a_frame_whose_numbers_do_not_fit_its_bytes_is_refused`, `a_frame_of_another_geometry_is_not_written_to`).
+* Der Hilfsprozess kann einen Record ändern, während er gelesen wird. Darum wird sein Ende einmal herauskopiert und
+  nur diese Kopie geprüft und benutzt, und kein Byte wird zweimal gelesen (`no_byte_of_a_record_is_read_twice`, mit
+  einer Quelle, die jedes gelesene Byte danach ändert). Ändert er die Ebenen, ist das Bild falsch, sonst nichts.
 * Samples sind Daten, keine Indizes: 10-bit-Werte gehen für P010 durch eine Maske, planar bleiben sie, wie sie
   kamen. Wer sie später als Index benutzt, muss sie begrenzen.
 * Die Farbe eines Bildes sagt der Bitstrom; wo er nichts sagt, die Stream-Tabelle des Containers.
@@ -431,6 +456,7 @@ erneutes Senden.
 |---|---|---|---|
 | 2026-11-17 | Arbeitsstand vor `989efe6` | 1 min, WSL2 (Arch), Startkorpus aus den echten Encodern | **ein Fund**: eine Stream-Tabelle mit einer Zeitbasis nahe 2^63 wurde angenommen; der Vergleich zweier solcher Zeitstempel lief in `Timestamp::cmp` über 128 Bit hinaus (Panik im Debug-Build, falsche Ordnung im Release-Build). Behoben in `989efe6`: die Leseseite begrenzt beide Teile jedes Bruchs auf das, was FFmpegs `AVRational` halten kann; damit rechnet `Timestamp` exakt. Regressionstest `a_time_base_too_large_for_exact_arithmetic_is_refused` |
 | 2026-11-17 | `989efe6` | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, libFuzzer über cargo-fuzz mit Nightly, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (2026-11-17, 11:18:38 bis 12:18:44 UTC) | **kein Fund**: 67 318 990 Läufe, im Mittel 18 694 je Sekunde, 5987 neue Eingaben im Korpus, kein Absturz, kein Artefakt, Spitze 587 MiB Speicher |
+| 2026-12-22 | `22fcb30` (Records in Teilen lesen, `RingReader::peek`) | 10 min (601 s), WSL2 (Arch) auf STEVESPC unter fremder Last, Startkorpus aus den echten Encodern (9 Eingaben, neu: `ring-parts`) | **kein Fund**: 4 208 240 Läufe, im Mittel 7002 je Sekunde, 2748 neue Eingaben, Spitze 511 MiB Speicher |
 
 Ziel `decode_reader` (seit 2026-11-17; der Harness ist `takt_decode::fuzzing::read_untrusted` und läuft mit festen
 Eingaben, allen Schnitten und Bitkippern davon auch in `cargo test`). Es füttert, was der Hauptprozess vom
@@ -442,12 +468,13 @@ wird einmal gezählt, ein Bild landet in einem Frame seiner Größe.
 
 | Datum | Stand | Lauf | Ergebnis |
 |---|---|---|---|
-| 2026-11-17 | `3cd6845` (Parser und `Intake` seither unverändert) | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, libFuzzer über cargo-fuzz mit Nightly, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (13 Eingaben; 2026-11-17, 18:52:31 bis 19:52:54 UTC) | **kein Fund**: 70 009 518 Läufe, im Mittel 19 441 je Sekunde, 4329 neue Eingaben (Korpus am Ende 563), kein Absturz, kein Artefakt, Spitze 514 MiB Speicher |
+| 2026-11-17 | `3cd6845` | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, libFuzzer über cargo-fuzz mit Nightly, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (13 Eingaben; 2026-11-17, 18:52:31 bis 19:52:54 UTC) | **kein Fund**: 70 009 518 Läufe, im Mittel 19 441 je Sekunde, 4329 neue Eingaben (Korpus am Ende 563), kein Absturz, kein Artefakt, Spitze 514 MiB Speicher |
+| 2026-12-22 | `22fcb30` (Ebenen direkt aus dem Ring in das Frame) | 10 min (601 s), WSL2 (Arch) auf STEVESPC unter fremder Last, Startkorpus aus den echten Encodern (15 Eingaben, neu: `ring-planar`, `ring-p010`) | **kein Fund**: 5 730 003 Läufe, im Mittel 9534 je Sekunde, 3166 neue Eingaben, Spitze 464 MiB Speicher |
 
 Der Fund zeigt auf `takt-core`: `Timestamp::cmp` und `Timestamp::rescale` multiplizieren ungeprüft in `i128`
 und halten nur für Zeitbasen, deren Teile klein sind. Für alles, was aus dem Demuxer kommt, stellt die
 Protokollgrenze das jetzt sicher; die Funktionen selbst sind unverändert (`takt/takt-core-timestamp-ueberlauf`).
-Nach `989efe6` haben sich Parser nicht mehr geändert, nur der Umgang des Demuxers mit einem Fehler.
+Zwischen `989efe6` und `22fcb30` haben sich Parser nicht geändert, nur der Umgang des Demuxers mit einem Fehler.
 
 ### Stand takt-gpu
 
@@ -500,8 +527,8 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 9. **Die eigene Pipeline spielt nur das Bild.** Kein Ton (die Uhr läuft auf der stummen Tonausgabe des Players),
    keine Untertitel, keine Spurwahl; das Fenster sagt es. Ton ist `takt-audio` plus ein Audio-Decoder im
    Hilfsprozess, nicht Teil des Software-Pfads für Bilder (`takt/eigene-pipeline-ton`).
-10. **Drei Kopien je Bild** (eine im Hilfsprozess, zwei im Hauptprozess), bei 4K60 10 bit rund ein halber Kern im
-    Hauptprozess; eine davon ist einzusparen (siehe Performance, `takt/takt-decode-eine-kopie-je-bild-sparen`).
+10. **Zwei Kopien je Bild** (eine im Hilfsprozess, eine im Hauptprozess; bis 2026-12-22 waren es drei, siehe
+    Performance).
 11. **Der Pumpen-Thread läuft mit normaler Priorität.** Die Vorgabe aus Phase 0 (der Decoder-Thread übernimmt die
     Echtzeitpriorität des Füll-Threads) ist nicht umgesetzt: `takt-decode` bindet `audio_thread_priority` nicht
     ein, und unter Nebenlast ist der Pfad nicht gemessen (`takt/eigene-pipeline-timing-und-cpu-last-messen`).
