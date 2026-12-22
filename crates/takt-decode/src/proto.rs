@@ -131,6 +131,8 @@ pub const FRAME_TAIL: usize = 48;
 pub const PACKET_TAIL: usize = 32;
 const STATUS_TAIL: usize = 16;
 const NOTE_TAIL: usize = 20;
+/// Bytes of the longest tail of a record: what a reader copies out first.
+pub const MAX_TAIL: usize = FRAME_TAIL;
 
 const TAG_FRAME: u8 = 1;
 const TAG_STATUS: u8 = 2;
@@ -660,67 +662,51 @@ pub enum Record<'a> {
     Error(i32, String),
 }
 
-/// Reads one record of the ring. Returns its serial, the number of packets the helper has taken,
-/// and what it says.
+/// What the end of a record says ([`parse_ending`]): everything but its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// A decoded picture. The body is exactly as long as its planes ([`FrameHead::body_len`]).
+    Frame(FrameHead),
+    /// Nothing but the count of packets taken; the body is empty.
+    Status,
+    /// The decoder has handed out everything after a drain; the body is empty.
+    End,
+    /// A packet was not decoded.
+    Error {
+        /// The library's error number, never 0.
+        code: i32,
+        /// Bytes of the body, the text of the error: at most [`MAX_ERROR_TEXT`].
+        text_len: usize,
+    },
+}
+
+/// Reads the end of a record of `len` bytes: its serial, the number of packets the helper has
+/// taken, and what it says. `end` is the last [`MAX_TAIL`] bytes of the record, or all of it when
+/// it is shorter.
+///
+/// `len` is checked against what the tail says, so a reader knows how long the body is and what
+/// lies in it before it copies a byte of it.
 ///
 /// # Errors
 /// A [`ProtocolError`] for anything that is not a record of this protocol.
-pub fn parse_record(record: &[u8]) -> Result<(u32, u64, Record<'_>), ProtocolError> {
-    let tag = *record.last().ok_or(ProtocolError::Truncated)?;
+pub fn parse_ending(end: &[u8], len: usize) -> Result<(u32, u64, Ending), ProtocolError> {
+    if end.len() != len.min(MAX_TAIL) {
+        return Err(ProtocolError::Truncated);
+    }
+    let tag = *end.last().ok_or(ProtocolError::Truncated)?;
+    // `tail_of` finds the tail to fit into `end`, so `len` minus the tail does not underflow.
     match tag {
         TAG_FRAME => {
-            let (body, tail) = tail_of::<FRAME_TAIL>(record)?;
-            let mut r = Reader::new(&tail);
-            let pts = r.i64()?;
-            let consumed = r.u64()?;
-            let serial = r.u32()?;
-            let width = r.u32()?;
-            let height = r.u32()?;
-            let stride = [r.u32()?, r.u32()?, r.u32()?];
-            let format =
-                WireFormat::from_code(r.u8()?).ok_or(ProtocolError::Invalid("frame format"))?;
-            let (range, primaries, transfer, matrix) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
-            let flags = r.u8()?;
-            if r.u8()? != 0 {
-                return Err(ProtocolError::Invalid("reserved byte of a frame"));
-            }
-            if flags & !(FRAME_PTS | FRAME_KEY | FRAME_CORRUPT) != 0 {
-                return Err(ProtocolError::Invalid("flags of a frame"));
-            }
-            if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
-                return Err(ProtocolError::Invalid("picture size"));
-            }
-            let head = FrameHead {
-                serial,
-                consumed,
-                pts: optional(pts, flags & FRAME_PTS != 0, "pts of a frame")?,
-                width,
-                height,
-                format,
-                stride,
-                range,
-                primaries,
-                transfer,
-                matrix,
-                key: flags & FRAME_KEY != 0,
-                corrupt: flags & FRAME_CORRUPT != 0,
-            };
-            for (plane, &stride) in head.stride.iter().enumerate() {
-                let (row, _rows) = format.plane(plane, width, height);
-                // A row is at most 2 * MAX_DIMENSION bytes: the sums below cannot overflow.
-                let row = u32::try_from(row).map_err(|_| ProtocolError::Invalid("row length"))?;
-                if stride < row || stride - row > MAX_STRIDE_PADDING {
-                    return Err(ProtocolError::Invalid("stride of a frame"));
-                }
-            }
-            if body.len() != head.body_len() {
+            let (_, tail) = tail_of::<FRAME_TAIL>(end)?;
+            let head = frame_head(&tail)?;
+            if len - FRAME_TAIL != head.body_len() {
                 return Err(ProtocolError::Invalid("length of the planes"));
             }
-            Ok((serial, consumed, Record::Frame(head, body)))
+            Ok((head.serial, head.consumed, Ending::Frame(head)))
         }
         TAG_STATUS => {
-            let (body, tail) = tail_of::<STATUS_TAIL>(record)?;
-            if !body.is_empty() {
+            let (_, tail) = tail_of::<STATUS_TAIL>(end)?;
+            if len != STATUS_TAIL {
                 return Err(ProtocolError::Trailing);
             }
             let mut r = Reader::new(&tail);
@@ -729,10 +715,11 @@ pub fn parse_record(record: &[u8]) -> Result<(u32, u64, Record<'_>), ProtocolErr
             if r.u8()? != 0 || r.u8()? != 0 || r.u8()? != 0 {
                 return Err(ProtocolError::Invalid("reserved bytes of a status"));
             }
-            Ok((serial, consumed, Record::Status))
+            Ok((serial, consumed, Ending::Status))
         }
         TAG_END | TAG_ERROR => {
-            let (text, tail) = tail_of::<NOTE_TAIL>(record)?;
+            let (_, tail) = tail_of::<NOTE_TAIL>(end)?;
+            let text_len = len - NOTE_TAIL;
             let mut r = Reader::new(&tail);
             let code = r.i32()?;
             let consumed = r.u64()?;
@@ -741,29 +728,99 @@ pub fn parse_record(record: &[u8]) -> Result<(u32, u64, Record<'_>), ProtocolErr
                 return Err(ProtocolError::Invalid("reserved bytes of a record"));
             }
             if tag == TAG_END {
-                if code != 0 || !text.is_empty() {
+                if code != 0 || text_len != 0 {
                     return Err(ProtocolError::Invalid("end record"));
                 }
-                return Ok((serial, consumed, Record::End));
+                return Ok((serial, consumed, Ending::End));
             }
             if code == 0 {
                 return Err(ProtocolError::Invalid("error without a number"));
             }
-            if text.len() > MAX_ERROR_TEXT {
+            if text_len > MAX_ERROR_TEXT {
                 return Err(ProtocolError::TooLarge {
-                    len: text.len() as u64,
+                    len: text_len as u64,
                     max: MAX_ERROR_TEXT as u64,
                 });
             }
-            let text = std::str::from_utf8(text).map_err(|_| ProtocolError::Utf8)?;
-            Ok((
-                serial,
-                consumed,
-                Record::Error(code, tame(text, MAX_ERROR_TEXT)),
-            ))
+            Ok((serial, consumed, Ending::Error { code, text_len }))
         }
         _ => Err(ProtocolError::Invalid("record tag")),
     }
+}
+
+/// The head of a frame, from the tail of its record: every number checked against its limit, the
+/// strides against the geometry.
+fn frame_head(tail: &[u8; FRAME_TAIL]) -> Result<FrameHead, ProtocolError> {
+    let mut r = Reader::new(tail);
+    let pts = r.i64()?;
+    let consumed = r.u64()?;
+    let serial = r.u32()?;
+    let width = r.u32()?;
+    let height = r.u32()?;
+    let stride = [r.u32()?, r.u32()?, r.u32()?];
+    let format = WireFormat::from_code(r.u8()?).ok_or(ProtocolError::Invalid("frame format"))?;
+    let (range, primaries, transfer, matrix) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+    let flags = r.u8()?;
+    if r.u8()? != 0 {
+        return Err(ProtocolError::Invalid("reserved byte of a frame"));
+    }
+    if flags & !(FRAME_PTS | FRAME_KEY | FRAME_CORRUPT) != 0 {
+        return Err(ProtocolError::Invalid("flags of a frame"));
+    }
+    if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+        return Err(ProtocolError::Invalid("picture size"));
+    }
+    let head = FrameHead {
+        serial,
+        consumed,
+        pts: optional(pts, flags & FRAME_PTS != 0, "pts of a frame")?,
+        width,
+        height,
+        format,
+        stride,
+        range,
+        primaries,
+        transfer,
+        matrix,
+        key: flags & FRAME_KEY != 0,
+        corrupt: flags & FRAME_CORRUPT != 0,
+    };
+    for (plane, &stride) in head.stride.iter().enumerate() {
+        let (row, _rows) = format.plane(plane, width, height);
+        // A row is at most 2 * MAX_DIMENSION bytes: the sums of `body_len` cannot overflow.
+        let row = u32::try_from(row).map_err(|_| ProtocolError::Invalid("row length"))?;
+        if stride < row || stride - row > MAX_STRIDE_PADDING {
+            return Err(ProtocolError::Invalid("stride of a frame"));
+        }
+    }
+    Ok(head)
+}
+
+/// The text of an error record, tamed: foreign bytes.
+///
+/// # Errors
+/// [`ProtocolError::Utf8`].
+pub fn error_text(text: &[u8]) -> Result<String, ProtocolError> {
+    let text = std::str::from_utf8(text).map_err(|_| ProtocolError::Utf8)?;
+    Ok(tame(text, MAX_ERROR_TEXT))
+}
+
+/// Reads one record that lies in memory of its own as a whole. Returns its serial, the number of
+/// packets the helper has taken, and what it says.
+///
+/// # Errors
+/// A [`ProtocolError`] for anything that is not a record of this protocol.
+pub fn parse_record(record: &[u8]) -> Result<(u32, u64, Record<'_>), ProtocolError> {
+    let end = &record[record.len().saturating_sub(MAX_TAIL)..];
+    let (serial, consumed, ending) = parse_ending(end, record.len())?;
+    let body = |len: usize| record.get(..len).ok_or(ProtocolError::Truncated);
+    let record = match ending {
+        Ending::Frame(head) => Record::Frame(head, body(head.body_len())?),
+        Ending::Status => Record::Status,
+        Ending::End => Record::End,
+        Ending::Error { code, text_len } => Record::Error(code, error_text(body(text_len)?)?),
+    };
+    Ok((serial, consumed, record))
 }
 
 #[cfg(test)]

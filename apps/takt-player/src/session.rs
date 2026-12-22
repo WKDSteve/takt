@@ -1061,9 +1061,11 @@ impl Session {
                 let size = own.info.video.map_or("no picture".to_owned(), |video| {
                     format!("{}x{} {:?}", video.width, video.height, video.format)
                 });
-                // The two copies of a picture in this process: out of the
-                // shared memory, and into its frame.
-                let copy = (stats.decode.read_nanos + stats.decode.copy_nanos)
+                // The copy of a picture in this process: out of the shared
+                // memory into its frame.
+                let copy = stats
+                    .decode
+                    .copy_nanos
                     .checked_div(stats.decode.frames)
                     .map_or("-".to_owned(), |nanos| format!("{} us", nanos / 1_000));
                 format!(

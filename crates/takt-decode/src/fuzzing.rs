@@ -7,13 +7,17 @@
 //! the main program does with a record of the decode helper goes through it, with the same
 //! [`Intake`] the real decoder uses: the head of a frame, the copy of its planes into a frame of
 //! the pool, the counts of the window. The frames of the pipe and the ring itself are the business
-//! of `takt_demux::fuzzing`, which feeds the same `takt-ipc`.
+//! of `takt_demux::fuzzing`, which feeds the same `takt-ipc`; here a record also goes through a real
+//! ring once, because that is where the decoder copies the planes from.
 //!
 //! A panic in here is a finding. Besides "does not panic" it checks what the parsers promise:
 //! nothing larger than the limits comes out, a picture lands in a frame of its own size, and the
 //! pool never holds more frames than it was made for.
 
+use std::sync::Arc;
+
 use takt_core::{PixelFormat, Rational};
+use takt_ipc::{Region, ring};
 
 use crate::intake::{Intake, Taken};
 use crate::proto::{
@@ -30,7 +34,8 @@ const SENT: u64 = 8;
 /// Feeds `data` to the reading side. The first byte picks the entry: 0 one record into planar
 /// frames, 1 one record into semi-planar frames, 2 a row of records (each with a `u16` length in
 /// front) into one decoder, 3 the answer to a configuration, 4 what the helper reads (a
-/// configuration, a packet, a flush).
+/// configuration, a packet, a flush), 5 one record that lies in a ring, from the position the next
+/// byte says (so that it wraps anywhere), next to the same record as plain bytes.
 ///
 /// # Panics
 /// When a parser breaks one of its promises: that is what a fuzzer is looking for.
@@ -38,12 +43,13 @@ pub fn read_untrusted(data: &[u8]) {
     let Some((&entry, rest)) = data.split_first() else {
         return;
     };
-    match entry % 5 {
+    match entry % 6 {
         0 => drop(record(&mut intake(Layout::Planar), rest)),
         1 => drop(record(&mut intake(Layout::SemiPlanar), rest)),
         2 => records(rest),
         3 => answer(rest),
-        _ => requests(rest),
+        4 => requests(rest),
+        _ => in_ring(rest),
     }
 }
 
@@ -101,6 +107,56 @@ fn record(intake: &mut Intake, bytes: &[u8]) -> Option<Taken> {
         assert!(!text.chars().any(char::is_control));
     }
     Some(taken)
+}
+
+/// Largest record that goes through the ring of the harness, and the ring.
+const MAX_RECORD: usize = 4096;
+const RING: usize = 8192;
+
+/// One record copied out of a ring, and the same record as plain bytes: the same comes out.
+fn in_ring(data: &[u8]) {
+    let Some((&at, bytes)) = data.split_first() else {
+        return;
+    };
+    let layout = if at & 1 == 0 {
+        Layout::Planar
+    } else {
+        Layout::SemiPlanar
+    };
+    let region = Arc::new(Region::heap(RING));
+    let Ok((mut writer, mut reader)) = ring::pair(&region, MAX_RECORD) else {
+        return;
+    };
+    // Moves the record on, up to the end of the ring.
+    let ahead = [0u8; MAX_RECORD];
+    let mut out = Vec::new();
+    for len in [MAX_RECORD, usize::from(at) * 16] {
+        assert_eq!(writer.try_write(&[&ahead[..len]]), Ok(true));
+        assert_eq!(reader.try_read(&mut out), Ok(true));
+    }
+    if writer.try_write(&[bytes]) != Ok(true) {
+        return; // larger than a record of this ring
+    }
+    let Ok(Some(record)) = reader.peek() else {
+        panic!("the record that was just written is not there");
+    };
+    let mut from_ring = intake(layout);
+    let mut from_bytes = intake(layout);
+    match (from_ring.accept(&record), from_bytes.accept(bytes)) {
+        (Ok(Taken::Frame(a)), Ok(Taken::Frame(b))) => {
+            let (a, b) = (a.frame.get(), b.frame.get());
+            assert_eq!(a.meta(), b.meta());
+            for plane in 0..a.meta().format.planes() {
+                assert_eq!(a.plane(plane), b.plane(plane));
+            }
+        }
+        (Ok(Taken::End), Ok(Taken::End)) | (Ok(Taken::Nothing), Ok(Taken::Nothing)) => {}
+        (Err(a), Err(b)) => assert_eq!(a, b),
+        (a, b) => panic!("{a:?} out of the ring, {b:?} out of plain bytes"),
+    }
+    assert_eq!(from_ring.last_error(), from_bytes.last_error());
+    record.finish();
+    assert_eq!(reader.pending(), Ok(0));
 }
 
 /// Records one after the other into one decoder, as a ring delivers them. The pictures are held
@@ -289,6 +345,17 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("config", with(4, &config.encode())),
         ("packet", with(4, &packet)),
         ("flush", with(4, &proto::flush(7))),
+        // Their heads lie 16 and 32 bytes before the end of the ring: the planes wrap.
+        ("ring-planar", {
+            let mut out = vec![5, 254];
+            out.extend_from_slice(&sample_frame(WireFormat::Yuv444P8, 0, 1));
+            out
+        }),
+        ("ring-p010", {
+            let mut out = vec![5, 253];
+            out.extend_from_slice(&sample_frame(WireFormat::Yuv420P10, 0, 1));
+            out
+        }),
     ]
 }
 
@@ -300,7 +367,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 13);
+        assert_eq!(seeds.len(), 15);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);

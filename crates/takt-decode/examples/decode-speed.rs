@@ -174,14 +174,12 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         first_picture.unwrap_or_default()
     );
     if stats.frames > 0 {
-        let both = stats.read_nanos + stats.copy_nanos;
         println!(
-            "per picture ({:.1} MiB): {} us out of the ring, {} us into the pool; both {:.2} GiB/s, {:.1} % of the run",
+            "per picture ({:.1} MiB): {} us out of the ring into the pool; {:.2} GiB/s, {:.1} % of the run",
             stats.copied_bytes as f64 / stats.frames as f64 / 1_048_576.0,
-            stats.read_nanos / stats.frames / 1_000,
             stats.copy_nanos / stats.frames / 1_000,
-            2.0 * stats.copied_bytes as f64 / 1_073_741_824.0 / (both as f64 / 1e9),
-            both as f64 / 1e7 / seconds
+            stats.copied_bytes as f64 / 1_073_741_824.0 / (stats.copy_nanos as f64 / 1e9),
+            stats.copy_nanos as f64 / 1e7 / seconds
         );
     }
     println!(

@@ -182,7 +182,6 @@ pub struct Decoder {
     decoder: String,
     window: u64,
     max_packet: usize,
-    scratch: Vec<u8>,
     out: Vec<u8>,
     /// Set when the helper was caught lying: nothing it wrote is handed out any more.
     failed: Option<DecodeError>,
@@ -268,7 +267,6 @@ impl Decoder {
             decoder: configured.decoder,
             window: u64::from(options.window.max(1)),
             max_packet,
-            scratch: Vec::new(),
             out: Vec::new(),
             failed: None,
         })
@@ -381,7 +379,8 @@ impl Decoder {
     /// The next picture if one is there.
     ///
     /// Does not wait; made to be polled by the thread that feeds the decoder. The picture is
-    /// copied out of the shared memory into a frame of the pool before anything looks at it.
+    /// copied out of the shared memory straight into a frame of the pool, after the end of its
+    /// record was copied out and checked.
     ///
     /// # Errors
     /// [`DecodeError::Helper`] when the helper is gone. Records it wrote before are handed out
@@ -405,15 +404,17 @@ impl Decoder {
             if !self.intake.ready() {
                 return Ok(Next::PoolExhausted);
             }
-            let started = Instant::now();
-            match self.ring.try_read(&mut self.scratch) {
-                Ok(true) => self
-                    .intake
-                    .read_took(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)),
-                Ok(false) => return Ok(Next::Idle),
-                Err(err) => return Err(self.fail(err)),
-            }
-            match self.intake.accept(&self.scratch) {
+            let taken = match self.ring.peek() {
+                Ok(Some(record)) => {
+                    let taken = self.intake.accept(&record);
+                    // Whatever it was, it has been copied out: its room is the helper's again.
+                    record.finish();
+                    taken
+                }
+                Ok(None) => return Ok(Next::Idle),
+                Err(err) => Err(err),
+            };
+            match taken {
                 Ok(Taken::Frame(decoded)) => return Ok(Next::Frame(decoded)),
                 Ok(Taken::End) => return Ok(Next::End),
                 Ok(Taken::Nothing) => {}
