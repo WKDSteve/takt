@@ -701,7 +701,7 @@ impl PlayerApp {
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.strong("Diagnostics (F3 hides, F4 saves)");
+                    overlay_title(ui);
                     egui::Grid::new("diagnostics-grid")
                         .num_columns(2)
                         .spacing([12.0, 2.0])
@@ -978,6 +978,14 @@ impl eframe::App for PlayerApp {
         // The position moves on: repaint with the next display refresh.
         ctx.request_repaint();
     }
+}
+
+/// The head line of the overlay, in the color of plain text: egui draws
+/// `strong` in the text color of a pressed button, which is made for the
+/// accent under it and not for the ground of the window (`clippy.toml` keeps
+/// `strong` out).
+fn overlay_title(ui: &mut egui::Ui) {
+    ui.label("Diagnostics (F3 hides, F4 saves)");
 }
 
 /// The classes of the error histogram as bars, the fullest one wide.
@@ -1336,5 +1344,56 @@ mod tests {
             },
         )]);
         assert_eq!(asked, [Command::SeekTo(12_345)]);
+    }
+
+    /// The contrast of two colors after WCAG 2, from 1 (the same) to 21.
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let luminance = |c: egui::Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn the_head_line_of_the_overlay_is_readable_in_both_themes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            ctx.set_theme(theme);
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, overlay_title);
+            });
+            let colors: Vec<egui::Color32> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .map(|text| {
+                    let color = text.galley.job.sections[0].format.color;
+                    if color == egui::Color32::PLACEHOLDER {
+                        text.fallback_color
+                    } else {
+                        color
+                    }
+                })
+                .collect();
+            let visuals = ctx.style().visuals.clone();
+            assert_eq!(visuals.dark_mode, theme == egui::Theme::Dark);
+            assert_eq!(colors.len(), 1, "{theme:?}: one line of text");
+            // The frame of the overlay is a popup: the ground is the window fill.
+            let ratio = contrast(colors[0], visuals.window_fill);
+            assert!(ratio >= 4.5, "{theme:?}: contrast {ratio:.1}");
+            // A pressed button keeps its own text color, on the accent.
+            let pressed = visuals.widgets.active;
+            let ratio = contrast(pressed.text_color(), pressed.weak_bg_fill);
+            assert!(
+                ratio >= 4.5,
+                "{theme:?}: pressed button, contrast {ratio:.1}"
+            );
+        }
     }
 }

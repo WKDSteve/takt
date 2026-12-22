@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Strong text: egui takes the text color of a pressed button for it, white on the white of a window in the light theme
+# (src/theme.rs). Plain text (`ui.label`) is as dark as it gets; for another color name it (`RichText::color`).
+disallowed-methods = [
+    { path = "egui::Ui::strong", reason = "invisible in the light theme, use ui.label" },
+    { path = "egui::RichText::strong", reason = "invisible in the light theme, use RichText::color" },
+    { path = "egui::WidgetText::strong", reason = "invisible in the light theme, use RichText::color" },
+]

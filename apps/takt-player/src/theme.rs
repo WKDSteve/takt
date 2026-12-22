@@ -79,6 +79,7 @@ mod tests {
             assert_eq!(v.hyperlink_color, color(p.accent));
             assert_eq!(v.widgets.inactive.fg_stroke.color, color(p.text));
             assert_eq!(v.widgets.active.bg_fill, color(p.accent));
+            assert_eq!(v.widgets.active.text_color(), color(p.accent_text));
             assert_eq!(v.error_fg_color, color(p.bad));
         }
     }
