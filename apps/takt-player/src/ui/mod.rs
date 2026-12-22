@@ -761,7 +761,9 @@ impl PlayerApp {
 
 /// The keys of this frame, as commands, in the order they came. Arrow left and
 /// right and the space bar are the player's alone: no widget of this pass sees
-/// them ([`take_player_keys`]). In a text field the space bar writes a space.
+/// them ([`take_player_keys`]). A text field that has the focus keeps every
+/// character and the keys of its caret, so there only Escape and the function
+/// keys are commands.
 fn commands(ctx: &egui::Context) -> Vec<Command> {
     let writing = text_field_has_focus(ctx);
     let commands = ctx.input(|input| {
@@ -775,25 +777,26 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
                     repeat: false,
                     ..
                 } => match key {
-                    egui::Key::Space if !writing => Some(command_for(Key::Space)),
                     egui::Key::Escape => Some(command_for(Key::Escape)),
-                    egui::Key::ArrowLeft => Some(command_for(Key::Left)),
-                    egui::Key::ArrowRight => Some(command_for(Key::Right)),
-                    egui::Key::Home => Some(command_for(Key::Home)),
                     egui::Key::F3 => Some(command_for(Key::F3)),
                     egui::Key::F4 => Some(command_for(Key::F4)),
                     egui::Key::F6 => Some(command_for(Key::F6)),
+                    egui::Key::F8 => Some(command_for(Key::F8)),
+                    _ if writing => None,
+                    egui::Key::Space => Some(command_for(Key::Space)),
+                    egui::Key::ArrowLeft => Some(command_for(Key::Left)),
+                    egui::Key::ArrowRight => Some(command_for(Key::Right)),
+                    egui::Key::Home => Some(command_for(Key::Home)),
                     egui::Key::Num9 => Some(command_for(Key::Nine)),
                     egui::Key::Num0 => Some(command_for(Key::Zero)),
                     egui::Key::M => Some(command_for(Key::M)),
-                    egui::Key::F8 => Some(command_for(Key::F8)),
                     egui::Key::J => Some(command_for(Key::J)),
                     egui::Key::Z => Some(command_for(Key::Z)),
                     egui::Key::X => Some(command_for(Key::X)),
                     _ => None,
                 },
                 // Characters that sit on different keys per layout come as text.
-                egui::Event::Text(text) => match text.as_str() {
+                egui::Event::Text(text) if !writing => match text.as_str() {
                     "?" => Some(command_for(Key::Question)),
                     ">" => Some(command_for(Key::Greater)),
                     "<" => Some(command_for(Key::Less)),
@@ -804,7 +807,9 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
             })
             .collect()
     });
-    take_player_keys(ctx, writing);
+    if !writing {
+        take_player_keys(ctx);
+    }
     commands
 }
 
@@ -815,16 +820,16 @@ fn text_field_has_focus(ctx: &egui::Context) -> bool {
         .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
 }
 
-/// Takes arrow left and right, and the space bar outside a text field, out of
-/// the input of this pass, with every modifier and with the repeats of a held
-/// key.
+/// Takes arrow left and right and the space bar out of the input of this pass,
+/// with every modifier and with the repeats of a held key. Not for a text field:
+/// it moves its caret with the arrows and writes a space.
 ///
 /// egui moves the focus with the arrows, and a slider that has it goes a step:
 /// the timeline then jumped to its own position plus 1 ms, over the jump by
 /// 5 s. The space bar clicks the button that has the focus: on "Pause" that
 /// undid the command, on any other button it did two things. Tab, arrow up and
 /// arrow down still move the focus, Enter still clicks.
-fn take_player_keys(ctx: &egui::Context, writing: bool) {
+fn take_player_keys(ctx: &egui::Context) {
     let mut arrows = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| match event {
@@ -840,7 +845,7 @@ fn take_player_keys(ctx: &egui::Context, writing: bool) {
                 key: egui::Key::Space,
                 pressed: true,
                 ..
-            } => writing,
+            } => false,
             _ => true,
         });
     });
@@ -1317,9 +1322,9 @@ mod tests {
 
     #[test]
     fn the_arrows_jump_five_seconds_whatever_widget_has_the_focus() {
-        // 1 "Pause", 2 the timeline, 3 "Mute", 4 the volume, 5 its number.
+        // 1 "Pause", 2 the timeline, 3 "Mute", 4 the volume.
         let mut seen = Vec::new();
-        for stop in 1..=5 {
+        for stop in 1..=4 {
             let mut bar = Bar::new();
             let id = bar.focus(stop);
             assert!(!seen.contains(&id), "stop {stop} is a widget of its own");
@@ -1380,6 +1385,96 @@ mod tests {
             written.as_deref().is_some_and(|text| text.ends_with(' ')),
             "{written:?}"
         );
+    }
+
+    /// The keys that write a character, as the window sends them: the key and its
+    /// character. The last four sit on other keys per layout.
+    fn characters() -> Vec<(Vec<egui::Event>, Key)> {
+        let typed = |key, text: &str| {
+            vec![
+                key_event(key, true, false),
+                egui::Event::Text(text.to_owned()),
+            ]
+        };
+        vec![
+            (typed(egui::Key::Num9, "9"), Key::Nine),
+            (typed(egui::Key::Num0, "0"), Key::Zero),
+            (typed(egui::Key::M, "m"), Key::M),
+            (typed(egui::Key::J, "j"), Key::J),
+            (typed(egui::Key::Z, "z"), Key::Z),
+            (typed(egui::Key::X, "x"), Key::X),
+            (vec![egui::Event::Text("#".to_owned())], Key::Hash),
+            (vec![egui::Event::Text("?".to_owned())], Key::Question),
+            (vec![egui::Event::Text(">".to_owned())], Key::Greater),
+            (vec![egui::Event::Text("<".to_owned())], Key::Less),
+        ]
+    }
+
+    #[test]
+    fn a_character_is_a_command_outside_the_number_and_text_inside_it() {
+        // 1 "Pause", 2 the timeline, 3 "Mute", 4 the volume, 5 its number.
+        for stop in 1..=5 {
+            for (events, key) in characters() {
+                let mut bar = Bar::new();
+                bar.focus(stop);
+                let want = if stop == 5 {
+                    vec![]
+                } else {
+                    vec![command_for(key)]
+                };
+                assert_eq!(bar.pass(events).0, want, "stop {stop}, {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_typed_for_the_volume_is_the_volume_and_nothing_else() {
+        let mut bar = Bar::new();
+        let id = bar.focus(5);
+        let written = |bar: &Bar| bar.ctx.data(|data| data.get_temp::<String>(id));
+        let mut volume = None;
+        // The focus selects the whole number, the first character replaces it.
+        for (key, text) in [
+            (egui::Key::Num0, "0"),
+            (egui::Key::Period, "."),
+            (egui::Key::Num9, "9"),
+        ] {
+            let (asked, changed) = bar.pass(vec![
+                key_event(key, true, false),
+                egui::Event::Text(text.to_owned()),
+            ]);
+            assert_eq!(asked, [], "{text}");
+            volume = changed.or(volume);
+        }
+        assert_eq!(written(&bar).as_deref(), Some("0.9"));
+        assert_eq!(volume, Some(0.9));
+
+        // The arrows and Home move the caret, not the film and not the focus.
+        for (key, text, want) in [
+            (egui::Key::ArrowLeft, "1", "0.19"),
+            (egui::Key::Home, "2", "20.19"),
+            (egui::Key::ArrowRight, "3", "203.19"),
+        ] {
+            assert_eq!(bar.press(key).0, [], "{key:?}");
+            assert_eq!(bar.focused(), Some(id), "{key:?}: the focus stays");
+            bar.pass(vec![egui::Event::Text(text.to_owned())]);
+            assert_eq!(written(&bar).as_deref(), Some(want), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn escape_and_the_function_keys_are_commands_in_the_number_too() {
+        for (key, want) in [
+            (egui::Key::F3, Key::F3),
+            (egui::Key::F4, Key::F4),
+            (egui::Key::F6, Key::F6),
+            (egui::Key::F8, Key::F8),
+            (egui::Key::Escape, Key::Escape),
+        ] {
+            let mut bar = Bar::new();
+            bar.focus(5);
+            assert_eq!(bar.press(key).0, [command_for(want)], "{key:?}");
+        }
     }
 
     #[test]

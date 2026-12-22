@@ -2,6 +2,8 @@
 
 Erzeugt aus `BINDINGS` in `apps/takt-player/src/app.rs`; der Test `docs_keys_md_is_the_table` hält die Datei daran fest (neu schreiben: `TAKT_WRITE_KEYS=1 cargo test -p takt-player docs_keys_md`). Das Hilfe-Overlay (`?`) zeigt dieselbe Tabelle.
 
+Hat die Zahl neben dem Regler der Lautstärke den Fokus, gehören ihr alle Zeichen, die Leertaste, `Left`, `Right` und `Home`; Kommandos sind dort nur `Escape` und die F-Tasten.
+
 | Taste | Wirkung |
 |---|---|
 | `Space` | play / pause |
