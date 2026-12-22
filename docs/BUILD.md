@@ -112,7 +112,7 @@ cargo test -p takt-demux
 cargo run -p takt-demux --bin takt-demux-helper -- --about
 ```
 
-Erwartet: die Tests `with_ffmpeg::*` laufen grün (MKV, MP4 und WebM Paket für Paket gegen `ffprobe` aus `FFMPEG_DIR\bin`, Sprünge, abgeschnittene und beschädigte Dateien, `the_ffmpeg_of_the_helper_is_an_lgpl_build`), und `--about` nennt `libavformat 63.x` und „LGPL version 3 or later“. Die DLLs müssen zur Laufzeit gefunden werden, wie bei libmpv: im `PATH` oder neben `takt-demux-helper.exe`.
+Erwartet: die Tests `with_ffmpeg::*` laufen grün (MKV, MP4 und WebM Paket für Paket samt Seitendaten gegen `ffprobe` aus `FFMPEG_DIR\bin`, Sprünge, abgeschnittene und beschädigte Dateien, `the_ffmpeg_of_the_helper_is_an_lgpl_build`), und `--about` nennt `libavformat 63.x` und „LGPL version 3 or later“. Die DLLs müssen zur Laufzeit gefunden werden, wie bei libmpv: im `PATH` oder neben `takt-demux-helper.exe`.
 
 Unter Linux dasselbe mit dem Archiv `linux64-lgpl-shared` von BtbN:
 
@@ -138,7 +138,7 @@ cargo test -p takt-demux -p takt-decode
 cargo run -p takt-decode --bin takt-decode-helper -- --about
 ```
 
-Erwartet: die Tests `with_ffmpeg::*` von `takt-decode` laufen grün (jedes Bild von sechs Clips Byte für Byte gegen das Programm `ffmpeg` aus `FFMPEG_DIR\bin`, dasselbe als NV12 und P010, ein Pool von zwei Frames, Sprünge, beschädigte Pakete), und `--about` nennt `libavcodec 63.x`, „LGPL version 3 or later“ und je Codec seinen Decoder (`av1: decoder libdav1d`). Die Clips stammen aus `scripts/make-decode-clips.py`. Unter Linux wie bei `takt-demux` mit `LD_LIBRARY_PATH`. Die CI lässt das im selben Job laufen wie `takt-demux` (Ubuntu und Windows).
+Erwartet: die Tests `with_ffmpeg::*` von `takt-decode` laufen grün (jedes Bild von sechs Clips Byte für Byte gegen das Programm `ffmpeg` aus `FFMPEG_DIR\bin`, dasselbe als NV12 und P010, ein Pool von zwei Frames, Sprünge, eine Konfiguration, die mitten in der Datei wechselt, beschädigte Pakete), und `--about` nennt `libavcodec 63.x`, „LGPL version 3 or later“ und je Codec seinen Decoder (`av1: decoder libdav1d`). Die Clips stammen aus `scripts/make-decode-clips.py` und `scripts/make-side-data-clips.py`. Unter Linux wie bei `takt-demux` mit `LD_LIBRARY_PATH`. Die CI lässt das im selben Job laufen wie `takt-demux` (Ubuntu und Windows).
 
 **Die eigene Pipeline im Player.** In einem Build mit `FFMPEG_DIR` spielt `takt-player` Dateien auch über die eigene Pipeline (`SoftwareBackend`): `F6` schaltet zwischen libmpv und ihr um, die Datei läuft an derselben Stelle weiter; `TAKT_PIPELINE=own` startet gleich mit ihr. Der Knopf „Pipeline: …“ in der Leiste tut dasselbe wie `F6`. Vorerst nur das Bild, ohne Ton, Untertitel und Spurwahl. Der Player sucht die beiden Hilfsprogramme neben sich (`TAKT_HELPER_DIR` nennt einen anderen Ordner); aus dem Checkout baut `cargo build -p takt-demux -p takt-decode -p takt-player` alle drei in denselben Ordner. Ohne FFmpeg gebaut oder ohne die Hilfsprogramme endet das Öffnen mit dem Grund in der Leiste, und was lief, läuft weiter.
 

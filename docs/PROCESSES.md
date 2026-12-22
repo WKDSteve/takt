@@ -38,6 +38,39 @@ No console window opens for a helper (`CREATE_NO_WINDOW`).
 | `takt-decode-helper` | `takt_decode::Decoder`, one per video stream that is decoded in software | Decodes H.264, HEVC and VP9 with libavcodec and AV1 with dav1d (libavcodec's decoder `libdav1d`; FFmpeg 9.0, LGPL, dynamically linked) and writes the pictures into the ring. It gets no file and no handle but its pipes and the ring: the compressed packets come from the parent over the control pipe, at most a fixed number at a time. It decodes the codecs of a fixed list and nothing else. | 3 GiB of memory, packets up to 8 MiB, a ring for three pictures of the stream's size (16 MiB to 1 GiB), 10 s to open the decoder |
 | `takt-ipc-probe` | the tests of `takt-ipc` only | A helper that hangs, floods, lies or dies on demand. Not part of any product. | set by each test |
 
+### What a packet carries besides its data
+
+A container can say something about a single packet: libavcodec calls it side data and has some
+forty types of it. `takt-demux-helper` passes on the types a part of Takt uses, or an open task
+needs, and throws the others away; the parent knows no way to receive them.
+
+| Side data of libavcodec | | Why |
+|---|---|---|
+| `NEW_EXTRADATA` | passed on | The codec configuration changes in the middle of the file (an MP4 track with several sample descriptions). `takt-decode` hands it to the decoder; without it the rest of such a file does not decode. |
+| `SKIP_SAMPLES` | passed on | Samples to throw away after decoding: the delay of the encoder at the start, the padding at the end. The sound of the own pipeline needs it (`takt/eigene-pipeline-ton`). Its two "reason" bytes stay behind: nothing would read them. |
+| `DYNAMIC_HDR10_PLUS` and other metadata of the picture | dropped | No tone mapping of Takt uses metadata that changes with the picture. The static values (`takt/takt-gpu-hdr-metadaten-und-chroma-lage`: mastering display, MaxCLL) are no side data of a packet in the containers Takt opens: they belong to the stream, or stand in the bitstream. |
+| `MATROSKA_BLOCKADDITIONAL` | dropped | Mostly the alpha plane of VP9; the decoder takes no picture with alpha. |
+| `PALETTE`, `PARAM_CHANGE`, `ENCRYPTION_INFO`, `WEBVTT_*` and the rest | dropped | For codecs Takt does not decode, for encrypted files it does not play, or for text it does not show yet. |
+
+A record of the ring is the data, the side data and the tail; all numbers are little endian:
+
+```text
+record      data | side data | tail (48 bytes; at 40 the length of the side data, u32)
+side data   entries, each: kind u32 | length u32 | bytes
+  kind 1    new extradata: 1 byte to 1 MiB
+  kind 2    skip samples: start u32 | end u32
+```
+
+Every kind occurs at most once, so a packet has at most two entries and 1 MiB and 24 bytes of them.
+The parent copies the record out of the shared memory once and reads lengths and entries from that
+copy. A packet without side data has the length 0 there, and nothing is allocated for it. A helper
+that sends an unknown kind, one twice or a wrong length is ended.
+
+libavformat announces a new configuration once, with the packet it starts at. If a seek throws that
+packet away, or it is too large for a record, the rest of the stream would not decode; so the helper
+keeps the last configuration of each stream that has changed and sends it again with the first packet
+of the stream after a seek, or after a packet that was dropped.
+
 Neither helper is confined by the operating system beyond the rules above (no restricted token or
 AppContainer under Windows, no seccomp or Landlock under Linux): the open point of
 `docs/reviews/phase-1.md`. The decode helper needs even less than the demux helper for that step:

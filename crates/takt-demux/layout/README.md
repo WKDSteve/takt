@@ -1,6 +1,6 @@
 # Layout-Probe für die FFmpeg-Bindings
 
-`src/bin/takt-demux-helper/ffi.rs` liest einige Felder von vier FFmpeg-Strukturen direkt (libavformat hat dafür keine Zugriffsfunktionen) und deklariert deshalb deren Anfang von Hand. Die Offsets dort sind als Konstanten zur Compile-Zeit geprüft, gegen die Zahlen, die `layout.c` aus den echten Headern druckt. Stand: FFmpeg 9.0 (libavformat 63, libavcodec 63, libavutil 61), gemessen am 2026-11-17 für `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-gnu`, beide gleich.
+`src/bin/takt-demux-helper/ffi.rs` liest einige Felder von fünf FFmpeg-Strukturen direkt (libavformat hat dafür keine Zugriffsfunktionen) und deklariert deshalb deren Anfang von Hand. Die Offsets dort sind als Konstanten zur Compile-Zeit geprüft, gegen die Zahlen, die `layout.c` aus den echten Headern druckt. Stand: FFmpeg 9.0 (libavformat 63, libavcodec 63, libavutil 61), gemessen am 2026-11-17 für `x86_64-pc-windows-msvc` und `x86_64-unknown-linux-gnu`, beide gleich (die Seitendaten der Pakete, `AVPacketSideData`, seit 2026-12-22).
 
 Bei einer neuen Hauptversion von FFmpeg: Probe laufen lassen, Ausgabe mit den `assert!`-Zeilen in `src/bin/takt-demux-helper/ffi.rs` vergleichen, Strukturen und Zahlen nachziehen, danach die Versionsnummern in `build.rs` und `src/bin/takt-demux-helper/ffi.rs` anheben. Der Build verweigert Header einer anderen Hauptversion, der Helper zur Laufzeit Bibliotheken einer anderen.
 
