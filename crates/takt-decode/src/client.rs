@@ -313,7 +313,8 @@ impl Decoder {
         if !self.can_send() {
             return Ok(Sent::WindowFull);
         }
-        if packet.data.len() > self.max_packet {
+        let new_extradata = packet.side_data.new_extradata.as_deref().unwrap_or(&[]);
+        if packet.data.len().saturating_add(new_extradata.len()) > self.max_packet {
             return Ok(Sent::TooLarge);
         }
         let head = PacketHead {
@@ -327,7 +328,8 @@ impl Decoder {
         };
         self.out.clear();
         self.out.extend_from_slice(&packet.data);
-        self.out.extend_from_slice(&head.tail());
+        self.out.extend_from_slice(new_extradata);
+        self.out.extend_from_slice(&head.tail(new_extradata.len()));
         self.helper.send(proto::kind::PACKET, 0, &self.out)?;
         self.intake.sent();
         Ok(Sent::Taken)

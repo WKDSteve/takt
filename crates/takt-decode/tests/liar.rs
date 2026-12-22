@@ -20,7 +20,7 @@ use takt_decode::proto::{
 };
 use takt_decode::{BackendOptions, DecodeError, Decoder, Next, Options, Sent, SoftwareBackend};
 use takt_demux::proto::{MediaInfo, PacketHead as DemuxPacketHead};
-use takt_demux::{Packet, StreamInfo, StreamKind, VideoParams};
+use takt_demux::{Packet, SideData, StreamInfo, StreamKind, VideoParams};
 use takt_ipc::child::{HelperContext, RingEnd, connect};
 use takt_ipc::message::kind as core_kind;
 use takt_ipc::ring::RingWriter;
@@ -206,7 +206,7 @@ fn lie() -> ExitCode {
     let Some(packet) = wait_for(&mut ctx, proto::kind::PACKET) else {
         return ExitCode::from(2);
     };
-    let serial = parse_packet(&packet.payload).map_or(0, |(_, head)| head.serial);
+    let serial = parse_packet(&packet.payload).map_or(0, |packet| packet.head.serial);
     let planes = [128u8; PLANES];
     match mode.as_str() {
         "honest" => {
@@ -290,7 +290,7 @@ fn honest_demuxer() -> ExitCode {
             key: n == 0,
             ..DemuxPacketHead::default()
         };
-        write(&mut ring, &ctx, &[b"a packet", &head.tail()]);
+        write(&mut ring, &ctx, &[b"a packet", &head.tail(0)]);
     }
     write(&mut ring, &ctx, &[&takt_demux::proto::end_tail(0, 0)]);
     linger(ctx)
@@ -339,6 +339,7 @@ fn packet() -> Packet {
         discard: false,
         position: None,
         data: b"a packet".to_vec(),
+        side_data: SideData::default(),
     }
 }
 

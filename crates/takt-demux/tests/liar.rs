@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     if std::env::args().any(|arg| arg.starts_with("--takt-ipc=")) {
         return lie();
     }
-    let cases: [(&str, fn()); 9] = [
+    let cases: [(&str, fn()); 10] = [
         ("an_honest_stream_arrives", an_honest_stream_arrives as fn()),
         (
             "a_stream_table_with_a_zero_time_base_ends_the_helper",
@@ -49,6 +49,10 @@ fn main() -> ExitCode {
         (
             "a_record_that_is_no_record_ends_the_helper",
             a_record_that_is_no_record_ends_the_helper,
+        ),
+        (
+            "side_data_that_is_none_ends_the_helper",
+            side_data_that_is_none_ends_the_helper,
         ),
         (
             "an_answer_to_another_seek_ends_the_helper",
@@ -120,7 +124,7 @@ fn write(ring: &mut RingWriter, ctx: &HelperContext, parts: &[&[u8]]) {
 }
 
 fn packet(ring: &mut RingWriter, ctx: &HelperContext, data: &[u8], head: &PacketHead) {
-    write(ring, ctx, &[data, &head.tail()]);
+    write(ring, ctx, &[data, &head.tail(0)]);
 }
 
 /// Stays alive (and beating) until the parent ends it.
@@ -190,6 +194,15 @@ fn lie() -> ExitCode {
                 ..good
             };
             packet(&mut ring, &ctx, b"lie", &head);
+        }
+        "side-data" => {
+            let _ = ctx.send(proto::kind::OPENED, 0, &opened);
+            let mut side = Vec::new();
+            proto::put_side_data(&mut side, Some(b"avcC"), None);
+            write(&mut ring, &ctx, &[b"fine", &side, &good.tail(side.len())]);
+            // The entry says it is longer than what the helper wrote.
+            side[4] += 1;
+            write(&mut ring, &ctx, &[b"lie", &side, &good.tail(side.len())]);
         }
         "no-record" => {
             let _ = ctx.send(proto::kind::OPENED, 0, &opened);
@@ -341,6 +354,10 @@ fn a_timestamp_that_is_the_no_value_number_ends_the_helper() {
 
 fn a_record_that_is_no_record_ends_the_helper() {
     fails_with("no-record", 0, &ProtocolError::Invalid("tag of a record"));
+}
+
+fn side_data_that_is_none_ends_the_helper() {
+    fails_with("side-data", 1, &ProtocolError::Truncated);
 }
 
 fn an_answer_to_another_seek_ends_the_helper() {

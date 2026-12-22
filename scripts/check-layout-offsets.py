@@ -29,6 +29,7 @@ CRATES = {
 # names the first member of the union the C struct holds.
 ALIASES = {
     ("AVCodec", "kind"): "type",
+    ("AVPacketSideData", "kind"): "type",
     ("AVChannelLayout", "mask"): "u",
 }
 

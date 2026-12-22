@@ -20,9 +20,9 @@ use takt_ipc::message::{Fault, Hello, MAX_FAULT_TEXT, Progress, kind as core_kin
 use takt_ipc::ring::{self, RECORD_HEAD, RingReader, RingWriter, WORD_HEAD, WORD_TAIL};
 
 use crate::proto::{
-    self, AudioParams, MAX_ERROR_TEXT, MAX_EXTRADATA, MAX_STREAMS, MediaInfo, PACKET_TAIL,
-    PacketHead, Record, Seek, StreamInfo, StreamKind, VideoParams, dropped_record, end_tail,
-    parse_record,
+    self, AudioParams, MAX_ERROR_TEXT, MAX_EXTRADATA, MAX_SIDE_DATA, MAX_STREAMS, MediaInfo,
+    PACKET_TAIL, PacketHead, Record, Seek, SkipSamples, StreamInfo, StreamKind, VideoParams,
+    dropped_record, end_tail, parse_record, put_side_data,
 };
 
 /// Largest frame the harness lets the decoder take.
@@ -146,7 +146,21 @@ fn checked_record(bytes: &mut Vec<u8>, streams: &[StreamInfo]) {
     };
     match record {
         Record::Packet(packet) => {
-            assert_eq!(packet.data.len() + PACKET_TAIL, len);
+            // What was accepted, a sender can send: the same entries take the bytes they took.
+            let side = &packet.side_data;
+            let mut again = Vec::new();
+            put_side_data(&mut again, side.new_extradata.as_deref(), side.skip_samples);
+            assert!(again.len() <= MAX_SIDE_DATA);
+            assert_eq!(again.is_empty(), side.is_empty());
+            assert_eq!(packet.data.len() + again.len() + PACKET_TAIL, len);
+            if let Some(extradata) = &side.new_extradata {
+                assert!((1..=MAX_EXTRADATA).contains(&extradata.len()));
+            }
+            again.extend_from_slice(&PacketHead::default().tail(again.len()));
+            let Ok((_, Record::Packet(second))) = parse_record(&mut again, streams) else {
+                panic!("side data that was accepted is refused");
+            };
+            assert_eq!(&second.side_data, side);
             let stream = &streams[packet.stream as usize];
             for time in [packet.pts, packet.dts, packet.duration]
                 .into_iter()
@@ -385,7 +399,15 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         discard: false,
     };
     let mut packet = b"compressed data".to_vec();
-    packet.extend_from_slice(&head.tail());
+    packet.extend_from_slice(&head.tail(0));
+    // The entries of the side data, one alone and both kinds.
+    let skip = SkipSamples { start: 312, end: 0 };
+    let mut skipping = b"sound".to_vec();
+    put_side_data(&mut skipping, None, Some(skip));
+    skipping.extend_from_slice(&PacketHead { stream: 1, ..head }.tail(16));
+    let mut changing = b"picture".to_vec();
+    put_side_data(&mut changing, Some(&[1, 100, 0, 10]), Some(skip));
+    changing.extend_from_slice(&head.tail(28));
     let mut failed = b"Invalid data found when processing input".to_vec();
     failed.extend_from_slice(&end_tail(1, -1_094_995_529));
     let end = end_tail(1, 0).to_vec();
@@ -467,6 +489,8 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             ),
         ),
         ("ring-parts", in_parts),
+        ("record-skip-samples", with(3, &skipping)),
+        ("record-new-extradata", with(3, &changing)),
     ]
 }
 
@@ -477,7 +501,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 9);
+        assert_eq!(seeds.len(), 11);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);
@@ -486,7 +510,7 @@ mod tests {
         let table = &seeds[1].1[1..];
         assert_eq!(MediaInfo::parse(table), Ok(sample_table()));
         let streams = streams();
-        for (name, bytes) in &seeds[3..7] {
+        for (name, bytes) in seeds[3..7].iter().chain(&seeds[9..]) {
             assert!(
                 parse_record(&mut bytes[1..].to_vec(), &streams).is_ok(),
                 "{name}"

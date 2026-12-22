@@ -62,4 +62,6 @@ pub mod fuzzing;
 pub mod proto;
 
 pub use client::{DemuxError, Demuxer, Event, HELPER_NAME, Options};
-pub use proto::{AudioParams, MediaInfo, Packet, StreamInfo, StreamKind, VideoParams};
+pub use proto::{
+    AudioParams, MediaInfo, Packet, SideData, SkipSamples, StreamInfo, StreamKind, VideoParams,
+};

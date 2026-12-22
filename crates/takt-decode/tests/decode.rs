@@ -215,6 +215,20 @@ mod with_ffmpeg {
     /// The pictures of `file` as the `ffmpeg` program of the helper's FFmpeg decodes them: each
     /// one its three planes, row after row without padding.
     fn reference(file: &Path, width: u32, height: u32, sample: usize) -> Vec<Vec<u8>> {
+        let raw = raw_reference(file);
+        let picture = picture_len(width, height, sample);
+        assert_eq!(raw.len() % picture, 0, "whole pictures");
+        raw.chunks(picture).map(<[u8]>::to_vec).collect()
+    }
+
+    /// Bytes of a 4:2:0 picture without padding.
+    fn picture_len(width: u32, height: u32, sample: usize) -> usize {
+        let (w, h) = (width as usize, height as usize);
+        (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * sample
+    }
+
+    /// The pictures of `file` one after the other, each in its own size.
+    fn raw_reference(file: &Path) -> Vec<u8> {
         let program = std::env::var_os("FFMPEG_DIR")
             .map(|root| {
                 PathBuf::from(root)
@@ -229,6 +243,7 @@ mod with_ffmpeg {
             .args([
                 "-map",
                 "0:v:0",
+                "-noautoscale",
                 "-fps_mode",
                 "passthrough",
                 "-f",
@@ -242,10 +257,7 @@ mod with_ffmpeg {
             "ffmpeg: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let (w, h) = (width as usize, height as usize);
-        let picture = (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * sample;
-        assert_eq!(out.stdout.len() % picture, 0, "whole pictures");
-        out.stdout.chunks(picture).map(<[u8]>::to_vec).collect()
+        out.stdout
     }
 
     /// The used bytes of a frame, plane after plane, row after row without the padding.
@@ -395,6 +407,48 @@ mod with_ffmpeg {
             assert_eq!(run.decoder.close(), Some(0), "{name}");
             assert_eq!(run.demuxer.close(), Some(0), "{name}");
         }
+    }
+
+    #[test]
+    fn a_configuration_that_changes_in_the_file_reaches_the_decoder() {
+        // Ten pictures of 160x90, then 25 of 128x72 whose parameter sets are nowhere but in the
+        // second sample description of the file.
+        let name = "side-extradata.mp4";
+        let raw = raw_reference(&clip(name));
+        let (large, small) = (picture_len(160, 90, 1), picture_len(128, 72, 1));
+        assert_eq!(raw.len(), 10 * large + 25 * small);
+        let (first, second) = raw.split_at(10 * large);
+        let wanted: Vec<&[u8]> = first.chunks(large).chain(second.chunks(small)).collect();
+
+        let play = |run: &mut Run, from: usize| {
+            for (count, wanted) in wanted.iter().enumerate().skip(from) {
+                let decoded = run.next().unwrap();
+                let frame = decoded.frame.get();
+                let size = if count < 10 { (160, 90) } else { (128, 72) };
+                assert_eq!((frame.meta().width, frame.meta().height), size, "{count}");
+                assert_eq!(frame.meta().pts, Timestamp::from_millis(40 * count as i64));
+                assert!(packed(frame) == *wanted, "picture {count} differs");
+            }
+            assert!(run.next().is_none());
+        };
+        let mut run = Run::open(name, &options());
+        play(&mut run, 0);
+        assert_eq!(run.decoder.stats().errors, 0);
+        assert_eq!(run.decoder.stats().pools, 2, "one for each size");
+
+        // Into the second part (its key frame is at 400 ms), back, and there as the first thing.
+        for (millis, from) in [(500, 10), (0, 0), (500, 10)] {
+            run.demuxer.seek(Timestamp::from_millis(millis)).unwrap();
+            run.decoder.flush().unwrap();
+            (run.held, run.ended) = (None, false);
+            play(&mut run, from);
+        }
+        assert_eq!(run.decoder.stats().errors, 0);
+        let mut run = Run::open(name, &options());
+        run.demuxer.seek(Timestamp::from_millis(500)).unwrap();
+        run.decoder.flush().unwrap();
+        play(&mut run, 10);
+        assert_eq!(run.decoder.stats().errors, 0);
     }
 
     #[test]

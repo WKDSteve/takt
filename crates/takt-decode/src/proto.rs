@@ -48,13 +48,13 @@
 
 use takt_core::{ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
 use takt_ipc::message::AppId;
-use takt_ipc::wire::{Reader, put_blob, put_i32, put_text, put_u32};
+use takt_ipc::wire::{Reader, checked_len, put_blob, put_i32, put_text, put_u32};
 use takt_ipc::{ProtocolError, tame};
 
 /// The application of the decode helper in the handshake.
 pub const APP: AppId = AppId {
     name: *b"DECV",
-    version: 1,
+    version: 2,
 };
 
 /// The kinds of frames of this protocol.
@@ -65,7 +65,8 @@ pub mod kind {
     pub const CONFIGURE: u16 = APP;
     /// Helper to parent, the answer to [`CONFIGURE`]: a [`super::Configured`].
     pub const CONFIGURED: u16 = APP + 1;
-    /// Parent to helper: one compressed packet, the data followed by a [`super::PacketHead`].
+    /// Parent to helper: one compressed packet, the data followed by the new codec configuration it
+    /// brings (almost always none) and a [`super::PacketHead`]; read by [`super::parse_packet`].
     pub const PACKET: u16 = APP + 2;
     /// Parent to helper: drop everything, the payload is the new serial (`u32`).
     pub const FLUSH: u16 = APP + 3;
@@ -128,7 +129,7 @@ pub const MAX_THREADS: u32 = 64;
 /// Bytes of the tail of a frame record.
 pub const FRAME_TAIL: usize = 48;
 /// Bytes of the tail of a packet on the pipe.
-pub const PACKET_TAIL: usize = 32;
+pub const PACKET_TAIL: usize = 36;
 const STATUS_TAIL: usize = 16;
 const NOTE_TAIL: usize = 20;
 /// Bytes of the longest tail of a record: what a reader copies out first.
@@ -299,9 +300,10 @@ pub struct PacketHead {
 }
 
 impl PacketHead {
-    /// The tail of a packet; the payload of [`kind::PACKET`] is the data followed by these bytes.
+    /// The tail of a packet; the payload of [`kind::PACKET`] is the data, `new_extradata` bytes of
+    /// codec configuration and these bytes.
     #[must_use]
-    pub fn tail(&self) -> [u8; PACKET_TAIL] {
+    pub fn tail(&self, new_extradata: usize) -> [u8; PACKET_TAIL] {
         let mut flags = 0u8;
         let mut set = |on: bool, flag: u8| {
             if on {
@@ -319,7 +321,10 @@ impl PacketHead {
         tail[8..16].copy_from_slice(&self.dts.unwrap_or(0).to_le_bytes());
         tail[16..24].copy_from_slice(&self.duration.unwrap_or(0).to_le_bytes());
         tail[24..28].copy_from_slice(&self.serial.to_le_bytes());
-        tail[28] = flags;
+        // A length beyond 32 bits is beyond every limit: the reader refuses it.
+        let new_extradata = u32::try_from(new_extradata).unwrap_or(u32::MAX);
+        tail[28..32].copy_from_slice(&new_extradata.to_le_bytes());
+        tail[32] = flags;
         tail
     }
 }
@@ -350,15 +355,33 @@ fn optional(value: i64, given: bool, field: &'static str) -> Result<Option<i64>,
     Ok(Some(value))
 }
 
-/// Reads the payload of [`kind::PACKET`]: the compressed data and its head.
+/// One packet as the helper gets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePacket<'a> {
+    /// The compressed data.
+    pub data: &'a [u8],
+    /// The codec configuration that holds from this packet on, in the form of
+    /// [`Config::extradata`]; empty when it does not change.
+    pub new_extradata: &'a [u8],
+    /// Its times and flags.
+    pub head: PacketHead,
+}
+
+/// Reads the payload of [`kind::PACKET`].
 ///
 /// # Errors
 /// A [`ProtocolError`].
-pub fn parse_packet(payload: &[u8]) -> Result<(&[u8], PacketHead), ProtocolError> {
-    let (data, tail) = tail_of::<PACKET_TAIL>(payload)?;
+pub fn parse_packet(payload: &[u8]) -> Result<WirePacket<'_>, ProtocolError> {
+    let (body, tail) = tail_of::<PACKET_TAIL>(payload)?;
     let mut r = Reader::new(&tail);
     let (pts, dts, duration) = (r.i64()?, r.i64()?, r.i64()?);
     let serial = r.u32()?;
+    let new_extradata = checked_len(u64::from(r.u32()?), MAX_EXTRADATA)?;
+    let (data, new_extradata) = body
+        .len()
+        .checked_sub(new_extradata)
+        .and_then(|at| body.split_at_checked(at))
+        .ok_or(ProtocolError::Truncated)?;
     let flags = r.u8()?;
     if r.u8()? != 0 || r.u8()? != 0 || r.u8()? != 0 {
         return Err(ProtocolError::Invalid("reserved bytes of a packet"));
@@ -376,9 +399,10 @@ pub fn parse_packet(payload: &[u8]) -> Result<(&[u8], PacketHead), ProtocolError
     if duration.is_some_and(|d| d < 0) {
         return Err(ProtocolError::Invalid("duration of a packet"));
     }
-    Ok((
+    Ok(WirePacket {
         data,
-        PacketHead {
+        new_extradata,
+        head: PacketHead {
             serial,
             pts: optional(pts, flags & PACKET_PTS != 0, "pts")?,
             dts: optional(dts, flags & PACKET_DTS != 0, "dts")?,
@@ -387,7 +411,7 @@ pub fn parse_packet(payload: &[u8]) -> Result<(&[u8], PacketHead), ProtocolError
             corrupt: flags & PACKET_CORRUPT != 0,
             discard: flags & PACKET_DISCARD != 0,
         },
-    ))
+    })
 }
 
 /// How the planes of a frame lie in a record: what the decoder produced.
@@ -1016,12 +1040,35 @@ mod tests {
             discard: true,
         };
         let mut payload = b"compressed".to_vec();
-        payload.extend_from_slice(&head.tail());
-        assert_eq!(parse_packet(&payload), Ok((&b"compressed"[..], head)));
+        payload.extend_from_slice(&head.tail(0));
+        let mut packet = WirePacket {
+            data: b"compressed",
+            new_extradata: b"",
+            head,
+        };
+        assert_eq!(parse_packet(&payload), Ok(packet));
+        // The new configuration lies behind the data; it may not be longer than what is there, nor
+        // than the limit.
+        let mut changing = b"compressedavcC".to_vec();
+        changing.extend_from_slice(&head.tail(4));
+        packet.new_extradata = b"avcC";
+        assert_eq!(parse_packet(&changing), Ok(packet));
+        assert_eq!(parse_packet(&head.tail(1)), Err(ProtocolError::Truncated));
+        let mut huge = vec![0; MAX_EXTRADATA + 1];
+        huge.extend_from_slice(&head.tail(MAX_EXTRADATA + 1));
+        assert!(matches!(
+            parse_packet(&huge),
+            Err(ProtocolError::TooLarge { .. })
+        ));
         // A packet without data is one (the tail alone); less than a tail is none.
-        assert_eq!(parse_packet(&head.tail()), Ok((&[][..], head)));
-        assert_eq!(parse_packet(&[0; 31]), Err(ProtocolError::Truncated));
-        let mut lie = head.tail();
+        packet.data = b"";
+        packet.new_extradata = b"";
+        assert_eq!(parse_packet(&head.tail(0)), Ok(packet));
+        assert_eq!(
+            parse_packet(&[0; PACKET_TAIL - 1]),
+            Err(ProtocolError::Truncated)
+        );
+        let mut lie = head.tail(0);
         lie[8] = 1;
         assert_eq!(parse_packet(&lie), Err(ProtocolError::Invalid("dts")));
 

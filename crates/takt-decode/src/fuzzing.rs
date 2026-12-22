@@ -22,8 +22,8 @@ use takt_ipc::{Region, ring};
 use crate::intake::{Intake, Taken};
 use crate::proto::{
     self, Config, Configured, FrameHead, Layout, MAX_DIMENSION, MAX_ERROR_TEXT, MAX_EXTRADATA,
-    MAX_THREADS, PacketHead, WireFormat, end_tail, error_tail, parse_flush, parse_packet,
-    status_record,
+    MAX_THREADS, PacketHead, WireFormat, WirePacket, end_tail, error_tail, parse_flush,
+    parse_packet, status_record,
 };
 
 /// Frames of the pools the harness lets an intake make.
@@ -221,15 +221,25 @@ fn requests(payload: &[u8]) {
         assert!(config.threads <= MAX_THREADS);
         assert_eq!(Config::parse(&config.encode()), Ok(config));
     }
-    if let Ok((data, head)) = parse_packet(payload) {
-        assert_eq!(data.len() + proto::PACKET_TAIL, payload.len());
+    if let Ok(packet) = parse_packet(payload) {
+        let WirePacket {
+            data,
+            new_extradata,
+            head,
+        } = packet;
+        assert!(new_extradata.len() <= MAX_EXTRADATA);
+        assert_eq!(
+            data.len() + new_extradata.len() + proto::PACKET_TAIL,
+            payload.len()
+        );
         assert!(head.duration.is_none_or(|d| d >= 0));
         for time in [head.pts, head.dts].into_iter().flatten() {
             assert_ne!(time, i64::MIN);
         }
         let mut again = data.to_vec();
-        again.extend_from_slice(&head.tail());
-        assert_eq!(parse_packet(&again), Ok((data, head)));
+        again.extend_from_slice(new_extradata);
+        again.extend_from_slice(&head.tail(new_extradata.len()));
+        assert_eq!(parse_packet(&again), Ok(packet));
     }
     if let Ok(serial) = parse_flush(payload) {
         assert_eq!(parse_flush(&proto::flush(serial)), Ok(serial));
@@ -312,7 +322,10 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         discard: false,
     };
     let mut packet = b"compressed data".to_vec();
-    packet.extend_from_slice(&head.tail());
+    packet.extend_from_slice(&head.tail(0));
+    let mut changing = b"compressed data".to_vec();
+    changing.extend_from_slice(&[1, 100, 0, 10]);
+    changing.extend_from_slice(&head.tail(4));
     let configured = Configured {
         decoder: "libdav1d".to_owned(),
     };
@@ -356,6 +369,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             out.extend_from_slice(&sample_frame(WireFormat::Yuv420P10, 0, 1));
             out
         }),
+        ("packet-new-extradata", with(4, &changing)),
     ]
 }
 
@@ -367,7 +381,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 15);
+        assert_eq!(seeds.len(), 16);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);
@@ -390,6 +404,8 @@ mod tests {
         assert!(Configured::parse(&seeds[9].1[1..]).is_ok());
         assert!(Config::parse(&seeds[10].1[1..]).is_ok());
         assert!(parse_packet(&seeds[11].1[1..]).is_ok());
+        let changing = parse_packet(&seeds[15].1[1..]).unwrap();
+        assert_eq!(changing.new_extradata, [1, 100, 0, 10]);
         assert_eq!(parse_flush(&seeds[12].1[1..]), Ok(7));
     }
 

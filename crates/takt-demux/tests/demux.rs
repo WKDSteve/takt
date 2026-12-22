@@ -113,7 +113,9 @@ mod with_ffmpeg {
     use std::time::Duration;
 
     use takt_core::{Rational, Timestamp};
-    use takt_demux::{DemuxError, Demuxer, Event, MediaInfo, Packet, StreamKind, proto};
+    use takt_demux::{
+        DemuxError, Demuxer, Event, MediaInfo, Packet, SkipSamples, StreamKind, proto,
+    };
 
     const WAIT: Duration = Duration::from_secs(30);
 
@@ -201,6 +203,42 @@ mod with_ffmpeg {
             .collect()
     }
 
+    /// Per packet what ffprobe says about the side data Takt carries: whether there is a new
+    /// decoder configuration (it does not print the bytes), and the samples to cut off.
+    fn probed_side_data(file: &std::path::Path) -> Vec<(bool, Option<SkipSamples>)> {
+        let text = ffprobe(&["-show_packets"], file);
+        text.split("[PACKET]")
+            .skip(1)
+            .map(|packet| {
+                let number = |key: &str| {
+                    packet
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix(key))
+                        .map(|value| value.parse().unwrap())
+                };
+                (
+                    packet.contains("side_data_type=New Extradata"),
+                    number("skip_samples=").map(|start| SkipSamples {
+                        start,
+                        end: number("discard_padding=").unwrap(),
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    /// The contents of the `avcC` boxes of an MP4 file, in the order of the file.
+    fn configurations(file: &std::path::Path) -> Vec<Vec<u8>> {
+        let bytes = std::fs::read(file).unwrap();
+        (4..bytes.len() - 4)
+            .filter(|at| &bytes[*at..at + 4] == b"avcC")
+            .map(|at| {
+                let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap()) as usize;
+                bytes[at + 4..at - 4 + size].to_vec()
+            })
+            .collect()
+    }
+
     /// `index|codec_name|codec_type|time_base` per stream, as ffprobe prints them.
     fn probed_streams(file: &std::path::Path) -> Vec<(String, String, Rational)> {
         let text = ffprobe(
@@ -266,6 +304,16 @@ mod with_ffmpeg {
         assert_eq!(error, None, "{name}");
         let expected = probed_packets(&path);
         assert_eq!(packets.len(), expected.len(), "{name}");
+        let side_data = probed_side_data(&path);
+        assert_eq!(packets.len(), side_data.len(), "{name}");
+        for (n, (packet, want)) in packets.iter().zip(&side_data).enumerate() {
+            let got = &packet.side_data;
+            assert_eq!(
+                (got.new_extradata.is_some(), got.skip_samples),
+                *want,
+                "{name}, packet {n}"
+            );
+        }
         for (n, (packet, want)) in packets.iter().zip(&expected).enumerate() {
             let base = info.streams[packet.stream as usize].time_base;
             let stamp = |ticks: Option<i64>| ticks.map(|t| Timestamp::new(t, base));
@@ -371,6 +419,122 @@ mod with_ffmpeg {
         assert!(info.streams[1].extradata.len() > 100);
         assert!(info.streams[0].video.is_some() && info.streams[0].audio.is_none());
         assert!(info.streams[2].video.is_none() && info.streams[2].audio.is_none());
+    }
+
+    #[test]
+    fn the_samples_to_skip_arrive_with_their_packets() {
+        matches_ffprobe(
+            "side-skip.mkv",
+            "matroska,webm",
+            &[("opus", StreamKind::Audio)],
+        );
+        let mut demuxer = Demuxer::open_path(clip("side-skip.mkv"), &helper()).unwrap();
+        let (packets, _) = drain(&mut demuxer);
+        let cut: Vec<_> = packets.iter().map(|p| p.side_data.skip_samples).collect();
+        // The pre-skip of Opus at the first packet, the padding of the encoder at the last.
+        let (first, rest) = cut.split_first().unwrap();
+        let (last, middle) = rest.split_last().unwrap();
+        assert_eq!(*first, Some(SkipSamples { start: 312, end: 0 }));
+        assert_eq!(*last, Some(SkipSamples { start: 0, end: 148 }));
+        assert!(middle.iter().all(Option::is_none), "{middle:?}");
+    }
+
+    #[test]
+    fn a_new_decoder_configuration_arrives_with_the_packet_it_starts_at() {
+        let info = matches_ffprobe(
+            "side-extradata.mp4",
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            &[("h264", StreamKind::Video), ("aac", StreamKind::Audio)],
+        );
+        let path = clip("side-extradata.mp4");
+        let [first, second] = &configurations(&path)[..] else {
+            panic!("the clip has two configurations");
+        };
+        assert_ne!(first, second);
+        assert_eq!(&info.streams[0].extradata, first);
+        let mut demuxer = Demuxer::open_path(&path, &helper()).unwrap();
+        let (packets, _) = drain(&mut demuxer);
+        let new: Vec<_> = packets
+            .iter()
+            .enumerate()
+            .filter_map(|(n, p)| Some((n, p.side_data.new_extradata.as_ref()?)))
+            .collect();
+        assert_eq!(new, [(10, second)]);
+    }
+
+    #[test]
+    fn a_configuration_the_seek_threw_away_arrives_with_the_first_packet_after_it() {
+        let path = clip("side-extradata.mp4");
+        let configurations = configurations(&path);
+        let [first, second] = &configurations[..] else {
+            panic!("the clip has two configurations");
+        };
+        let after = |demuxer: &mut Demuxer, millis: i64| {
+            demuxer.seek(Timestamp::from_millis(millis)).unwrap();
+            let (packets, error) = drain(demuxer);
+            assert_eq!(error, None);
+            let mut video = packets.into_iter().filter(|packet| packet.stream == 0);
+            let head = video.next().unwrap();
+            assert!(head.key);
+            (head, video.collect::<Vec<_>>())
+        };
+
+        // The ring holds a packet or two: the helper stands before the change when the seek comes.
+        // libavformat has read past it (the sound starts late, so it did while it opened the
+        // file), and says it once.
+        let small = Options {
+            ring_capacity: 4096,
+            ..helper()
+        };
+        let mut demuxer = Demuxer::open_path(&path, &small).unwrap();
+        let (head, rest) = after(&mut demuxer, 900);
+        assert_eq!(head.side_data.new_extradata.as_ref(), Some(second));
+        assert!(rest.iter().all(|p| p.side_data.new_extradata.is_none()));
+
+        // The ring holds the whole file: the helper has read the change, and nobody took it.
+        let mut demuxer = Demuxer::open_path(&path, &helper()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let (head, _) = after(&mut demuxer, 900);
+        assert_eq!(head.side_data.new_extradata.as_ref(), Some(second));
+        // Again within the second part, then back to the first one and over the change again.
+        let (head, _) = after(&mut demuxer, 900);
+        assert_eq!(head.side_data.new_extradata.as_ref(), Some(second));
+        let (head, rest) = after(&mut demuxer, 0);
+        assert_eq!(head.side_data.new_extradata.as_ref(), Some(first));
+        let new: Vec<_> = rest
+            .iter()
+            .filter_map(|p| p.side_data.new_extradata.as_ref())
+            .collect();
+        assert_eq!(new, [second]);
+    }
+
+    #[test]
+    fn a_configuration_of_a_dropped_packet_comes_with_the_next_one() {
+        let path = clip("side-extradata.mp4");
+        let second = configurations(&path).pop().unwrap();
+        let sizes: Vec<usize> = probed_packets(&path).iter().map(|p| p.4).collect();
+        // Large enough for the packet after the change with the configuration, too small for the
+        // key frame the change is announced with.
+        let limit = sizes[11] + second.len() + 8 + proto::PACKET_TAIL;
+        assert!(sizes[10] + proto::PACKET_TAIL > limit, "{sizes:?}");
+        let mut options = helper();
+        options.limits.max_record = limit;
+        let mut demuxer = Demuxer::open_path(&path, &options).unwrap();
+        let mut dropped = false;
+        loop {
+            match demuxer.next(WAIT).unwrap().unwrap() {
+                Event::Dropped { size, .. } => {
+                    dropped |= size == (sizes[10] + 8 + second.len()) as u64;
+                }
+                Event::Packet(packet) if dropped => {
+                    assert_eq!(packet.data.len(), sizes[11]);
+                    assert_eq!(packet.side_data.new_extradata, Some(second));
+                    break;
+                }
+                Event::Packet(packet) => assert!(packet.side_data.is_empty()),
+                Event::End { error } => panic!("the end came first: {error:?}"),
+            }
+        }
     }
 
     #[test]

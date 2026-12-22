@@ -31,6 +31,7 @@
 //! A new major version of FFmpeg means: run `layout/layout.c` again, compare, raise the numbers.
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -43,7 +44,7 @@ use takt_ipc::ring::Heartbeat;
 
 use takt_demux::proto::{
     AudioParams, MAX_DIMENSION, MAX_EXTRADATA, MAX_LANGUAGE, MAX_NAME, MAX_STREAMS, MAX_TITLE,
-    MediaInfo, PacketHead, StreamInfo, StreamKind, VideoParams,
+    MediaInfo, PacketHead, SkipSamples, StreamInfo, StreamKind, VideoParams,
 };
 
 /// The major versions this module is written for (FFmpeg 9.0).
@@ -82,6 +83,10 @@ const AV_DICT_IGNORE_SUFFIX: c_int = 2;
 const AV_PKT_FLAG_KEY: c_int = 1;
 const AV_PKT_FLAG_CORRUPT: c_int = 2;
 const AV_PKT_FLAG_DISCARD: c_int = 4;
+const AV_PKT_DATA_NEW_EXTRADATA: c_int = 1;
+const AV_PKT_DATA_SKIP_SAMPLES: c_int = 11;
+/// Bytes of `AV_PKT_DATA_SKIP_SAMPLES`: two numbers of 32 bits, little endian, and two reasons.
+const SKIP_SAMPLES_LEN: usize = 10;
 const AVMEDIA_TYPE_VIDEO: c_int = 0;
 const AVMEDIA_TYPE_AUDIO: c_int = 1;
 const AVMEDIA_TYPE_DATA: c_int = 2;
@@ -213,10 +218,18 @@ struct AVPacket {
     size: c_int,
     stream_index: c_int,
     flags: c_int,
-    side_data: *mut c_void,
+    side_data: *mut AVPacketSideData,
     side_data_elems: c_int,
     duration: i64,
     pos: i64,
+}
+
+/// `AVPacketSideData`.
+#[repr(C)]
+struct AVPacketSideData {
+    data: *mut u8,
+    size: usize,
+    kind: c_int,
 }
 
 /// `AVDictionaryEntry`.
@@ -283,8 +296,13 @@ const _: () = {
     assert!(offset_of!(AVPacket, size) == 32);
     assert!(offset_of!(AVPacket, stream_index) == 36);
     assert!(offset_of!(AVPacket, flags) == 40);
+    assert!(offset_of!(AVPacket, side_data) == 48);
+    assert!(offset_of!(AVPacket, side_data_elems) == 56);
     assert!(offset_of!(AVPacket, duration) == 64);
     assert!(offset_of!(AVPacket, pos) == 72);
+    assert!(offset_of!(AVPacketSideData, size) == 8);
+    assert!(offset_of!(AVPacketSideData, kind) == 16);
+    assert!(size_of::<AVPacketSideData>() == 24);
 };
 
 type ReadFn = unsafe extern "C" fn(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_int;
@@ -529,6 +547,17 @@ pub(crate) struct Input {
     packet: NonNull<AVPacket>,
     /// The streams the table of [`Input::info`] named; packets of later ones are skipped.
     streams: u32,
+    /// The extradata of the streams whose extradata has changed, as the library announced it last.
+    changed: BTreeMap<u32, Extradata>,
+    /// The library may still hand out packets it read while it opened the file.
+    probed: bool,
+}
+
+/// The codec configuration of a stream since it changed.
+struct Extradata {
+    bytes: Vec<u8>,
+    /// The parent has not got it, or may have thrown it away: the next packet carries it.
+    owed: bool,
 }
 
 impl Input {
@@ -654,6 +683,8 @@ impl Input {
             source,
             packet,
             streams,
+            changed: BTreeMap::new(),
+            probed: true,
         };
         input.reset_budget();
         Ok(input)
@@ -714,10 +745,7 @@ impl Input {
     /// The library's error number and text.
     pub(crate) fn read(&mut self) -> Result<Option<PacketHead>, AvError> {
         loop {
-            self.release();
-            // SAFETY: the context is open and the packet is blank (released above); both belong to
-            // this `Input`, and `&mut self` keeps every other use away during the call.
-            let rc = unsafe { av_read_frame(self.ctx.as_ptr(), self.packet.as_ptr()) };
+            let rc = self.advance();
             if rc == AVERROR_EOF {
                 return Ok(None);
             }
@@ -752,6 +780,86 @@ impl Input {
         }
     }
 
+    /// Has the library read the next packet and notes the extradata it announces with it.
+    fn advance(&mut self) -> c_int {
+        self.release();
+        // SAFETY: the context is open and the packet is blank (released above); both belong to
+        // this `Input`, and `&mut self` keeps every other use away during the call.
+        let rc = unsafe { av_read_frame(self.ctx.as_ptr(), self.packet.as_ptr()) };
+        // SAFETY: the source is a live box this `Input` owns, and no call of the library runs.
+        if unsafe { (*self.source.as_ptr()).spent } > 0 {
+            self.probed = false;
+        }
+        if rc < 0 {
+            return rc;
+        }
+        // SAFETY: the call above filled the packet; it is valid until the next release.
+        let index = unsafe { self.packet.as_ref() }.stream_index;
+        if let Some(stream) = u32::try_from(index).ok().filter(|i| *i < self.streams)
+            && let Some(bytes) = self.side_data(AV_PKT_DATA_NEW_EXTRADATA)
+        {
+            // Extradata the protocol does not carry is none, as in the stream table.
+            if (1..=MAX_EXTRADATA).contains(&bytes.len()) {
+                let bytes = bytes.to_vec();
+                self.changed.insert(stream, Extradata { bytes, owed: true });
+            } else {
+                self.changed.remove(&stream);
+            }
+        }
+        rc
+    }
+
+    /// The side data of type `kind` of the packet of the last read.
+    fn side_data(&self, kind: c_int) -> Option<&[u8]> {
+        // SAFETY: the packet belongs to this `Input`; `side_data` points to `side_data_elems`
+        // entries, each with `data` of `size` bytes, all valid until the packet is released, which
+        // needs `&mut self`. A blank packet has none.
+        unsafe {
+            let packet = self.packet.as_ref();
+            let count = usize::try_from(packet.side_data_elems).unwrap_or(0);
+            if count == 0 || packet.side_data.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(packet.side_data, count)
+                .iter()
+                .find(|entry| entry.kind == kind && !entry.data.is_null())
+                .map(|entry| std::slice::from_raw_parts(entry.data, entry.size))
+        }
+    }
+
+    /// The extradata the packet of the last read has to carry: the one of its stream, when it has
+    /// changed and the parent does not have it yet. A packet without data carries none: a decoder
+    /// takes no such packet, and the extradata would be lost with it.
+    pub(crate) fn new_extradata(&self, stream: u32) -> Option<&[u8]> {
+        self.changed
+            .get(&stream)
+            .filter(|extradata| extradata.owed && !self.data().is_empty())
+            .map(|extradata| extradata.bytes.as_slice())
+    }
+
+    /// The samples of the packet of the last read that are to be thrown away.
+    pub(crate) fn skip_samples(&self) -> Option<SkipSamples> {
+        let bytes = self.side_data(AV_PKT_DATA_SKIP_SAMPLES)?;
+        let (start, rest) = bytes.get(..SKIP_SAMPLES_LEN)?.split_first_chunk::<4>()?;
+        let end = rest.first_chunk::<4>()?;
+        let skip = SkipSamples {
+            start: u32::from_le_bytes(*start),
+            end: u32::from_le_bytes(*end),
+        };
+        (skip != SkipSamples::default()).then_some(skip)
+    }
+
+    /// The packet of the last read, one of `stream`, is on its way to the parent with everything
+    /// it had to carry.
+    pub(crate) fn delivered(&mut self, stream: u32) {
+        if !self.data().is_empty()
+            && let Some(extradata) = self.changed.get_mut(&stream)
+        {
+            extradata.owed = false;
+        }
+        self.release();
+    }
+
     /// The content of the packet the last [`read`](Self::read) returned; empty after a release.
     pub(crate) fn data(&self) -> &[u8] {
         // SAFETY: the packet belongs to this `Input`; after a read its `data` points to `size`
@@ -780,6 +888,17 @@ impl Input {
     /// The library's error number and text; the position is then undefined by the library, in
     /// practice unchanged.
     pub(crate) fn seek(&mut self, micros: i64) -> Result<(), AvError> {
+        // The library announces new extradata once, with the first packet it reads that needs it,
+        // and a seek does not make it say so again. So what it announced must be known before its
+        // packets are gone: also of those it read while it opened the file and still holds, which
+        // the seek throws away. They are over with the first packet that takes a read of the file.
+        while self.probed && self.advance() >= 0 {}
+        self.probed = false;
+        // The parent throws away what is on its way to it: the first packets after the seek carry
+        // the extradata again.
+        for extradata in self.changed.values_mut() {
+            extradata.owed = true;
+        }
         self.release();
         self.reset_budget();
         // SAFETY: the context is open; stream -1 takes the time in AV_TIME_BASE units.

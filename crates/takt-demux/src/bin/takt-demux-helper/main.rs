@@ -100,7 +100,9 @@ mod session {
     use takt_ipc::ring::{RingWriter, backoff};
 
     use crate::ffi::{AvError, Input};
-    use takt_demux::proto::{self, PACKET_TAIL, PacketHead, Seek, dropped_record, end_tail};
+    use takt_demux::proto::{
+        self, PACKET_TAIL, PacketHead, Seek, dropped_record, end_tail, put_side_data,
+    };
 
     /// How long the helper sleeps on a request while it has nothing to read (after the end of the
     /// file): short against the heartbeat limit of the parent.
@@ -110,7 +112,7 @@ mod session {
     enum Pending {
         /// Nothing: read the next packet.
         Nothing,
-        /// The packet the input holds.
+        /// The packet the input holds; its side data is in the buffer of the loop.
         Packet(PacketHead),
         /// A record that is not a packet (the end, a dropped packet): body and tail.
         Other(Vec<u8>),
@@ -215,6 +217,9 @@ mod session {
         let mut pending = Pending::Nothing;
         let mut reading = Reading::On;
         let mut attempt = 0u32;
+        // The side data of the packet that waits: empty, and never allocated, while no packet has
+        // any.
+        let mut side = Vec::new();
         let largest = ring.max_record().saturating_sub(PACKET_TAIL);
         loop {
             // Requests first: a seek makes whatever waits to be written worthless.
@@ -247,7 +252,11 @@ mod session {
                 }
                 pending = match input.read() {
                     Ok(Some(head)) => {
-                        let size = input.data().len();
+                        side.clear();
+                        let (extradata, skip) =
+                            (input.new_extradata(head.stream), input.skip_samples());
+                        put_side_data(&mut side, extradata, skip);
+                        let size = input.data().len() + side.len();
                         if size > largest {
                             input.release();
                             Pending::Other(
@@ -270,12 +279,16 @@ mod session {
 
             let written = match &pending {
                 Pending::Nothing => continue,
-                Pending::Packet(head) => ring.try_write(&[input.data(), &head.tail()]),
+                Pending::Packet(head) => {
+                    ring.try_write(&[input.data(), &side, &head.tail(side.len())])
+                }
                 Pending::Other(record) => ring.try_write(&[record]),
             };
             match written {
                 Ok(true) => {
-                    input.release();
+                    if let Pending::Packet(head) = &pending {
+                        input.delivered(head.stream);
+                    }
                     pending = Pending::Nothing;
                     attempt = 0;
                     ctx.beat();

@@ -411,8 +411,8 @@ mod session {
         fn packet(&mut self, payload: &[u8]) -> Result<(), Stop> {
             let wrote = match parse_packet(payload) {
                 // A packet from before the flush this side has already made.
-                Ok((_, head)) if head.serial != self.serial => false,
-                Ok((data, head)) => {
+                Ok(packet) if packet.head.serial != self.serial => false,
+                Ok(packet) => {
                     if self.drained {
                         // After the end of the packets the decoder takes none before a flush.
                         self.video.flush();
@@ -420,7 +420,7 @@ mod session {
                     }
                     let mut wrote = false;
                     loop {
-                        match self.video.send(data, &head) {
+                        match self.video.send(&packet) {
                             Ok(true) => break,
                             // The decoder wants its pictures fetched first.
                             Ok(false) => match self.deliver(false)? {

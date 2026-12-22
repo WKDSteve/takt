@@ -25,8 +25,9 @@ const SPARE_BUFFERS: usize = 16;
 pub struct Options {
     /// The helper program.
     pub helper: PathBuf,
-    /// The bounds of the helper. [`Limits::max_record`] minus the 44 bytes of a packet's tail is
-    /// the largest packet that is passed on; a larger one arrives as [`Event::Dropped`].
+    /// The bounds of the helper. [`Limits::max_record`] minus the 48 bytes of a packet's tail is
+    /// the largest packet (its side data counted in) that is passed on; a larger one arrives as
+    /// [`Event::Dropped`].
     pub limits: Limits,
     /// Bytes of the ring the packets travel through, a power of two. The helper reads this far
     /// ahead of the decoder.

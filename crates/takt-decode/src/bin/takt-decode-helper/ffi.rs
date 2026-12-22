@@ -42,7 +42,7 @@ use std::mem::offset_of;
 use std::ptr::{self, NonNull};
 
 use takt_decode::proto::{
-    self, Config, FrameHead, MAX_DIMENSION, MAX_STRIDE_PADDING, PacketHead, WireFormat,
+    self, Config, FrameHead, MAX_DIMENSION, MAX_STRIDE_PADDING, WireFormat, WirePacket,
 };
 
 /// The major versions this module is written for (FFmpeg 9.0).
@@ -59,6 +59,7 @@ const AVERROR_EAGAIN: c_int = -35;
 const AVERROR_EINVAL: c_int = -22;
 const AV_LOG_QUIET: c_int = -8;
 const AVMEDIA_TYPE_VIDEO: c_int = 0;
+const AV_PKT_DATA_NEW_EXTRADATA: c_int = 1;
 const AV_PKT_FLAG_KEY: c_int = 1;
 const AV_PKT_FLAG_CORRUPT: c_int = 2;
 const AV_PKT_FLAG_DISCARD: c_int = 4;
@@ -235,6 +236,8 @@ unsafe extern "C" {
     fn av_packet_free(pkt: *mut *mut AVPacket);
     fn av_packet_unref(pkt: *mut AVPacket);
     fn av_new_packet(pkt: *mut AVPacket, size: c_int) -> c_int;
+    /// Memory of `size` bytes plus padding that the packet owns, or null without memory.
+    fn av_packet_new_side_data(pkt: *mut AVPacket, kind: c_int, size: usize) -> *mut u8;
 }
 
 #[link(name = "avutil")]
@@ -478,7 +481,12 @@ impl Video {
     ///
     /// # Errors
     /// The library's error number and text: the packet was not decoded, the decoder goes on.
-    pub(crate) fn send(&mut self, data: &[u8], head: &PacketHead) -> Result<bool, AvError> {
+    pub(crate) fn send(&mut self, wire: &WirePacket<'_>) -> Result<bool, AvError> {
+        let WirePacket {
+            data,
+            new_extradata,
+            head,
+        } = wire;
         if data.is_empty() {
             // An empty packet means "no more packets" to the library; a container can hold one.
             return Ok(true);
@@ -486,8 +494,10 @@ impl Video {
         let size = c_int::try_from(data.len()).map_err(|_| av_error(AVERROR_EINVAL))?;
         // SAFETY: the packet belongs to this `Video` and is blank (it is unreferenced after every
         // use). `av_new_packet` gives it a buffer of `size` bytes plus the zeroed padding; the
-        // data is copied into exactly those bytes. The context is open; the library copies or
-        // references what it needs before the call returns, and the packet is blank again after.
+        // data is copied into exactly those bytes. `av_packet_new_side_data` returns null or a
+        // buffer of the size asked for that the packet owns, filled the same way. The context is
+        // open; the library copies or references what it needs before the call returns, and the
+        // packet is blank again after.
         let rc = unsafe {
             let packet = self.packet.as_ptr();
             let rc = av_new_packet(packet, size);
@@ -495,6 +505,15 @@ impl Video {
                 return Err(av_error(rc));
             }
             ptr::copy_nonoverlapping(data.as_ptr(), (*packet).data, data.len());
+            if !new_extradata.is_empty() {
+                let side =
+                    av_packet_new_side_data(packet, AV_PKT_DATA_NEW_EXTRADATA, new_extradata.len());
+                if side.is_null() {
+                    av_packet_unref(packet);
+                    return Err(no_memory());
+                }
+                ptr::copy_nonoverlapping(new_extradata.as_ptr(), side, new_extradata.len());
+            }
             (*packet).pts = head.pts.unwrap_or(AV_NOPTS_VALUE);
             (*packet).dts = head.dts.unwrap_or(AV_NOPTS_VALUE);
             (*packet).duration = head.duration.unwrap_or(0);

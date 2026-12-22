@@ -67,8 +67,15 @@ int main(void) {
     O(AVPacket, size);
     O(AVPacket, stream_index);
     O(AVPacket, flags);
+    O(AVPacket, side_data);
+    O(AVPacket, side_data_elems);
     O(AVPacket, duration);
     O(AVPacket, pos);
+    O(AVPacketSideData, data);
+    O(AVPacketSideData, size);
+    O(AVPacketSideData, type);
+    printf("sizeof(AVPacketSideData) %zu AV_PKT_DATA_NEW_EXTRADATA %d AV_PKT_DATA_SKIP_SAMPLES %d\n",
+           sizeof(AVPacketSideData), AV_PKT_DATA_NEW_EXTRADATA, AV_PKT_DATA_SKIP_SAMPLES);
     printf("AVMEDIA video %d audio %d data %d subtitle %d attachment %d\n", AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO,
            AVMEDIA_TYPE_DATA, AVMEDIA_TYPE_SUBTITLE, AVMEDIA_TYPE_ATTACHMENT);
     printf("AV_CHANNEL_ORDER_NATIVE %d AVERROR_EOF %d AVERROR(EAGAIN) %d AV_LOG_QUIET %d AVIO_SEEKABLE_NORMAL %d\n",

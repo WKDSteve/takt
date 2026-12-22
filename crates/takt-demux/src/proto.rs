@@ -22,11 +22,30 @@
 //! no second copy.
 //!
 //! ```text
-//! packet   data | pts i64 | dts i64 | duration i64 | pos i64 | serial u32 | stream u32
-//!               | flags u8 | 0 | 0 | tag 1                                    (tail: 44 bytes)
+//! packet   data | side data | pts i64 | dts i64 | duration i64 | pos i64 | serial u32 | stream u32
+//!               | side data length u32 | flags u8 | 0 | 0 | tag 1             (tail: 48 bytes)
 //! end      text | code i32 | serial u32 | 0 | 0 | 0 | tag 2                   (tail: 12 bytes)
 //! dropped       | size u64 | serial u32 | stream u32 | 0 | 0 | 0 | tag 3      (tail: 20 bytes)
 //! ```
+//!
+//! # Side data
+//!
+//! What a container says about one packet besides its data. Almost no packet has any: its side data
+//! length is 0, and nothing is allocated for it. Otherwise the side data is a row of entries, each
+//! `kind u32 | length u32 | bytes`, every kind at most once, [`MAX_SIDE_DATA`] bytes in all:
+//!
+//! ```text
+//! kind 1   new extradata   the codec configuration from this packet on, 1 to MAX_EXTRADATA bytes
+//! kind 2   skip samples    start u32 | end u32: decoded samples to throw away
+//! ```
+//!
+//! The list is what a part of Takt uses or an open task needs; the helper throws every other type
+//! of libavcodec away (`docs/PROCESSES.md` has the reasons).
+//!
+//! The extradata of a stream holds from the packet that carries it until the next one, so losing
+//! that packet would lose the rest of the stream. The helper therefore repeats it: once the
+//! extradata of a stream has changed, the first packet of that stream after every seek carries the
+//! one that holds there. A reader that throws away the packets from before a seek loses nothing.
 //!
 //! # Trust
 //!
@@ -44,7 +63,7 @@ use takt_ipc::{ProtocolError, tame};
 /// The application of the demux helper in the handshake.
 pub const APP: AppId = AppId {
     name: *b"DMUX",
-    version: 1,
+    version: 2,
 };
 
 /// The kinds of frames of this protocol.
@@ -90,7 +109,16 @@ pub const MAX_DIMENSION: u32 = 1 << 16;
 pub const MAX_ERROR_TEXT: usize = 512;
 
 /// Bytes of the tail of a packet record.
-pub const PACKET_TAIL: usize = 44;
+pub const PACKET_TAIL: usize = 48;
+/// Bytes in front of every entry of the side data: its kind and its length.
+const SIDE_HEAD: usize = 8;
+const SKIP_SAMPLES_LEN: usize = 8;
+/// Most bytes of side data one packet may carry: one entry of each kind.
+pub const MAX_SIDE_DATA: usize = SIDE_HEAD + MAX_EXTRADATA + SIDE_HEAD + SKIP_SAMPLES_LEN;
+
+const SIDE_NEW_EXTRADATA: u32 = 1;
+const SIDE_SKIP_SAMPLES: u32 = 2;
+
 const END_TAIL: usize = 12;
 const DROPPED_TAIL: usize = 20;
 
@@ -573,6 +601,85 @@ pub struct Packet {
     pub position: Option<u64>,
     /// The compressed data. Foreign bytes.
     pub data: Vec<u8>,
+    /// What the container says about this packet besides its data; empty for almost every one.
+    pub side_data: SideData,
+}
+
+/// The side data of a packet: the types a part of Takt uses, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SideData {
+    /// The codec configuration that holds from this packet on, in the form of
+    /// [`StreamInfo::extradata`] and in its place. Never empty. Foreign bytes.
+    pub new_extradata: Option<Vec<u8>>,
+    /// Decoded samples of this packet that are not to be heard.
+    pub skip_samples: Option<SkipSamples>,
+}
+
+/// Samples to throw away after decoding a packet of sound: the delay of the encoder at the start,
+/// what fills up the last packet at the end.
+///
+/// Numbers of the container: either may be larger than the packet has samples, or than the whole
+/// stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SkipSamples {
+    /// Samples per channel to throw away from here on; they may reach into the next packets.
+    pub start: u32,
+    /// Samples per channel to throw away at the end of this packet.
+    pub end: u32,
+}
+
+impl SideData {
+    /// Whether the packet has no side data.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.new_extradata.is_none() && self.skip_samples.is_none()
+    }
+
+    /// Reads the side data of a packet.
+    fn parse(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut side = Self::default();
+        let mut r = Reader::new(bytes);
+        // Every round takes an entry of a kind that was not there yet: at most two.
+        while r.remaining() > 0 {
+            match r.u32()? {
+                SIDE_NEW_EXTRADATA if side.new_extradata.is_none() => {
+                    let extradata = r.blob(MAX_EXTRADATA)?;
+                    if extradata.is_empty() {
+                        return Err(ProtocolError::Invalid("new extradata"));
+                    }
+                    side.new_extradata = Some(extradata.to_vec());
+                }
+                SIDE_SKIP_SAMPLES if side.skip_samples.is_none() => {
+                    if r.u32()? as usize != SKIP_SAMPLES_LEN {
+                        return Err(ProtocolError::Invalid("skip samples"));
+                    }
+                    let (start, end) = (r.u32()?, r.u32()?);
+                    side.skip_samples = Some(SkipSamples { start, end });
+                }
+                _ => return Err(ProtocolError::Invalid("kind of side data")),
+            }
+        }
+        Ok(side)
+    }
+}
+
+/// Writes the side data of a packet to the end of `out`; nothing when there is none. The extradata
+/// must have 1 to [`MAX_EXTRADATA`] bytes, or the reader refuses the record.
+pub fn put_side_data(
+    out: &mut Vec<u8>,
+    new_extradata: Option<&[u8]>,
+    skip_samples: Option<SkipSamples>,
+) {
+    if let Some(extradata) = new_extradata {
+        put_u32(out, SIDE_NEW_EXTRADATA);
+        put_blob(out, extradata);
+    }
+    if let Some(skip) = skip_samples {
+        put_u32(out, SIDE_SKIP_SAMPLES);
+        put_u32(out, 8);
+        put_u32(out, skip.start);
+        put_u32(out, skip.end);
+    }
 }
 
 /// The times and flags of a packet as the helper has them: ticks in the stream's time base.
@@ -599,9 +706,10 @@ pub struct PacketHead {
 }
 
 impl PacketHead {
-    /// The tail of a packet record; the record is the data followed by these bytes.
+    /// The tail of a packet record; the record is the data, `side_data` bytes of side data
+    /// ([`put_side_data`]) and these bytes.
     #[must_use]
-    pub fn tail(&self) -> [u8; PACKET_TAIL] {
+    pub fn tail(&self, side_data: usize) -> [u8; PACKET_TAIL] {
         let mut flags = 0u8;
         let mut set = |on: bool, flag: u8| {
             if on {
@@ -622,8 +730,11 @@ impl PacketHead {
         tail[24..32].copy_from_slice(&self.position.unwrap_or(0).to_le_bytes());
         tail[32..36].copy_from_slice(&self.serial.to_le_bytes());
         tail[36..40].copy_from_slice(&self.stream.to_le_bytes());
-        tail[40] = flags;
-        tail[43] = TAG_PACKET;
+        // A length beyond 32 bits is beyond every limit: the reader refuses it.
+        let side_data = u32::try_from(side_data).unwrap_or(u32::MAX);
+        tail[40..44].copy_from_slice(&side_data.to_le_bytes());
+        tail[44] = flags;
+        tail[47] = TAG_PACKET;
         tail
     }
 }
@@ -701,12 +812,12 @@ pub fn parse_record(
     let tag = *record.last().ok_or(ProtocolError::Truncated)?;
     match tag {
         TAG_PACKET => {
-            let (data, tail) = tail_of::<PACKET_TAIL>(record)?;
-            let data_len = data.len();
+            let (body, tail) = tail_of::<PACKET_TAIL>(record)?;
             let mut r = Reader::new(&tail);
             let (pts, dts, duration, position) = (r.i64()?, r.i64()?, r.i64()?, r.i64()?);
             let serial = r.u32()?;
             let stream_index = r.u32()?;
+            let side_len = r.u32()? as usize;
             let flags = r.u8()?;
             if r.u8()? != 0 || r.u8()? != 0 {
                 return Err(ProtocolError::Invalid("reserved bytes of a packet"));
@@ -752,6 +863,17 @@ pub fn parse_record(
                     u64::try_from(p).map_err(|_| ProtocolError::Invalid("position of a packet"))?,
                 ),
             };
+            if side_len > MAX_SIDE_DATA {
+                return Err(ProtocolError::TooLarge {
+                    len: side_len as u64,
+                    max: MAX_SIDE_DATA as u64,
+                });
+            }
+            let data_len = body
+                .len()
+                .checked_sub(side_len)
+                .ok_or(ProtocolError::Truncated)?;
+            let side_data = SideData::parse(&body[data_len..])?;
             let mut data = std::mem::take(record);
             data.truncate(data_len);
             let packet = Packet {
@@ -764,6 +886,7 @@ pub fn parse_record(
                 discard: flags & FLAG_DISCARD != 0,
                 position,
                 data,
+                side_data,
             };
             Ok((serial, Record::Packet(packet)))
         }
@@ -1021,8 +1144,106 @@ mod tests {
 
     fn record(data: &[u8], head: &PacketHead) -> Vec<u8> {
         let mut out = data.to_vec();
-        out.extend_from_slice(&head.tail());
+        out.extend_from_slice(&head.tail(0));
         out
+    }
+
+    /// A packet with `side` as its side data, whatever that is.
+    fn record_with(data: &[u8], side: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        out.extend_from_slice(side);
+        out.extend_from_slice(&PacketHead::default().tail(side.len()));
+        out
+    }
+
+    /// One entry of side data with a length of its own, as a lying helper would write it.
+    fn entry(kind: u32, len: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, kind);
+        put_u32(&mut out, len);
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    #[test]
+    fn side_data_comes_back_and_the_data_keeps_its_buffer() {
+        let streams = [video_stream(0)];
+        let skip = SkipSamples {
+            start: 312,
+            end: u32::MAX,
+        };
+        let longest = vec![7; MAX_EXTRADATA];
+        for (extradata, skip) in [
+            (None, None),
+            (Some(&b"avcC"[..]), None),
+            (None, Some(skip)),
+            (Some(&longest[..]), Some(skip)),
+        ] {
+            let mut side = Vec::new();
+            put_side_data(&mut side, extradata, skip);
+            assert!(side.len() <= MAX_SIDE_DATA);
+            assert_eq!(side.is_empty(), extradata.is_none() && skip.is_none());
+            let mut bytes = record_with(b"compressed", &side);
+            let buffer = bytes.as_ptr();
+            let (_, Record::Packet(packet)) = parse_record(&mut bytes, &streams).unwrap() else {
+                panic!("not a packet");
+            };
+            assert_eq!(packet.data, b"compressed");
+            assert_eq!(packet.data.as_ptr(), buffer);
+            assert_eq!(packet.side_data.new_extradata.as_deref(), extradata);
+            assert_eq!(packet.side_data.skip_samples, skip);
+            assert_eq!(packet.side_data.is_empty(), side.is_empty());
+        }
+    }
+
+    #[test]
+    fn side_data_that_lies_is_refused() {
+        let streams = [video_stream(0)];
+        let read = |bytes: &mut Vec<u8>| parse_record(bytes, &streams).map(|_| ());
+        let refused = |side: &[u8]| read(&mut record_with(b"data", side)).unwrap_err();
+        let kind = ProtocolError::Invalid("kind of side data");
+        let extradata = entry(1, 2, b"ab");
+        let skip = entry(2, 8, &[0; 8]);
+        assert_eq!(read(&mut record_with(b"data", &extradata)), Ok(()));
+        assert_eq!(read(&mut record_with(b"data", &skip)), Ok(()));
+
+        assert_eq!(refused(&entry(0, 0, b"")), kind);
+        assert_eq!(refused(&entry(3, 1, b"x")), kind);
+        // Every kind once: a row of entries cannot be longer than the list of kinds.
+        assert_eq!(refused(&[&extradata[..], &extradata].concat()), kind);
+        assert_eq!(refused(&[&skip[..], &extradata, &skip].concat()), kind);
+        assert_eq!(
+            refused(&entry(1, 0, b"")),
+            ProtocolError::Invalid("new extradata")
+        );
+        for len in [0, 7, 9, u32::MAX] {
+            assert_eq!(
+                refused(&entry(2, len, &[0; 8])),
+                ProtocolError::Invalid("skip samples")
+            );
+        }
+        // An entry ends inside the side data, not in the tail behind it.
+        assert_eq!(refused(&entry(1, 3, b"ab")), ProtocolError::Truncated);
+        assert_eq!(refused(&entry(2, 8, &[0; 7])), ProtocolError::Truncated);
+        assert_eq!(refused(&extradata[..5]), ProtocolError::Truncated);
+        assert!(matches!(
+            refused(&entry(1, u32::MAX, b"ab")),
+            ProtocolError::TooLarge { .. }
+        ));
+
+        // The length in the tail: longer than the body, and longer than the limit.
+        let mut long = b"data".to_vec();
+        long.extend_from_slice(&PacketHead::default().tail(5));
+        assert_eq!(read(&mut long), Err(ProtocolError::Truncated));
+        let mut huge = vec![0; MAX_SIDE_DATA + 1];
+        huge.extend_from_slice(&PacketHead::default().tail(MAX_SIDE_DATA + 1));
+        assert_eq!(
+            read(&mut huge),
+            Err(ProtocolError::TooLarge {
+                len: MAX_SIDE_DATA as u64 + 1,
+                max: MAX_SIDE_DATA as u64
+            })
+        );
     }
 
     #[test]
@@ -1110,11 +1331,11 @@ mod tests {
             &|b| tail(b, 24, &(-1i64).to_le_bytes()),
             "negative position",
         );
-        refuse(&|b| tail(b, 40, &[0x80 | FLAG_PTS]), "unknown flag");
-        refuse(&|b| tail(b, 41, &[1]), "reserved byte");
-        refuse(&|b| tail(b, 40, &[0]), "times without their flags");
+        refuse(&|b| tail(b, 44, &[0x80 | FLAG_PTS]), "unknown flag");
+        refuse(&|b| tail(b, 45, &[1]), "reserved byte");
+        refuse(&|b| tail(b, 44, &[0]), "times without their flags");
         refuse(&|b| b.truncate(PACKET_TAIL - 1), "shorter than its tail");
-        refuse(&|b| tail(b, 43, &[9]), "unknown tag");
+        refuse(&|b| tail(b, 47, &[9]), "unknown tag");
         refuse(&|b| b.clear(), "empty");
     }
 
