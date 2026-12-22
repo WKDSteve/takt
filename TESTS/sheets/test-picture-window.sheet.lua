@@ -14,7 +14,6 @@ return {
     sizes = { { cols = 1280, rows = 800 } },
     steps = {
         { wait = { name = "Pause" }, timeout = 20000, note = "the window is there and plays" },
-        -- The keys come before the clicks: a button that was clicked has the focus and takes the space bar too.
         { press = "Space", note = "the space bar pauses" },
         { expect = { name = "Play" }, note = "the button says Play" },
         { press = "Space", note = "the space bar plays on" },
@@ -36,6 +35,10 @@ return {
         { expect = { name = "Mute" }, note = "the button says Mute" },
         -- The volume slider is not addressed: egui names its label "Volume" too, three elements answer to it.
         { shot = "overlay" },
+        -- The button that was clicked by its name has the focus: the space bar pauses and does not click it.
+        { press = "Space", note = "the space bar pauses with the focus on a button" },
+        { expect = { name = "Play" }, note = "the button says Play" },
+        { expect = { name = "Mute" }, note = "the sound stays on" },
         { press = "Escape", note = "Escape quits" },
         { exit = 0, timeout = 10000, note = "the player ended with success" },
     },
