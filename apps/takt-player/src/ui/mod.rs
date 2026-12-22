@@ -45,7 +45,10 @@ use takt_backend::{Presentation, Scheduler};
 use takt_clock::SystemMonotonic;
 use takt_core::{Rational, Timestamp};
 
-use crate::app::{BINDINGS, Command, Key, MOUSE, PlayerState, Reported, command_for, seek_target};
+use crate::app::{
+    BINDINGS, Command, Key, MOUSE, PlayerState, Reported, SEEK_STEP_MILLIS, command_for,
+    seek_target,
+};
 use crate::diagnostics::{self, AudioCounters, ProcessMeter, Snapshot};
 use crate::playlist::{self, Playlist};
 use crate::refresh::RefreshMeter;
@@ -757,9 +760,10 @@ impl PlayerApp {
 }
 
 /// The keys of this frame, as commands, in the order they came. Arrow left and
-/// right are the player's alone: no widget of this pass sees them
-/// ([`take_jump_arrows`]).
+/// right and the space bar are the player's alone: no widget of this pass sees
+/// them ([`take_player_keys`]). In a text field the space bar writes a space.
 fn commands(ctx: &egui::Context) -> Vec<Command> {
+    let writing = text_field_has_focus(ctx);
     let commands = ctx.input(|input| {
         input
             .events
@@ -771,7 +775,7 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
                     repeat: false,
                     ..
                 } => match key {
-                    egui::Key::Space => Some(command_for(Key::Space)),
+                    egui::Key::Space if !writing => Some(command_for(Key::Space)),
                     egui::Key::Escape => Some(command_for(Key::Escape)),
                     egui::Key::ArrowLeft => Some(command_for(Key::Left)),
                     egui::Key::ArrowRight => Some(command_for(Key::Right)),
@@ -800,39 +804,55 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
             })
             .collect()
     });
-    take_jump_arrows(ctx);
+    take_player_keys(ctx, writing);
     commands
 }
 
-/// Takes arrow left and right out of the input of this pass, with every
-/// modifier and with the repeats of a held key.
+/// Whether the focus is in a text field: the number beside the volume is one
+/// while it has the focus.
+fn text_field_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(egui::Memory::focused)
+        .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
+/// Takes arrow left and right, and the space bar outside a text field, out of
+/// the input of this pass, with every modifier and with the repeats of a held
+/// key.
 ///
-/// egui moves the focus with them, and a slider that has it goes a step: the
-/// timeline then jumped to its own position plus 1 ms, over the jump by 5 s.
-/// Tab, arrow up and arrow down still move the focus.
-fn take_jump_arrows(ctx: &egui::Context) {
-    let taken = ctx.input_mut(|input| {
-        let before = input.events.len();
-        input.events.retain(|event| {
-            !matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
-                    pressed: true,
-                    ..
-                }
-            )
+/// egui moves the focus with the arrows, and a slider that has it goes a step:
+/// the timeline then jumped to its own position plus 1 ms, over the jump by
+/// 5 s. The space bar clicks the button that has the focus: on "Pause" that
+/// undid the command, on any other button it did two things. Tab, arrow up and
+/// arrow down still move the focus, Enter still clicks.
+fn take_player_keys(ctx: &egui::Context, writing: bool) {
+    let mut arrows = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| match event {
+            egui::Event::Key {
+                key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                pressed: true,
+                ..
+            } => {
+                arrows = true;
+                false
+            }
+            egui::Event::Key {
+                key: egui::Key::Space,
+                pressed: true,
+                ..
+            } => writing,
+            _ => true,
         });
-        input.events.len() < before
     });
-    if taken {
+    if arrows {
         // egui read the direction before the pass and moves the focus at its end.
         ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
     }
 }
 
 /// The timeline: the jump happens when the drag ends or on a click, `scrub`
-/// follows the drag before that. The position to show, and the jump.
+/// follows the drag before that. A step of a screen reader is the jump of the
+/// arrows. The position to show, and the jump.
 fn timeline(
     ui: &mut egui::Ui,
     now: i64,
@@ -848,6 +868,22 @@ fn timeline(
                 .trailing_fill(true),
         )
         .on_hover_text("click or drag to jump; arrows 5 s, Home to the start");
+    // The slider counts whole milliseconds, so a click stays exact, and would
+    // go 1 ms per step. Some systems ask for a step, others (Windows) read its
+    // size and set the value.
+    ui.ctx().accesskit_node_builder(timeline.id, |node| {
+        #[expect(clippy::cast_precision_loss, reason = "a step size of a few seconds")]
+        node.set_numeric_value_step(SEEK_STEP_MILLIS as f64);
+    });
+    let steps = ui.input(|input| {
+        let asked = |action| {
+            i64::try_from(input.num_accesskit_action_requests(timeline.id, action)).unwrap_or(0)
+        };
+        asked(egui::accesskit::Action::Increment) - asked(egui::accesskit::Action::Decrement)
+    });
+    if steps != 0 {
+        return (now, Some(Command::SeekBy(steps * SEEK_STEP_MILLIS)));
+    }
     if timeline.dragged() {
         *scrub = Some(position);
     }
@@ -1183,12 +1219,14 @@ mod tests {
         }
     }
 
-    /// The bar as far as the keys go: a button, the timeline and the volume,
-    /// one pass per call. The film stays at 20 s of a minute, as it does in
+    /// The bar as far as the keys go: "Pause", the timeline, "Mute" and the
+    /// volume, one pass per call. The film stays at 20 s of a minute, as it does in
     /// the window until the clock of mpv tells of a jump.
     struct Bar {
         ctx: egui::Context,
         scrub: Option<i64>,
+        /// What a screen reader is told of the last pass.
+        nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
     }
 
     impl Bar {
@@ -1199,7 +1237,9 @@ mod tests {
             let mut bar = Self {
                 ctx: egui::Context::default(),
                 scrub: None,
+                nodes: Vec::new(),
             };
+            bar.ctx.enable_accesskit();
             bar.pass(vec![]);
             bar
         }
@@ -1215,16 +1255,23 @@ mod tests {
                 ..Default::default()
             };
             let (mut asked, mut volume) = (Vec::new(), None);
-            let _ = self.ctx.run(input, |ctx| {
+            let output = self.ctx.run(input, |ctx| {
                 asked.extend(commands(ctx));
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let _ = ui.button("Pause");
+                        if ui.button("Pause").clicked() {
+                            asked.push(Command::TogglePlay);
+                        }
                         asked.extend(timeline(ui, Self::NOW, Self::DURATION, &mut self.scrub).1);
+                        if ui.button("Mute").clicked() {
+                            asked.push(Command::ToggleMute);
+                        }
                         volume = volume_slider(ui, 0.5).or(volume);
                     });
                 });
             });
+            let update = output.platform_output.accesskit_update;
+            self.nodes = update.map(|update| update.nodes).unwrap_or_default();
             (asked, volume)
         }
 
@@ -1270,9 +1317,9 @@ mod tests {
 
     #[test]
     fn the_arrows_jump_five_seconds_whatever_widget_has_the_focus() {
-        // 1 the button, 2 the timeline, 3 the volume, 4 its number.
+        // 1 "Pause", 2 the timeline, 3 "Mute", 4 the volume, 5 its number.
         let mut seen = Vec::new();
-        for stop in 1..=4 {
+        for stop in 1..=5 {
             let mut bar = Bar::new();
             let id = bar.focus(stop);
             assert!(!seen.contains(&id), "stop {stop} is a widget of its own");
@@ -1291,6 +1338,91 @@ mod tests {
                 assert_eq!(bar.focused(), Some(id), "stop {stop}: the focus stays");
             }
         }
+    }
+
+    /// The space bar as the window sends it: the key and its character.
+    fn space(repeat: bool) -> Vec<egui::Event> {
+        vec![
+            key_event(egui::Key::Space, true, repeat),
+            egui::Event::Text(" ".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn the_space_bar_only_toggles_play_whatever_widget_has_the_focus() {
+        // 1 "Pause", 2 the timeline, 3 "Mute", 4 the volume.
+        for stop in 1..=4 {
+            let mut bar = Bar::new();
+            let id = bar.focus(stop);
+            for _ in 0..2 {
+                assert_eq!(
+                    bar.pass(space(false)),
+                    (vec![Command::TogglePlay], None),
+                    "stop {stop}"
+                );
+                assert_eq!(bar.pass(space(true)), (vec![], None), "stop {stop}, held");
+                let up = vec![key_event(egui::Key::Space, false, false)];
+                assert_eq!(bar.pass(up), (vec![], None), "stop {stop}, released");
+            }
+            assert_eq!(bar.focused(), Some(id), "stop {stop}: the focus stays");
+        }
+    }
+
+    #[test]
+    fn the_space_bar_writes_a_space_in_the_number_of_the_volume() {
+        let mut bar = Bar::new();
+        let id = bar.focus(5);
+        let end = key_event(egui::Key::End, true, false);
+        bar.pass(vec![end]);
+        assert_eq!(bar.pass(space(false)).0, []);
+        let written = bar.ctx.data(|data| data.get_temp::<String>(id));
+        assert!(
+            written.as_deref().is_some_and(|text| text.ends_with(' ')),
+            "{written:?}"
+        );
+    }
+
+    #[test]
+    fn enter_clicks_the_button_that_has_the_focus() {
+        for (stop, want) in [
+            (1, vec![Command::TogglePlay]),
+            (2, vec![]),
+            (3, vec![Command::ToggleMute]),
+            (4, vec![]),
+        ] {
+            let mut bar = Bar::new();
+            bar.focus(stop);
+            assert_eq!(bar.press(egui::Key::Enter), (want, None), "stop {stop}");
+        }
+    }
+
+    #[test]
+    fn a_step_of_a_screen_reader_on_the_timeline_is_the_jump_of_the_arrows() {
+        use egui::accesskit::{Action, ActionRequest, NodeId};
+        let mut bar = Bar::new();
+        let target = NodeId(bar.focus(2).value());
+        let step = |action| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target,
+                data: None,
+            })
+        };
+        for (events, by) in [
+            (vec![step(Action::Increment)], 5_000),
+            (vec![step(Action::Decrement)], -5_000),
+            (
+                vec![step(Action::Increment), step(Action::Increment)],
+                10_000,
+            ),
+        ] {
+            assert_eq!(bar.pass(events), (vec![Command::SeekBy(by)], None));
+        }
+        // Windows has no request for a step: a screen reader reads its size and
+        // sets the value.
+        let node = bar.nodes.iter().find(|(id, _)| *id == target);
+        let size = node.and_then(|(_, node)| node.numeric_value_step());
+        assert_eq!(size, Some(5_000.0));
     }
 
     #[test]
