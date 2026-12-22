@@ -756,9 +756,11 @@ impl PlayerApp {
     }
 }
 
-/// The keys of this frame, as commands, in the order they came.
+/// The keys of this frame, as commands, in the order they came. Arrow left and
+/// right are the player's alone: no widget of this pass sees them
+/// ([`take_jump_arrows`]).
 fn commands(ctx: &egui::Context) -> Vec<Command> {
-    ctx.input(|input| {
+    let commands = ctx.input(|input| {
         input
             .events
             .iter()
@@ -797,7 +799,72 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
                 _ => None,
             })
             .collect()
-    })
+    });
+    take_jump_arrows(ctx);
+    commands
+}
+
+/// Takes arrow left and right out of the input of this pass, with every
+/// modifier and with the repeats of a held key.
+///
+/// egui moves the focus with them, and a slider that has it goes a step: the
+/// timeline then jumped to its own position plus 1 ms, over the jump by 5 s.
+/// Tab, arrow up and arrow down still move the focus.
+fn take_jump_arrows(ctx: &egui::Context) {
+    let taken = ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        input.events.len() < before
+    });
+    if taken {
+        // egui read the direction before the pass and moves the focus at its end.
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+}
+
+/// The timeline: the jump happens when the drag ends or on a click, `scrub`
+/// follows the drag before that. The position to show, and the jump.
+fn timeline(
+    ui: &mut egui::Ui,
+    now: i64,
+    duration: i64,
+    scrub: &mut Option<i64>,
+) -> (i64, Option<Command>) {
+    let mut position = scrub.unwrap_or(now).clamp(0, duration);
+    ui.spacing_mut().slider_width = 320.0;
+    let timeline = ui
+        .add(
+            egui::Slider::new(&mut position, 0..=duration)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .on_hover_text("click or drag to jump; arrows 5 s, Home to the start");
+    if timeline.dragged() {
+        *scrub = Some(position);
+    }
+    let jump = timeline.drag_stopped() || (timeline.changed() && !timeline.dragged());
+    if jump {
+        *scrub = None;
+    }
+    (position, jump.then_some(Command::SeekTo(position)))
+}
+
+/// The volume slider: the new volume when it was moved.
+fn volume_slider(ui: &mut egui::Ui, mut volume: f32) -> Option<f32> {
+    ui.spacing_mut().slider_width = 100.0;
+    ui.add(egui::Slider::new(&mut volume, 0.0..=1.0).text("Volume"))
+        .on_hover_text("9 quieter, 0 louder")
+        .changed()
+        .then_some(volume)
 }
 
 impl eframe::App for PlayerApp {
@@ -832,27 +899,11 @@ impl eframe::App for PlayerApp {
                 if ui.button(label).on_hover_text("Space").clicked() {
                     self.run(ctx, Command::TogglePlay);
                 }
-                // The timeline: the jump happens when the drag ends or on a
-                // click, the label follows the drag before that.
                 let duration = self.session.duration_millis();
-                let mut position = self
-                    .scrub
-                    .unwrap_or_else(|| self.now_millis())
-                    .clamp(0, duration);
-                ui.spacing_mut().slider_width = 320.0;
-                let timeline = ui
-                    .add(
-                        egui::Slider::new(&mut position, 0..=duration)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .on_hover_text("click or drag to jump; arrows 5 s, Home to the start");
-                if timeline.dragged() {
-                    self.scrub = Some(position);
-                }
-                if timeline.drag_stopped() || (timeline.changed() && !timeline.dragged()) {
-                    self.scrub = None;
-                    self.run(ctx, Command::SeekTo(position));
+                let now = self.now_millis();
+                let (position, jump) = timeline(ui, now, duration, &mut self.scrub);
+                if let Some(jump) = jump {
+                    self.run(ctx, jump);
                 }
                 ui.monospace(format!(
                     "{} / {}",
@@ -864,14 +915,8 @@ impl eframe::App for PlayerApp {
                 if ui.button(mute).on_hover_text("m").clicked() {
                     self.run(ctx, Command::ToggleMute);
                 }
-                let mut volume = self.state.volume();
-                ui.spacing_mut().slider_width = 100.0;
                 // The test picture plays silence; the volume goes to the device all the same.
-                if ui
-                    .add(egui::Slider::new(&mut volume, 0.0..=1.0).text("Volume"))
-                    .on_hover_text("9 quieter, 0 louder")
-                    .changed()
-                {
+                if let Some(volume) = volume_slider(ui, self.state.volume()) {
                     self.state.set_volume(volume);
                     self.session.set_volume(self.state.effective_volume());
                 }
@@ -1128,5 +1173,168 @@ mod tests {
                 let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
             }
         }
+    }
+
+    /// The bar as far as the keys go: a button, the timeline and the volume,
+    /// one pass per call. The film stays at 20 s of a minute, as it does in
+    /// the window until the clock of mpv tells of a jump.
+    struct Bar {
+        ctx: egui::Context,
+        scrub: Option<i64>,
+    }
+
+    impl Bar {
+        const NOW: i64 = 20_000;
+        const DURATION: i64 = 60_000;
+
+        fn new() -> Self {
+            let mut bar = Self {
+                ctx: egui::Context::default(),
+                scrub: None,
+            };
+            bar.pass(vec![]);
+            bar
+        }
+
+        /// What the pass asked for, and the volume when it was changed.
+        fn pass(&mut self, events: Vec<egui::Event>) -> (Vec<Command>, Option<f32>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let (mut asked, mut volume) = (Vec::new(), None);
+            let _ = self.ctx.run(input, |ctx| {
+                asked.extend(commands(ctx));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = ui.button("Pause");
+                        asked.extend(timeline(ui, Self::NOW, Self::DURATION, &mut self.scrub).1);
+                        volume = volume_slider(ui, 0.5).or(volume);
+                    });
+                });
+            });
+            (asked, volume)
+        }
+
+        /// Presses and releases a key; what both passes asked for.
+        fn press(&mut self, key: egui::Key) -> (Vec<Command>, Option<f32>) {
+            let (mut asked, down) = self.pass(vec![key_event(key, true, false)]);
+            let (more, up) = self.pass(vec![key_event(key, false, false)]);
+            asked.extend(more);
+            (asked, down.or(up))
+        }
+
+        fn focused(&self) -> Option<egui::Id> {
+            self.ctx.memory(egui::Memory::focused)
+        }
+
+        /// The focus on the `stop`th widget of the bar, by Tab.
+        fn focus(&mut self, stop: usize) -> egui::Id {
+            for _ in 0..stop {
+                self.press(egui::Key::Tab);
+            }
+            self.focused().unwrap()
+        }
+    }
+
+    fn key_event(key: egui::Key, pressed: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_arrows_jump_five_seconds_whatever_widget_has_the_focus() {
+        // 1 the button, 2 the timeline, 3 the volume, 4 its number.
+        let mut seen = Vec::new();
+        for stop in 1..=4 {
+            let mut bar = Bar::new();
+            let id = bar.focus(stop);
+            assert!(!seen.contains(&id), "stop {stop} is a widget of its own");
+            seen.push(id);
+            for (key, by) in [
+                (egui::Key::ArrowRight, 5_000),
+                (egui::Key::ArrowRight, 5_000),
+                (egui::Key::ArrowLeft, -5_000),
+                (egui::Key::ArrowLeft, -5_000),
+            ] {
+                assert_eq!(
+                    bar.press(key),
+                    (vec![Command::SeekBy(by)], None),
+                    "stop {stop}, {key:?}"
+                );
+                assert_eq!(bar.focused(), Some(id), "stop {stop}: the focus stays");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_arrow_does_not_creep_along_the_timeline() {
+        let mut bar = Bar::new();
+        bar.focus(2);
+        let right = |repeat| vec![key_event(egui::Key::ArrowRight, true, repeat)];
+        assert_eq!(bar.pass(right(false)).0, [Command::SeekBy(5_000)]);
+        assert_eq!(bar.pass(right(true)).0, []);
+        assert_eq!(bar.pass(right(true)).0, []);
+    }
+
+    #[test]
+    fn the_timeline_still_jumps_by_click_drag_and_screen_reader() {
+        let mut bar = Bar::new();
+        let id = bar.focus(2);
+        let rect = bar.ctx.read_response(id).unwrap().rect;
+        let at = |part: f32| egui::pos2(rect.left() + part * rect.width(), rect.center().y);
+        let near = |command: &Command, want: i64| match command {
+            Command::SeekTo(to) => (to - want).abs() < 1_500,
+            _ => false,
+        };
+
+        // A click: one jump, to where it was.
+        bar.pass(vec![egui::Event::PointerMoved(at(0.75))]);
+        let (mut asked, _) = bar.pass(vec![button_event(at(0.75), true)]);
+        asked.extend(bar.pass(vec![button_event(at(0.75), false)]).0);
+        assert!(!asked.is_empty(), "a click jumps");
+        assert!(asked.iter().all(|c| near(c, 45_000)), "{asked:?}");
+        assert_eq!(bar.scrub, None);
+
+        // A drag: the label follows, the jump comes at its end.
+        bar.pass(vec![egui::Event::PointerMoved(at(0.25))]);
+        bar.pass(vec![button_event(at(0.25), true)]);
+        let (asked, _) = bar.pass(vec![egui::Event::PointerMoved(at(0.5))]);
+        assert_eq!(asked, []);
+        assert!(
+            bar.scrub
+                .is_some_and(|to| near(&Command::SeekTo(to), 30_000))
+        );
+        let (asked, _) = bar.pass(vec![button_event(at(0.5), false)]);
+        assert!(matches!(&asked[..], [c] if near(c, 30_000)), "{asked:?}");
+        assert_eq!(bar.scrub, None);
+
+        // A screen reader sets the value.
+        let (asked, _) = bar.pass(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::SetValue,
+                target: egui::accesskit::NodeId(id.value()),
+                data: Some(egui::accesskit::ActionData::NumericValue(12_345.0)),
+            },
+        )]);
+        assert_eq!(asked, [Command::SeekTo(12_345)]);
     }
 }
