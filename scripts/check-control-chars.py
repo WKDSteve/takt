@@ -134,4 +134,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Redirected on Windows, stdout has the code page: a character outside it (a file name)
+    # is printed escaped then, as stderr does, instead of ending the run.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
