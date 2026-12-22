@@ -17,7 +17,7 @@ use takt_core::Rational;
 use takt_ipc::Region;
 use takt_ipc::frame::{FrameDecoder, HEADER_LEN, encode};
 use takt_ipc::message::{Fault, Hello, MAX_FAULT_TEXT, Progress, kind as core_kind};
-use takt_ipc::ring::{self, RingReader, RingWriter, WORD_HEAD, WORD_TAIL};
+use takt_ipc::ring::{self, RECORD_HEAD, RingReader, RingWriter, WORD_HEAD, WORD_TAIL};
 
 use crate::proto::{
     self, AudioParams, MAX_ERROR_TEXT, MAX_EXTRADATA, MAX_STREAMS, MediaInfo, PACKET_TAIL,
@@ -34,7 +34,9 @@ const MAX_RECORD: usize = 128;
 
 /// Feeds `data` to the reading side. The first byte picks the entry: 0 the pipe (the next byte is
 /// the size of the chunks the stream arrives in), 1 a stream table, 2 a ring (eight bytes of the
-/// writer's counter, then the data area), 3 one record, 4 a ring whose reader lies to the writer.
+/// writer's counter, then the data area), 3 one record, 4 a ring whose reader lies to the writer,
+/// 5 a ring as in 2 behind two bytes, read in parts (their size is the first byte) while the writer
+/// fills the data area with the second.
 ///
 /// # Panics
 /// When a parser breaks one of its promises: that is what a fuzzer is looking for.
@@ -42,12 +44,13 @@ pub fn read_untrusted(data: &[u8]) {
     let Some((&entry, rest)) = data.split_first() else {
         return;
     };
-    match entry % 5 {
+    match entry % 6 {
         0 => pipe(rest),
         1 => table(rest),
         2 => ring_reader(rest),
         3 => record(rest),
-        _ => ring_writer(rest),
+        4 => ring_writer(rest),
+        _ => ring_parts(rest),
     }
 }
 
@@ -175,23 +178,23 @@ fn record(data: &[u8]) {
 }
 
 /// A ring whose writer wrote `data`: the counter and the bytes are whatever the input says.
-fn ring_reader(data: &[u8]) {
-    let Some((head, area)) = data.split_at_checked(8) else {
-        return;
-    };
+fn foreign_ring(data: &[u8]) -> Option<(Arc<Region>, RingReader)> {
+    let (head, area) = data.split_at_checked(8)?;
     let region = Arc::new(Region::heap(RING));
-    if ring::format(&region).is_err() {
-        return;
-    }
-    let Ok(mut reader) = RingReader::attach(Arc::clone(&region), MAX_RECORD) else {
-        return;
-    };
-    let area = &area[..area.len().min(RING)];
-    assert!(region.write(0, area));
+    ring::format(&region).ok()?;
+    let reader = RingReader::attach(Arc::clone(&region), MAX_RECORD).ok()?;
+    assert!(region.write(0, &area[..area.len().min(RING)]));
     let head = u64::from_le_bytes([
         head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
     ]);
     region.word(WORD_HEAD).store(head, Ordering::Release);
+    Some((region, reader))
+}
+
+fn ring_reader(data: &[u8]) {
+    let Some((_region, mut reader)) = foreign_ring(data) else {
+        return;
+    };
     let streams = streams();
     let mut out = Vec::new();
     // A ring of 256 bytes holds at most 32 records.
@@ -205,6 +208,76 @@ fn ring_reader(data: &[u8]) {
         }
     }
     panic!("more records than the ring can hold");
+}
+
+/// The same foreign ring read in parts, next to one that is read whole: the same records come out
+/// and the same error ends them. Then once more against a writer that overwrites the data area as
+/// soon as a record was looked at: its length stays the one that was checked.
+fn ring_parts(data: &[u8]) {
+    let Some((&[part, noise], rest)) = data.split_first_chunk::<2>() else {
+        return;
+    };
+    let part = usize::from(part % 32) + 1;
+    let (Some((_, mut whole)), Some((_, mut parts))) = (foreign_ring(rest), foreign_ring(rest))
+    else {
+        return;
+    };
+    let mut expected = Vec::new();
+    for round in 0.. {
+        assert!(round < 64, "more records than the ring can hold");
+        let more = whole.try_read(&mut expected);
+        match parts.peek() {
+            Ok(Some(record)) => {
+                assert_eq!(more, Ok(true));
+                assert_eq!(record.len(), expected.len());
+                let mut out = vec![0u8; record.len()];
+                // Back to front, as a reader takes the tail before the body.
+                for (at, chunk) in out.chunks_mut(part).enumerate().rev() {
+                    assert_eq!(record.read_at(at * part, chunk), Ok(()));
+                }
+                assert_eq!(out, expected);
+                record.finish();
+            }
+            Ok(None) => {
+                assert_eq!(more, Ok(false));
+                break;
+            }
+            Err(err) => {
+                assert_eq!(more, Err(err));
+                break;
+            }
+        }
+        assert_eq!(whole.pending(), parts.pending());
+    }
+
+    let Some((region, mut reader)) = foreign_ring(rest) else {
+        return;
+    };
+    for round in 0.. {
+        assert!(round < 64, "more records than the ring can hold");
+        let before = region.word(WORD_TAIL).load(Ordering::Acquire);
+        let Ok(Some(record)) = reader.peek() else {
+            return;
+        };
+        let len = record.len();
+        assert!(len <= MAX_RECORD);
+        assert!(region.write(0, &[noise; RING]));
+        assert_eq!(record.len(), len);
+        let mut out = vec![!noise; part];
+        for offset in (0..=len + part).step_by(part) {
+            let inside = offset + part <= len;
+            assert_eq!(record.read_at(offset, &mut out).is_ok(), inside);
+            // Either all of it was copied or nothing.
+            assert!(
+                out.iter()
+                    .all(|b| *b == if inside { noise } else { !noise })
+            );
+            out.fill(!noise);
+        }
+        record.finish();
+        let taken = region.word(WORD_TAIL).load(Ordering::Acquire) - before;
+        assert_eq!(taken, (RECORD_HEAD + len.div_ceil(8) * 8) as u64);
+    }
 }
 
 /// A ring whose reader lies about how far it has read: the writer must stay inside the data area.
@@ -369,6 +442,10 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         written.extend_from_slice(&area);
     }
 
+    // The same ring for a reader in parts of seven bytes.
+    let mut in_parts = vec![5u8, 6, 0xA5];
+    in_parts.extend_from_slice(&written[1..]);
+
     let with = |entry: u8, bytes: &[u8]| {
         let mut out = vec![entry];
         out.extend_from_slice(bytes);
@@ -389,6 +466,7 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
                 &[40, 0, 0, 0, 0, 0, 0, 0, 0, 90, 48, 0, 0, 0, 0, 0, 0, 0],
             ),
         ),
+        ("ring-parts", in_parts),
     ]
 }
 
@@ -399,7 +477,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 8);
+        assert_eq!(seeds.len(), 9);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);

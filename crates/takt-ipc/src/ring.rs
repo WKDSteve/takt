@@ -35,7 +35,8 @@
 //! limit and the bytes the writer claims to have written. A failed check is a
 //! [`ProtocolError::Ring`]; the owner of the helper ends the helper then. The bytes of a payload
 //! are copied out before they are looked at, so a writer that changes them afterwards changes
-//! nothing the reader already took.
+//! nothing the reader already took. A record may be taken in parts ([`RingReader::peek`]): its length
+//! is then the copy that was checked, and every part is checked against it.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -288,9 +289,30 @@ impl RingReader {
     /// of the record is impossible. The ring is unusable then: the reader has lost the boundaries.
     pub fn try_read(&mut self, out: &mut Vec<u8>) -> Result<bool, ProtocolError> {
         out.clear();
+        let Some(record) = self.peek()? else {
+            return Ok(false);
+        };
+        out.resize(record.len(), 0);
+        record.read_at(0, out)?;
+        record.finish();
+        Ok(true)
+    }
+
+    /// The next record, to be copied out in parts and into buffers of the caller's choice: a large
+    /// payload then takes one copy to where it belongs. `Ok(None)` when the ring is empty.
+    ///
+    /// The head of the record is copied out and checked here, once: the length of the
+    /// [`PendingRecord`] is this side's own number from then on, whatever the writer does to the
+    /// shared memory. The record stays in the ring until [`PendingRecord::finish`].
+    ///
+    /// Does not lock, wait or allocate.
+    ///
+    /// # Errors
+    /// As [`try_read`](Self::try_read).
+    pub fn peek(&mut self) -> Result<Option<PendingRecord<'_>>, ProtocolError> {
         let available = self.available()?;
         if available == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let mut head = [0u8; RECORD_HEAD];
         self.get(self.tail, &mut head)?;
@@ -300,17 +322,10 @@ impl RingReader {
             return Err(ProtocolError::Ring("record head fails its check"));
         }
         let len = checked_len(u64::from(len), self.max_record)?;
-        let total = padded(len);
-        if total > available {
+        if padded(len) > available {
             return Err(ProtocolError::Ring("record longer than what was written"));
         }
-        out.resize(len, 0);
-        self.get(self.tail + RECORD_HEAD as u64, out)?;
-        self.tail += total as u64;
-        self.region
-            .word(WORD_TAIL)
-            .store(self.tail, Ordering::Release);
-        Ok(true)
+        Ok(Some(PendingRecord { ring: self, len }))
     }
 
     /// Bytes of records waiting in the ring.
@@ -349,6 +364,59 @@ impl RingReader {
         } else {
             Err(ProtocolError::Ring("read outside the data area"))
         }
+    }
+}
+
+/// A record that lies in the ring and is copied out in parts ([`RingReader::peek`]).
+///
+/// It never hands out a reference to the shared memory, only copies. The writer may change the
+/// bytes at any time, so **two reads of the same bytes may differ**: a caller copies what it wants
+/// to check once, checks that copy and goes on with it, and never reads those bytes again.
+///
+/// Dropping it without [`finish`](Self::finish) leaves the record in the ring.
+#[derive(Debug)]
+#[must_use = "the record stays in the ring until it is finished"]
+pub struct PendingRecord<'a> {
+    ring: &'a mut RingReader,
+    /// Length of the payload, copied out of the head and checked by `peek`.
+    len: usize,
+}
+
+impl PendingRecord<'_> {
+    /// Bytes of the payload.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the payload has no bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Fills `out` with the bytes of the payload from `offset` on.
+    ///
+    /// # Errors
+    /// [`ProtocolError::Truncated`], and nothing copied, when that range is not inside the payload.
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), ProtocolError> {
+        if offset
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.len)
+        {
+            return Err(ProtocolError::Truncated);
+        }
+        self.ring
+            .get(self.ring.tail + (RECORD_HEAD + offset) as u64, out)
+    }
+
+    /// Takes the record out of the ring: the writer may use its room again.
+    pub fn finish(self) {
+        self.ring.tail += padded(self.len) as u64;
+        self.ring
+            .region
+            .word(WORD_TAIL)
+            .store(self.ring.tail, Ordering::Release);
     }
 }
 
@@ -580,6 +648,83 @@ mod tests {
             Err(ProtocolError::TooLarge { len: 100, max: 16 })
         );
         assert!(out.capacity() < 100);
+    }
+
+    #[test]
+    fn a_record_is_read_in_parts_and_stays_until_it_is_finished() {
+        let (_region, mut w, mut r) = ring(64, 64);
+        assert!(r.peek().unwrap().is_none());
+        let mut out = Vec::new();
+        // Records of 40 bytes in a ring of 64: the payload wraps at another place each time.
+        for round in 0..16u8 {
+            let payload: Vec<u8> = (0..29).map(|i| round * 7 + i).collect();
+            assert_eq!(w.try_write(&[&payload]), Ok(true));
+            for part in [1, 4, 7, 29] {
+                let record = r.peek().unwrap().unwrap();
+                assert_eq!(record.len(), 29);
+                assert!(!record.is_empty());
+                // Back to front, as a reader takes a tail before its body.
+                let mut got = vec![0; 29];
+                for (at, chunk) in got.chunks_mut(part).enumerate().rev() {
+                    record.read_at(at * part, chunk).unwrap();
+                }
+                assert_eq!(got, payload);
+                // Dropped without `finish`: it is still there.
+            }
+            assert_eq!(r.pending(), Ok(40));
+            assert_eq!(w.try_write(&[&payload]), Ok(false), "its room is not free");
+            r.peek().unwrap().unwrap().finish();
+            assert_eq!(r.pending(), Ok(0));
+            assert_eq!(r.try_read(&mut out), Ok(false));
+        }
+    }
+
+    #[test]
+    fn nothing_outside_a_record_is_read_from_it() {
+        let (_region, mut w, mut r) = ring(128, 64);
+        assert_eq!(w.try_write(&[b"mine!"]), Ok(true));
+        assert_eq!(w.try_write(&[b"next"]), Ok(true));
+        let record = r.peek().unwrap().unwrap();
+        let mut out = [9u8; 4];
+        for offset in [2, 5, 8, usize::MAX - 8, usize::MAX] {
+            assert_eq!(
+                record.read_at(offset, &mut out),
+                Err(ProtocolError::Truncated),
+                "{offset}"
+            );
+        }
+        assert_eq!(out, [9; 4]);
+        assert_eq!(record.read_at(5, &mut []), Ok(()));
+        assert_eq!(record.read_at(1, &mut out), Ok(()));
+        assert_eq!(&out, b"ine!");
+    }
+
+    #[test]
+    fn a_writer_that_changes_a_record_under_the_reader_changes_no_boundary() {
+        let (region, mut w, mut r) = ring(128, 100);
+        assert_eq!(w.try_write(&[b"abcdefgh"]), Ok(true));
+        assert_eq!(w.try_write(&[b"next"]), Ok(true));
+        let record = r.peek().unwrap().unwrap();
+        // The head now claims 90 bytes, with a matching check word, and the counter goes wild.
+        let len = 90u32;
+        assert!(region.write(0, &len.to_le_bytes()));
+        assert!(region.write(4, &(len ^ CHECK).to_le_bytes()));
+        region.word(WORD_HEAD).store(u64::MAX, Ordering::Release);
+        assert_eq!(record.len(), 8);
+        assert_eq!(
+            record.read_at(0, &mut [0; 9]),
+            Err(ProtocolError::Truncated)
+        );
+        let mut out = [0; 8];
+        assert_eq!(record.read_at(0, &mut out), Ok(()));
+        assert_eq!(&out, b"abcdefgh");
+        record.finish();
+        // The reader went on by the length it had checked, not by the new one.
+        assert_eq!(region.word(WORD_TAIL).load(Ordering::Acquire), 16);
+        region.word(WORD_HEAD).store(32, Ordering::Release);
+        let mut out = Vec::new();
+        assert_eq!(r.try_read(&mut out), Ok(true));
+        assert_eq!(out, b"next");
     }
 
     // What a compromised reader can do to the writer.
