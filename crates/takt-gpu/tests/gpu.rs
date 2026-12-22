@@ -773,13 +773,14 @@ fn gpu_four_layers_are_blended_bottom_to_top_in_their_rectangles() {
 
 #[cfg(windows)]
 mod import {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
 
     use super::*;
     use takt_gpu::interop::d3d11::{SharedSource, SharedTexture};
     use takt_gpu::interop::{ImportError, dx12};
-    use takt_gpu::{GpuFrame, LayerSlot, PlanarFormat, Ready, TextureFrame};
+    use takt_gpu::{GpuFrame, LayerSlot, PlanarFormat, Ready, ShowError, TextureFrame};
 
     /// A picture of `format` whose every sample is different from its
     /// neighbours (a multiplicative hash of the position), in rows padded by
@@ -1136,5 +1137,82 @@ mod import {
         let before = foreign.source.write(&shared, &picture.view()).unwrap();
         let after = foreign.source.write(&shared, &picture.view()).unwrap();
         assert_eq!(after, before + 1);
+    }
+
+    /// Ends the process when a test is not done in time: a queue that waits
+    /// for good cannot be waited for, and dropping its device would try to.
+    struct Watchdog(Option<mpsc::Sender<()>>);
+
+    impl Watchdog {
+        fn start(limit: Duration) -> Self {
+            let (alive, gone) = mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if gone.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    eprintln!("the test hangs after {limit:?}: the queue waits for good");
+                    std::process::abort();
+                }
+            });
+            Self(Some(alive))
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.take();
+        }
+    }
+
+    #[test]
+    #[ignore = "SKIP: renders on a GPU adapter; TAKT_GPU_TESTS=1 cargo test -p takt-gpu gpu -- --ignored (CI: Windows with WARP)"]
+    fn gpu_a_fence_that_is_never_signalled_is_an_error_of_its_frame_and_stops_nothing() {
+        if !gpu_wanted() {
+            return;
+        }
+        // Dropped last, after the device.
+        let _watchdog = Watchdog::start(Duration::from_secs(60));
+        let gpu = gpu();
+        let mut foreign = Foreign::new(&gpu);
+        let size = (64_u32, 36_u32);
+        let shared = foreign
+            .source
+            .texture(PlanarFormat::Nv12, size.0, size.1)
+            .unwrap();
+        let texture =
+            dx12::open_shared_texture(&gpu.device, shared.handle(), PlanarFormat::Nv12).unwrap();
+        let picture = noise(PlanarFormat::Nv12, size, 0, 1);
+        let renderer = LayerRenderer::new(&gpu.device, TARGET, wgpu::FilterMode::Nearest);
+        let mut slot = renderer.slot(&gpu.device);
+        let good = foreign.frame(&shared, &texture, &picture, size);
+        slot.show(&gpu.device, &gpu.queue, &Arc::new(GpuFrame::from(good)))
+            .unwrap();
+        let before = read_back(&gpu, size, |pass| slot.draw(pass));
+
+        // The source signals one value for each picture it writes and never gets near this one.
+        let never = |value| {
+            let frame = TextureFrame::new(texture.clone(), PlanarFormat::Nv12, size, picture.color)
+                .unwrap()
+                .ready_when(Ready::Fence {
+                    fence: foreign.fence.clone(),
+                    value,
+                });
+            Arc::new(GpuFrame::from(frame))
+        };
+        let start = Instant::now();
+        for value in 1_000_000..1_000_040 {
+            let refused = slot.show(&gpu.device, &gpu.queue, &never(value));
+            assert!(
+                matches!(refused, Err(ShowError::Import(ImportError::Overdue))),
+                "{refused:?}"
+            );
+        }
+        // Forty pictures of a dead source cost one deadline, not forty.
+        let took = start.elapsed();
+        assert!(took >= dx12::FENCE_DEADLINE, "{took:?}");
+        assert!(took < dx12::FENCE_DEADLINE * 10, "{took:?}");
+
+        // The queue still works, and the layer shows what it showed.
+        let after = read_back(&gpu, size, |pass| slot.draw(pass));
+        assert_eq!(readback::checksum(&before), readback::checksum(&after));
+        assert_eq!(slot.frames_on_their_way_back(), 0);
     }
 }

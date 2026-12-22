@@ -11,11 +11,16 @@
 //!   wgpu-core enters it in the state `TextureUses::UNINITIALIZED`, which the
 //!   DX12 side maps to `D3D12_RESOURCE_STATE_COMMON`: the state a shared
 //!   texture is opened in.
-//! * `dx12::Queue::as_raw` is the `ID3D12CommandQueue`; `Wait(fence, value)`
-//!   on it lets the queue of wgpu wait on the GPU.
+//!
+//! The fence is waited for on the CPU and with a deadline ([`Fence::wait`]),
+//! never by the queue of wgpu (`ID3D12CommandQueue::Wait`): it may belong to a
+//! process that never signals it.
 #![allow(unsafe_code)]
 
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use wgpu::hal::api::Dx12;
 use windows::Win32::Foundation::HANDLE;
@@ -138,9 +143,22 @@ pub fn open_shared_texture(
     Ok(unsafe { device.create_texture_from_hal::<Dx12>(hal_texture, &descriptor) })
 }
 
+/// How long a picture may take from the moment it is shown until its fence
+/// says it is complete. A copy on the GPU takes milliseconds; this is the
+/// longest a window stands still for a source that does not deliver.
+pub const FENCE_DEADLINE: Duration = Duration::from_millis(250);
+
+/// The pause between two looks at a fence.
+const FENCE_POLL: Duration = Duration::from_micros(200);
+
 /// A fence another device signals, opened on the device of wgpu.
 #[derive(Clone, Debug)]
-pub struct Fence(ID3D12Fence);
+pub struct Fence {
+    fence: ID3D12Fence,
+    /// The value that missed its deadline last, 0 when none did; the clones
+    /// of a fence share it.
+    owed: Arc<AtomicU64>,
+}
 
 /// Opens the shared fence behind `handle` (an NT handle of
 /// `ID3D11Fence::CreateSharedHandle` or `ID3D12Device::CreateSharedHandle`).
@@ -162,37 +180,130 @@ pub fn open_shared_fence(
             .OpenSharedHandle(HANDLE(handle.as_raw_handle()), &raw mut fence)
     }
     .map_err(|e| ImportError::windows("ID3D12Device::OpenSharedHandle(fence)", &e))?;
-    fence.map(Fence).ok_or(ImportError::Resource("missing"))
+    let fence = fence.ok_or(ImportError::Resource("missing"))?;
+    Ok(Fence {
+        fence,
+        owed: Arc::default(),
+    })
 }
 
 impl Fence {
-    /// The value the fence has reached.
+    /// The value the fence has reached. Direct3D answers `u64::MAX` once the
+    /// device is lost; nothing waits then.
     #[must_use]
     pub fn completed(&self) -> u64 {
         // SAFETY: a call without arguments on a live fence.
-        unsafe { self.0.GetCompletedValue() }
+        unsafe { self.fence.GetCompletedValue() }
     }
 
-    /// Lets everything submitted to `queue` after this call wait on the GPU
-    /// until the fence reaches `value`; no thread blocks. Nothing is queued
-    /// when the fence is there already.
+    /// Blocks the calling thread until the fence has reached `value`, for
+    /// [`FENCE_DEADLINE`] at most. A picture that is complete already costs
+    /// one look at the fence.
     ///
-    /// A value the fence never reaches stalls the queue for good: whoever
-    /// signals the fence must be trusted to do so, or to be gone together
-    /// with this process.
+    /// The queue of wgpu is never told to wait for the fence: such a wait
+    /// has no end when the value never comes, and everything submitted after
+    /// it (the window too) waits with it. Whoever signals the fence may be
+    /// another process, and neither its being alive nor a value that looks
+    /// right says that the signal will come.
+    ///
+    /// A fence that let a deadline pass is not waited for again before it
+    /// has reached the value it owes: a dead one holds the caller up once,
+    /// not with every picture.
     ///
     /// # Errors
     ///
-    /// [`ImportError`] when the queue is not on DX12 or D3D12 refuses.
-    pub fn wait_on(&self, queue: &wgpu::Queue, value: u64) -> Result<(), ImportError> {
-        if self.completed() >= value {
-            return Ok(());
+    /// [`ImportError::Overdue`] when the value did not come in time.
+    pub fn wait(&self, value: u64) -> Result<(), ImportError> {
+        if reached(|| self.completed(), value, &self.owed, FENCE_DEADLINE) {
+            Ok(())
+        } else {
+            Err(ImportError::Overdue)
         }
-        // SAFETY: only `Wait` is called on the raw queue, which D3D12 allows from any thread.
-        let hal = unsafe { queue.as_hal::<Dx12>() }.ok_or(ImportError::Backend)?;
-        // SAFETY: the fence is alive (held by `self`) and belongs to the device of the queue: it was opened
-        // on it.
-        unsafe { hal.as_raw().Wait(&self.0, value) }
-            .map_err(|e| ImportError::windows("ID3D12CommandQueue::Wait", &e))
+    }
+}
+
+/// Whether `completed` gets to `value` within `deadline`. `owed` is the value
+/// that missed its deadline last (0: none did): while `completed` is below it,
+/// the answer is what `completed` says now.
+fn reached(completed: impl Fn() -> u64, value: u64, owed: &AtomicU64, deadline: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        let now = completed();
+        if now >= value {
+            return true;
+        }
+        if now < owed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            owed.store(value, Ordering::Relaxed);
+            return false;
+        }
+        std::thread::sleep(left.min(FENCE_POLL));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(30);
+    /// Far more than a test takes: a wait that runs into it fails the test
+    /// by its time.
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_value_reached_in_time_is_waited_for() {
+        let owed = AtomicU64::new(0);
+        let looks = Cell::new(0_u64);
+        // One more with every look: the fence is at 5 with the fifth.
+        let completed = || {
+            looks.set(looks.get() + 1);
+            looks.get()
+        };
+        assert!(reached(completed, 5, &owed, LONG));
+        assert_eq!((looks.get(), owed.load(Ordering::Relaxed)), (5, 0));
+    }
+
+    #[test]
+    fn a_value_there_already_needs_no_time() {
+        let owed = AtomicU64::new(0);
+        assert!(reached(|| 7, 7, &owed, Duration::ZERO));
+        assert!(reached(|| 7, 3, &owed, Duration::ZERO));
+        assert!(reached(|| 0, 0, &owed, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_value_that_never_comes_ends_at_the_deadline_and_is_not_waited_for_again() {
+        let owed = AtomicU64::new(0);
+        let start = Instant::now();
+        assert!(!reached(|| 3, u64::MAX, &owed, SHORT));
+        assert!(start.elapsed() >= SHORT);
+        assert_eq!(owed.load(Ordering::Relaxed), u64::MAX);
+
+        let start = Instant::now();
+        for value in 4..100 {
+            assert!(!reached(|| 3, value, &owed, LONG));
+        }
+        assert!(start.elapsed() < LONG / 2, "waited for a dead fence again");
+        // What it has reached is still good.
+        assert!(reached(|| 3, 3, &owed, LONG));
+    }
+
+    #[test]
+    fn a_fence_that_caught_up_is_waited_for_again() {
+        let owed = AtomicU64::new(0);
+        assert!(!reached(|| 3, 4, &owed, SHORT));
+        // It is at 4 now, and at 5 with the third look.
+        let looks = Cell::new(0_u32);
+        let completed = || {
+            looks.set(looks.get() + 1);
+            if looks.get() < 3 { 4 } else { 5 }
+        };
+        assert!(reached(completed, 5, &owed, LONG));
+        assert_eq!(looks.get(), 3);
     }
 }

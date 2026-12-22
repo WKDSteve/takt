@@ -460,6 +460,9 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
   der Ressource (die Antwort des Treibers, nicht des Absenders) und prüft sie gegen die Limits des Geräts.
 - **Handles**: ein Handle, das keine Textur bzw. kein Zaun dieses Adapters ist, lehnt Direct3D ab; der Test
   `gpu_a_handle_that_is_not_the_texture_it_is_said_to_be_is_refused` hält das fest.
+- **Zaunwerte**: die Queue wartet nie auf einen fremden Zaun. `Fence::wait` wartet auf der CPU mit Frist, und ein
+  Wert, der nicht kommt, ist ein Fehler des Frames; der Test
+  `gpu_a_fence_that_is_never_signalled_is_an_error_of_its_frame_and_stops_nothing` hält das fest.
 - **`unsafe`** steht nur in `src/interop/dx12.rs` und `src/interop/d3d11.rs` (benannte FFI-Module, jeder Block
   mit `// SAFETY:`).
 
@@ -509,11 +512,13 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
     (`takt/installation-bringt-hilfsprogramme-mit`).
 14. **Der Vergleich mit libmpv läuft nur unter Windows** (Job mit gepinntem libmpv und gepinnter FFmpeg), siehe
     Bildgleichheit.
-15. **Ein Zaun, der nie signalisiert wird, hält die Queue an.** `takt-gpu` lässt die Queue von wgpu auf der GPU
-    auf den Zaun eines importierten Bildes warten (`Fence::wait_on`). Stirbt der Prozess, der ihn signalisieren
-    soll, mitten im Bild, wartet die Queue für immer, und mit ihr das Fenster. Heute signalisiert nur Code im
-    eigenen Prozess; mit einem Hardware-Decoder im Hilfsprozess braucht das eine Grenze
-    (`takt/takt-gpu-zaun-eines-hilfsprozesses-begrenzen`).
+15. **Ein Zaun, der nie signalisiert wird, hielt die Queue an** (erledigt am 2026-12-22,
+    `takt/takt-gpu-zaun-eines-hilfsprozesses-begrenzen`). `takt-gpu` ließ die Queue von wgpu auf der GPU auf den Zaun
+    eines importierten Bildes warten; starb der Prozess, der ihn signalisieren soll, mitten im Bild, wartete die Queue
+    für immer, und mit ihr das Fenster. Jetzt wartet `Fence::wait` auf der CPU, höchstens 250 ms und je totem Zaun nur
+    einmal, bevor die Queue etwas von dem Bild sieht; ein ausgebliebener Wert ist ein Fehler des Frames
+    ([GPU.md](../GPU.md#ein-zaun-der-nie-kommt)). Offen bleibt der Preis: eine Quelle, die jedes Bild knapp vor der
+    Frist signalisiert, bremst das Fenster.
 16. **Der Import ist nur unter Windows auf DX12 umgesetzt und nur auf einer Nvidia-Karte und WARP geprüft.**
     Intel und AMD, der Texture-Array-Modus eines Decoders (die Scheibe im View ist vorbereitet, aber ungetestet)
     und Linux/macOS stehen aus (`takt/spike-zero-copy-linux-vulkan-import`).

@@ -21,7 +21,7 @@
 //! A handle, a size, a format: whatever a caller passes in here may come from
 //! a helper process. The texture is asked what it is (its own description,
 //! which the driver answers) and checked against the limits of the device
-//! before wgpu sees it.
+//! before wgpu sees it, and a fence is waited for with a deadline.
 
 use std::fmt;
 
@@ -39,6 +39,9 @@ pub enum ImportError {
     Resource(&'static str),
     /// A size that cannot be shared or does not match.
     Size(&'static str),
+    /// The fence of a picture did not reach its value in time
+    /// ([`dx12::FENCE_DEADLINE`]).
+    Overdue,
     /// A call into Direct3D failed.
     Windows {
         /// The call.
@@ -67,6 +70,12 @@ impl fmt::Display for ImportError {
             Self::Unsupported(what) => write!(f, "the device lacks {what}"),
             Self::Resource(what) => write!(f, "the shared resource is {what}"),
             Self::Size(what) => write!(f, "size: {what}"),
+            // Without the value: the text is the same for every picture of a dead source, so it is said once.
+            Self::Overdue => write!(
+                f,
+                "the picture was not complete within {} ms",
+                dx12::FENCE_DEADLINE.as_millis()
+            ),
             Self::Windows {
                 what,
                 code,

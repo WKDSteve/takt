@@ -294,8 +294,9 @@ impl LayerSlot {
     /// A frame in system memory is uploaded here, into new textures when its
     /// size or format changed; the slot does not keep it. A texture frame is
     /// bound without a copy and kept until another picture takes its place
-    /// (see [`LayerSlot::before_pass`]); when it carries a fence, the queue is
-    /// told to wait for it.
+    /// (see [`LayerSlot::before_pass`]); when it carries a fence, this call
+    /// waits for it, for `interop::dx12::FENCE_DEADLINE` at most, and a
+    /// picture that is not complete by then is an error of this frame.
     ///
     /// # Errors
     ///
@@ -318,7 +319,7 @@ impl LayerSlot {
                 }
             }
             GpuFrame::Texture(texture) => {
-                self.bind(device, queue, texture)?;
+                self.bind(device, texture)?;
                 let same = self.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, frame));
                 if !same && let Some(old) = self.current.replace(Arc::clone(frame)) {
                     self.replaced.push(old);
@@ -450,21 +451,14 @@ impl LayerSlot {
         Ok(())
     }
 
-    fn bind(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        frame: &TextureFrame,
-    ) -> Result<(), ShowError> {
+    fn bind(&mut self, device: &wgpu::Device, frame: &TextureFrame) -> Result<(), ShowError> {
         match frame.ready() {
             Ready::Now => {}
             #[cfg(windows)]
             Ready::Fence { fence, value } => {
-                fence.wait_on(queue, *value).map_err(ShowError::Import)?;
+                fence.wait(*value).map_err(ShowError::Import)?;
             }
         }
-        #[cfg(not(windows))]
-        let _ = queue;
         let found = self
             .imported
             .iter()

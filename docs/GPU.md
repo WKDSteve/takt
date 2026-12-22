@@ -11,6 +11,7 @@ Dieses Dokument beschreibt die Naht zu `takt-decode`, den Farbweg, das Compositi
 
   - [Die Naht: Geräte-Auskunft hin, GpuFrame zurück](#die-naht-geräte-auskunft-hin-gpuframe-zurück)
   - [Fremde Texturen importieren](#fremde-texturen-importieren)
+  - [Ein Zaun, der nie kommt](#ein-zaun-der-nie-kommt)
   - [Der Farbweg](#der-farbweg)
   - [Tonemapping](#tonemapping)
   - [Compositing](#compositing)
@@ -46,9 +47,9 @@ Was ein `TextureFrame` zusätzlich trägt:
 
 - **Sichtbare Größe**: die Textur darf größer sein als das Bild (kodierte Größe, Scheibe eines Arrays). Der Shader
   schneidet zu und liest auch mit einem Filter nichts, was neben dem Bild liegt.
-- **`Ready`**: `Now`, oder ein Zaun mit Wert (`Ready::Fence`). Die Queue von wgpu wartet dann auf der GPU, bis das
-  schreibende Gerät den Zaun signalisiert hat; kein Thread blockiert. Ein Zaun, der seinen Wert nie erreicht, hält die
-  Queue für immer an: wer ihn signalisiert, muss vertrauenswürdig sein oder mit diesem Prozess enden.
+- **`Ready`**: `Now`, oder ein Zaun mit Wert (`Ready::Fence`). `LayerSlot::show` wartet dann auf der CPU, bis das
+  schreibende Gerät den Zaun signalisiert hat, höchstens 250 ms. Kommt der Wert nicht, ist das ein Fehler dieses
+  Frames, und die Lage zeigt weiter, was sie zeigte ([Ein Zaun, der nie kommt](#ein-zaun-der-nie-kommt)).
 - **Rückgabe-Guard** (`returned_by`): fällt mit dem Frame und gibt das Bild an seinen Besitzer zurück (Pool des
   Decoders, Ring geteilter Texturen). Die Lage lässt ein Frame nicht in dem Moment los, in dem ein anderes Bild es
   ersetzt: der erste `LayerSlot::before_pass` danach schreibt den Rückweg der Textur in den Zustand, in dem sie
@@ -68,7 +69,7 @@ Modulen unter `src/interop` und nirgends sonst im Crate. Bisher Windows auf DX12
 - `interop::dx12::open_shared_texture(device, handle, format)` öffnet eine geteilte Textur (NT-Handle aus
   `IDXGIResource1::CreateSharedHandle`) auf dem D3D12-Gerät von wgpu und hüllt sie als `wgpu::Texture` ein. Der
   Aufrufer nennt nur das erwartete Format; Größe und Array-Scheiben liest die Funktion aus der Ressource.
-- `interop::dx12::open_shared_fence` und `Fence::wait_on` sind das Bereitschaftssignal.
+- `interop::dx12::open_shared_fence` und `Fence::wait` sind das Bereitschaftssignal.
 - `interop::d3d11::SharedSource` ist die andere Seite: ein D3D11-Gerät auf demselben Adapter, das in geteilte Texturen
   schreibt und einen geteilten Zaun signalisiert. Dort steht später der Hardware-Decoder (D3D11VA, der erste
   Hardware-Weg unter Windows). Heute schreibt es Ebenen aus dem Systemspeicher: so entsteht eine Textur, die für wgpu
@@ -81,6 +82,27 @@ entscheidet sich mit dem Hardware-Decoder (`takt/hardware-decode-vulkan-video-d3
 
 `windows` 0.58 ist die Version, gegen die wgpu-hal 27 gebaut ist: `texture_from_raw` nimmt deren `ID3D12Resource`.
 Ein wgpu-Update zieht diese Version mit.
+
+## Ein Zaun, der nie kommt
+
+Den Zaun signalisiert, wer das Bild schreibt; mit einem Hardware-Decoder im Hilfsprozess ist das ein Prozess, der
+fremde Bitströme parst und jederzeit sterben kann. Ein `ID3D12CommandQueue::Wait` auf einen Wert, der nie kommt, hat
+kein Ende, und alles danach Eingereichte wartet mit, auch das Fenster von egui auf derselben Queue. Darum bekommt die
+Queue von wgpu nie ein `Wait` auf einen fremden Zaun: `Fence::wait` fragt den Zaun auf der CPU ab, mit Frist
+(`FENCE_DEADLINE`, 250 ms), bevor `show` etwas bindet oder einreicht.
+
+Erwogen und verworfen, weil beides etwas über den fremden Prozess annimmt:
+
+- **Den Wert nur annehmen, wenn er höchstens n über dem erreichten liegt**: auch der nächste Wert kommt nicht, wenn
+  der Prozess vor dem Signal stirbt oder hängt.
+- **Nur auf Zäune warten, deren Besitzer noch lebt**: er kann gleich nach der Prüfung sterben, und ein lebender muss
+  nicht signalisieren.
+
+Der Preis: der Thread, der zeichnet, steht, solange ein Bild noch nicht fertig ist. Ein Bild, das beim Zeigen fertig
+ist (der Regelfall, wenn der Decoder vorausläuft), kostet eine Abfrage. Ein toter Zaun kostet die Frist einmal, nicht
+bei jedem Bild: `Fence` merkt sich den ausgebliebenen Wert und wartet erst wieder, wenn der Zaun ihn erreicht hat; bis
+dahin zeigt `show` nur, was schon fertig ist. Eine Quelle, die jedes Bild absichtlich knapp vor der Frist
+signalisiert, bremst das Fenster auf etwa vier Bilder je Sekunde, hält es aber nicht an.
 
 ## Der Farbweg
 
@@ -154,6 +176,8 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 | Vier Lagen gegen eine von Hand gerechnete Mischung | `tests/gpu.rs`, `gpu_four_layers_*` | auf einem Adapter |
 | Import einer fremden Textur gegen den Upload ihrer Ebenen: gleiche Prüfsumme, NV12 und P010 | `tests/gpu.rs`, `import::gpu_*` | Windows, auf einem Adapter |
 | Rückgabe erst, wenn die GPU fertig ist; Zuschnitt; abgelehnte Handles und Größen | `tests/gpu.rs`, `import::gpu_*` | Windows, auf einem Adapter |
+| Warten auf einen Zaun mit Frist, einmal je totem Zaun | `src/interop/dx12.rs` | Windows, `cargo test -p takt-gpu` |
+| Ein Zaunwert, der nie kommt: Fehler des Frames, Queue und Lage arbeiten weiter | `tests/gpu.rs`, `import::gpu_a_fence_*` | Windows, auf einem Adapter |
 | Ein verlorenes Gerät: egui-wgpu endet mit einem Mesh in der Panik, der Player zeichnet keins | `apps/takt-player/src/render/loss.rs`, `a_lost_device_*` | auf einem Adapter |
 | Der Importweg im echten Fenster | `TESTS/sheets/imported-picture-window.sheet.lua` | privater Rechner, `testing sheets run --all` |
 

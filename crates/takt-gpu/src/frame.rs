@@ -75,8 +75,8 @@ pub enum Ready {
     #[default]
     Now,
     /// When the fence reaches the value: the device that writes the picture
-    /// signals it, and the queue of wgpu waits for it on the GPU, without
-    /// blocking a thread.
+    /// signals it. Showing the frame waits for it on the CPU, for
+    /// [`crate::interop::dx12::FENCE_DEADLINE`] at most.
     #[cfg(windows)]
     Fence {
         /// The fence, opened on the device of wgpu.
