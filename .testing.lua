@@ -49,10 +49,11 @@ return {
     sheets = {
         apps = {
             -- The window with the test picture: the build the CI makes (no libmpv, whatever the shell sets; built by
-            -- scripts/build-sheet-app.py into target/sheets-plain), the sound simulated, the overlay shown.
+            -- scripts/build-sheet-app.py into target/sheets-plain), the sound simulated. Without `--overlay`: the sheet
+            -- shows the overlay by its key.
             ["takt-test-picture"] = {
                 build = { "python", "scripts/build-sheet-app.py", "plain" },
-                run = { "target/sheets-plain/debug/takt-player.exe", "--overlay" },
+                run = { "target/sheets-plain/debug/takt-player.exe" },
                 -- `testing check-start`: the same program asked without a window (appkit-check-start/1: the GPU).
                 check_start = { exe = "target/sheets-plain/debug/takt-player.exe", args = { "--check-start" } },
                 env = { TAKT_AUDIO = "sim" },
@@ -69,12 +70,18 @@ return {
             -- The window playing the test clip through libmpv: built by scripts/build-sheet-app.py into target/sheets-mpv
             -- with libmpv-2.dll beside the program (needs TAKT_LIBMPV_DIR, docs/BUILD.md). The clip is made a minute long
             -- into the folder of the run (scripts/sheet-prepare.py, needs ffmpeg): the three seconds of the file in the
-            -- repository are over before a window that starts on a busy machine is paused. Silent: mpv plays on the null
-            -- device (TAKT_AUDIO=sim makes the session silent).
+            -- repository are over before a window that starts on a busy machine is paused. second.mkv, half as long, is the
+            -- second entry of the playlist, for the keys > and <. Silent: mpv plays on the null device (TAKT_AUDIO=sim
+            -- makes the session silent).
             ["takt-file"] = {
                 build = { "python", "scripts/build-sheet-app.py", "mpv" },
-                prepare = { "python", "scripts/sheet-prepare.py", "film", "${temp}" },
-                run = { "target/sheets-mpv/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
+                prepare = { "python", "scripts/sheet-prepare.py", "two", "${temp}" },
+                run = {
+                    "target/sheets-mpv/debug/takt-player.exe",
+                    "--overlay",
+                    "${temp}/film.mkv",
+                    "${temp}/second.mkv",
+                },
                 env = { TAKT_AUDIO = "sim" },
                 window = "Takt",
             },

@@ -196,7 +196,7 @@ Geprüft auf Ubuntu (Runner `ubuntu-latest` der CI, libmpv aus `apt`); noch nich
 
 Zur Laufzeit lädt das Fenster (winit) `libxkbcommon`, unter X11 dazu `libxkbcommon-x11`. Jeder Desktop bringt beide mit; auf einem System ohne sie (ein Container, ein WSL ohne Desktop-Pakete) endet `takt-player` beim Start mit einer Panik aus winit (`XKBNotFound` bzw. „Library libxkbcommon-x11.so could not be loaded“), und `--headless` läuft weiter. Nachinstallieren: `sudo apt install libxkbcommon0 libxkbcommon-x11-0` (Arch: `libxkbcommon libxkbcommon-x11`).
 
-Ob Tasten im echten Fenster ankommen, prüft `scripts/check-window-keys.py <takt-player>`: Leertaste hält an und spielt weiter, Escape beendet mit Exit 0. Unter Windows liest es den Zustand über `sheet-driver` (appkit), unter Linux braucht es X11 (`Xvfb :99` genügt, dazu `libxcb-xtest0` und für die Darstellung ohne Grafikkarte `mesa-vulkan-drivers`). Gelaufen am 2026-11-17 unter Windows 11 und in einem Container mit Ubuntu 24.04 unter Xvfb.
+Ob Tasten im echten Fenster ankommen, prüft `scripts/check-window-keys.py <takt-player>`: Leertaste hält an und spielt weiter, Escape beendet mit Exit 0. Unter Windows liest es den Zustand über `sheet-driver` (appkit), unter Linux braucht es X11 (`Xvfb :99` genügt, dazu `libxcb-xtest0` und für die Darstellung ohne Grafikkarte `mesa-vulkan-drivers`). Gelaufen am 2026-11-17 unter Windows 11 und in einem Container mit Ubuntu 24.04 unter Xvfb. Unter Windows drücken auch die Test-Sheets Tasten: `takt.test-picture-window` (Leertaste, `m`, F3, Escape mit Exit 0) und `takt.file-window` (`j`, `#`, Pos1, Pfeile, F8, `>`, `<`); sie brauchen einen `sheet-driver` ab Stufe 2 (`press`), mit einem älteren werden sie übersprungen.
 
 ### Priorität des Audio-Threads
 
