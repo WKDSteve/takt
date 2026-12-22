@@ -390,6 +390,9 @@ ging dabei kein Mal verloren: libavformat 9.0 kommt mit ihnen zurecht).
 * Demux-Nachrichten: ein Stream-Index muss existieren, eine Zeitbasis ein positiver Bruch aus zwei Zahlen
   unter 2^31 sein, ein Zeitstempel nie die „kein Wert“-Zahl, Dauern und Positionen nie negativ, reservierte
   Bytes null; Namen sind druckbares ASCII, Titel und Fehlertexte werden gekürzt und von Steuerzeichen befreit.
+* Seitendaten eines Pakets: höchstens zwei Einträge (jede Art einmal) und 1 MiB + 24 Bytes, gelesen aus der einen
+  geprüften Kopie des Records; eine unbekannte Art, eine doppelte oder eine falsche Länge beendet den Hilfsprozess
+  (`side_data_that_is_none_ends_the_helper`). Liste und Gründe: [PROCESSES.md](../PROCESSES.md).
 * Wer lügt, wird beendet, und der Demuxer bleibt beim Fehler: was derselbe Prozess sonst noch in den Ring
   geschrieben hat, wird nicht mehr ausgeliefert (`tests/liar.rs`, ein Hilfsprozess, der mit Absicht lügt).
 
@@ -457,6 +460,7 @@ erneutes Senden.
 | 2026-11-17 | Arbeitsstand vor `989efe6` | 1 min, WSL2 (Arch), Startkorpus aus den echten Encodern | **ein Fund**: eine Stream-Tabelle mit einer Zeitbasis nahe 2^63 wurde angenommen; der Vergleich zweier solcher Zeitstempel lief in `Timestamp::cmp` über 128 Bit hinaus (Panik im Debug-Build, falsche Ordnung im Release-Build). Behoben in `989efe6`: die Leseseite begrenzt beide Teile jedes Bruchs auf das, was FFmpegs `AVRational` halten kann; damit rechnet `Timestamp` exakt. Regressionstest `a_time_base_too_large_for_exact_arithmetic_is_refused` |
 | 2026-11-17 | `989efe6` | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, libFuzzer über cargo-fuzz mit Nightly, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (2026-11-17, 11:18:38 bis 12:18:44 UTC) | **kein Fund**: 67 318 990 Läufe, im Mittel 18 694 je Sekunde, 5987 neue Eingaben im Korpus, kein Absturz, kein Artefakt, Spitze 587 MiB Speicher |
 | 2026-12-22 | `22fcb30` (Records in Teilen lesen, `RingReader::peek`) | 10 min (601 s), WSL2 (Arch) auf STEVESPC unter fremder Last, Startkorpus aus den echten Encodern (9 Eingaben, neu: `ring-parts`) | **kein Fund**: 4 208 240 Läufe, im Mittel 7002 je Sekunde, 2748 neue Eingaben, Spitze 511 MiB Speicher |
+| 2026-12-22 | `15b407e` (Seitendaten der Pakete) | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, beide Ziele zugleich mit niedriger Priorität, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (11 Eingaben, neu: `record-skip-samples`, `record-new-extradata`; 04:20:13 bis 05:20:15 UTC) | **kein Fund**: 35 952 605 Läufe, im Mittel 9984 je Sekunde, 4504 neue Eingaben, kein Artefakt, Spitze 536 MiB Speicher |
 
 Ziel `decode_reader` (seit 2026-11-17; der Harness ist `takt_decode::fuzzing::read_untrusted` und läuft mit festen
 Eingaben, allen Schnitten und Bitkippern davon auch in `cargo test`). Es füttert, was der Hauptprozess vom
@@ -470,6 +474,7 @@ wird einmal gezählt, ein Bild landet in einem Frame seiner Größe.
 |---|---|---|---|
 | 2026-11-17 | `3cd6845` | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, libFuzzer über cargo-fuzz mit Nightly, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (13 Eingaben; 2026-11-17, 18:52:31 bis 19:52:54 UTC) | **kein Fund**: 70 009 518 Läufe, im Mittel 19 441 je Sekunde, 4329 neue Eingaben (Korpus am Ende 563), kein Absturz, kein Artefakt, Spitze 514 MiB Speicher |
 | 2026-12-22 | `22fcb30` (Ebenen direkt aus dem Ring in das Frame) | 10 min (601 s), WSL2 (Arch) auf STEVESPC unter fremder Last, Startkorpus aus den echten Encodern (15 Eingaben, neu: `ring-planar`, `ring-p010`) | **kein Fund**: 5 730 003 Läufe, im Mittel 9534 je Sekunde, 3166 neue Eingaben, Spitze 464 MiB Speicher |
+| 2026-12-22 | `15b407e` (neue Extradata im Paket an den Decoder) | 1 h (3601 s), WSL2 (Arch) auf STEVESPC, beide Ziele zugleich mit niedriger Priorität, Eingaben bis 4096 Bytes, Startkorpus aus den echten Encodern (16 Eingaben, neu: `packet-new-extradata`; 04:20:13 bis 05:20:15 UTC) | **kein Fund**: 32 991 697 Läufe, im Mittel 9161 je Sekunde, 4257 neue Eingaben, kein Artefakt, Spitze 561 MiB Speicher |
 
 Der Fund zeigt auf `takt-core`: `Timestamp::cmp` und `Timestamp::rescale` multiplizieren ungeprüft in `i128`
 und halten nur für Zeitbasen, deren Teile klein sind. Für alles, was aus dem Demuxer kommt, stellt die
@@ -513,11 +518,12 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    Demuxer, der dem Decoder vorausliest, genügt das (Durchsatz siehe Performance); die Latenz eines Pakets
    bei leerem Ring ist nicht gemessen (`takt/ruhige-messlaeufe-und-luecke-im-fenster`; mit dem Decoder im
    Hilfsprozess wird die Zahl gebraucht).
-6. **Seitendaten der Pakete** (neue Codec-Konfiguration mitten im Strom, dynamische HDR-Metadaten, zu
-   verwerfende Samples) überträgt das Protokoll noch nicht (`takt/takt-demux-seitendaten-der-pakete`). Der
-   Software-Decoder kam für die Testclips und für H.264, HEVC und AV1 aus MP4 und Matroska ohne sie aus: die
-   Konfiguration steht in der Extradata des Streams bzw. im Bitstrom. Was fehlt, sind Dateien, die mitten im Strom
-   die Konfiguration nur über Seitendaten wechseln, und HDR10+/Dolby-Vision-Metadaten für `takt-gpu`.
+6. **Seitendaten der Pakete** (erledigt am 2026-12-22, `takt/takt-demux-seitendaten-der-pakete`): das Protokoll
+   überträgt eine neue Codec-Konfiguration und die zu verwerfenden Samples, der Decoder nimmt die Konfiguration an; eine
+   Datei, die sie nur über Seitendaten wechselt, dekodiert in beiden Teilen bitgleich zu `ffmpeg`, auch nach einem
+   Sprung. Die zu verwerfenden Samples kommen an, benutzt werden sie erst mit dem Ton
+   (`takt/eigene-pipeline-ton`). HDR10+ und Dolby-Vision-Metadaten verwirft der Hilfsprozess, solange sie niemand
+   liest ([PROCESSES.md](../PROCESSES.md)).
 7. **Die Bindings sind an eine FFmpeg-Hauptversion gebunden** (9.0); Build und Hilfsprozess verweigern eine
    andere. Ein Versionssprung ist Handarbeit nach `crates/takt-demux/layout/README.md`.
 8. **Nur eigene Testclips**: der Vergleich mit `ffprobe` läuft über Clips aus `scripts/`, nicht über echte
@@ -570,6 +576,8 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 | Die Datei kommt als geerbtes Handle, nie als Pfad | Der Hilfsprozess braucht damit kein Recht auf das Dateisystem: Voraussetzung für eine spätere Sandbox, und ein Container kann libavformat nichts anderes öffnen lassen | nein |
 | Feste Liste der Demuxer (Matroska, WebM, MP4-Familie) | Jeder Container ist ein Parser mehr über fremde Bytes; was der Player nicht braucht, läuft nicht | ja, je Container eine Zeile |
 | Zeitstempel reisen als Ticks, die Zeitbasis einmal je Stream; Brüche sind auf 31 Bit je Teil begrenzt | Exakt wie im Container (nie `f64`), und in diesem Bereich rechnet `Timestamp` ohne Überlauf (Fuzz-Fund) | ja |
+| 2026-12-22: von den Seitendaten der Pakete reisen nur zwei Arten (neue Extradata, zu verwerfende Samples) | Jede Art ist ein Parser mehr über fremde Bytes; übertragen wird, was ein Teil von Takt oder eine offene Task liest. Preis: jede weitere Art hebt die Version des Protokolls | ja, je Art ein Eintrag |
+| 2026-12-22: der Demux-Hilfsprozess wiederholt eine gewechselte Konfiguration nach jedem Sprung | libavformat meldet sie nur einmal; verwirft der Sprung dieses Paket, dekodiert der Rest des Stroms nicht. Der Hauptprozess müsste sonst wissen, was in den verworfenen Paketen stand | ja |
 | Ein Sprung trägt eine Seriennummer; Pakete von davor verwirft die Leseseite | Keine Seite muss die andere anhalten, um den Ring zu leeren | ja |
 | Limits des Demuxers: Ring 16 MiB, Paket bis 8 MiB, Speicher 2 GiB, Herzschlag 5 s, Öffnen 30 s | Reicht für 4K-Intra-Frames; ein größeres Paket wird gemeldet und ausgelassen, statt den Strom zu beenden | ja, Felder von `takt_demux::Options` |
 | 2026-11-17: Pakete gehen über die Steuer-Pipe zum Decoder, nur die Bilder über den Ring; ein Fenster von 8 Paketen begrenzt, was unterwegs ist | Der Ring von `takt-ipc` hat eine Richtung; Pakete sind klein gegen Bilder (4K60: unter 10 MiB/s gegen 1,4 GiB/s). Der Hilfsprozess meldet in jedem Record, wie viele Pakete er genommen hat; ist sein Ring voll, nimmt er keine, und der Stau reicht ohne eigenes Signal bis zum Demuxer | ja: ein zweiter Ring in `takt-ipc`, wenn die Pipe misst, dass sie stört |
