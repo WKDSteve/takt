@@ -24,8 +24,12 @@ fn main() -> ExitCode {
     if std::env::args().any(|arg| arg.starts_with("--takt-ipc=")) {
         return lie();
     }
-    let cases: [(&str, fn()); 10] = [
+    let cases: [(&str, fn()); 11] = [
         ("an_honest_stream_arrives", an_honest_stream_arrives as fn()),
+        (
+            "a_helper_of_the_version_before_is_refused",
+            a_helper_of_the_version_before_is_refused,
+        ),
         (
             "a_stream_table_with_a_zero_time_base_ends_the_helper",
             a_stream_table_with_a_zero_time_base_ends_the_helper,
@@ -116,6 +120,9 @@ fn table() -> MediaInfo {
     }
 }
 
+/// In the name of the program: it speaks the version of the protocol before this one.
+const OLD: &str = "takt-liar-old-version";
+
 fn write(ring: &mut RingWriter, ctx: &HelperContext, parts: &[&[u8]]) {
     while !ring.try_write(parts).unwrap_or(true) {
         ctx.beat();
@@ -135,7 +142,11 @@ fn linger(mut ctx: HelperContext) -> ExitCode {
 }
 
 fn lie() -> ExitCode {
-    let Ok((mut ctx, RingEnd::Writer(mut ring))) = connect(proto::APP) else {
+    let mut app = proto::APP;
+    if std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().contains(OLD)) {
+        app.version -= 1;
+    }
+    let Ok((mut ctx, RingEnd::Writer(mut ring))) = connect(app) else {
         return ExitCode::from(2);
     };
     let mut mode = String::new();
@@ -354,6 +365,27 @@ fn a_timestamp_that_is_the_no_value_number_ends_the_helper() {
 
 fn a_record_that_is_no_record_ends_the_helper() {
     fails_with("no-record", 0, &ProtocolError::Invalid("tag of a record"));
+}
+
+fn a_helper_of_the_version_before_is_refused() {
+    // As after an update that left the old helper in its place: the same program under a name that
+    // has it say the version before.
+    let old = std::env::temp_dir().join(format!(
+        "{OLD}-{}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ));
+    std::fs::copy(std::env::current_exe().unwrap(), &old).unwrap();
+    let file = File::open(std::env::current_exe().unwrap()).unwrap();
+    let result = Demuxer::open(file, &Options::new(&old));
+    let _ = std::fs::remove_file(&old);
+    assert_eq!(
+        protocol(&result.unwrap_err()),
+        &ProtocolError::Version {
+            theirs: proto::APP.version - 1,
+            ours: proto::APP.version
+        }
+    );
 }
 
 fn side_data_that_is_none_ends_the_helper() {
