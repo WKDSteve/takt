@@ -40,6 +40,12 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 /// The largest side of a shared texture this module creates.
 const MAX_SIDE: u32 = 16_384;
 
+/// The most slices Direct3D 11 gives a planar texture that is not bound as
+/// `D3D11_BIND_DECODER`: `CreateTexture2D` refuses three, shared or not (seen
+/// on Nvidia and on WARP). The pool of a decoder has more, but WARP does not
+/// know that flag.
+const MAX_LAYERS: u32 = 2;
+
 /// A D3D11 device that writes into shared textures.
 #[derive(Debug)]
 pub struct SharedSource {
@@ -60,6 +66,7 @@ pub struct SharedTexture {
     handle: OwnedHandle,
     format: PlanarFormat,
     size: (u32, u32),
+    layers: u32,
 }
 
 impl SharedTexture {
@@ -79,6 +86,13 @@ impl SharedTexture {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// How many pictures the texture holds: the slices of a texture array, 1
+    /// for a single texture.
+    #[must_use]
+    pub fn layers(&self) -> u32 {
+        self.layers
     }
 }
 
@@ -174,17 +188,39 @@ impl SharedSource {
         width: u32,
         height: u32,
     ) -> Result<SharedTexture, ImportError> {
+        self.texture_array(format, width, height, 1)
+    }
+
+    /// A shared texture array of `layers` pictures, each as
+    /// [`SharedSource::texture`] makes one: the shape of the pool of a
+    /// decoder that keeps its pictures in one texture. Two layers are the
+    /// most Direct3D 11 gives a planar texture no decoder writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SharedSource::texture`], and [`ImportError::Size`] for no layer
+    /// or more than two.
+    pub fn texture_array(
+        &self,
+        format: PlanarFormat,
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) -> Result<SharedTexture, ImportError> {
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
             return Err(ImportError::Size("empty or larger than 16384"));
         }
         if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(ImportError::Size("a planar texture has even sides"));
         }
+        if layers == 0 || layers > MAX_LAYERS {
+            return Err(ImportError::Size("no array layer or more than two"));
+        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
-            ArraySize: 1,
+            ArraySize: layers,
             Format: match format {
                 PlanarFormat::Nv12 => DXGI_FORMAT_NV12,
                 PlanarFormat::P010 => DXGI_FORMAT_P010,
@@ -218,10 +254,12 @@ impl SharedSource {
             handle: owned(handle),
             format,
             size: (width, height),
+            layers,
         })
     }
 
-    /// Writes the picture of `planes` into `texture` and signals the fence.
+    /// Writes the picture of `planes` into `texture` (layer 0 of an array)
+    /// and signals the fence.
     /// Returns the value the fence has when the texture holds the picture:
     /// what a frame carries as [`crate::Ready::Fence`].
     ///
@@ -238,6 +276,26 @@ impl SharedSource {
         texture: &SharedTexture,
         planes: &PlanesView<'_>,
     ) -> Result<u64, ImportError> {
+        self.write_layer(texture, 0, planes)
+    }
+
+    /// As [`SharedSource::write`], into array layer `layer` of `texture`: what
+    /// a frame names with [`crate::TextureFrame::in_layer`]. The other layers
+    /// keep their pictures.
+    ///
+    /// # Errors
+    ///
+    /// As [`SharedSource::write`], and [`ImportError::Size`] when the texture
+    /// has no such layer.
+    pub fn write_layer(
+        &mut self,
+        texture: &SharedTexture,
+        layer: u32,
+        planes: &PlanesView<'_>,
+    ) -> Result<u64, ImportError> {
+        if layer >= texture.layers {
+            return Err(ImportError::Size("the texture has no such array layer"));
+        }
         if planes.format() != texture.format.pixel_format() || planes.size() != texture.size {
             return Err(ImportError::Size(
                 "the planes are not a picture of this texture",
@@ -270,12 +328,13 @@ impl SharedSource {
         let pitch = u32::try_from(pitch).map_err(|_| ImportError::Size("a row too long"))?;
         self.value += 1;
         // SAFETY: the texture is alive and was created by this device; `scratch` holds `pitch * rows` bytes,
-        // which is the whole of subresource 0 of a planar texture of this size (checked above), and Direct3D
-        // copies them before the call returns.
+        // which is the whole of one array layer of a planar texture of this size (checked above). With one mip
+        // level the subresource of a layer is its index (Direct3D 11 counts no planes), and `layer` is one of
+        // the texture (checked above). Direct3D copies the bytes before the call returns.
         unsafe {
             self.context.UpdateSubresource(
                 &texture.texture,
-                0,
+                layer,
                 None,
                 self.scratch.as_ptr().cast(),
                 pitch,

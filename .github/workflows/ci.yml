@@ -114,6 +114,7 @@ jobs:
           grep -q "test gpu_the_shader_draws_the_reference_pictures ... ok" gpu.log
           grep -q "test gpu_four_layers_are_blended_bottom_to_top_in_their_rectangles ... ok" gpu.log
           grep -q "test import::gpu_an_imported_texture_draws_the_bytes_the_upload_of_its_planes_draws ... ok" gpu.log
+          grep -q "test import::gpu_a_picture_in_a_slice_of_a_texture_array_draws_as_its_upload_and_leaves_the_other ... ok" gpu.log
           grep -q "test import::gpu_a_frame_is_given_back_only_after_the_gpu_is_done_with_it ... ok" gpu.log
           grep -q "test import::gpu_a_fence_that_is_never_signalled_is_an_error_of_its_frame_and_stops_nothing ... ok" gpu.log
           # A lost device: egui-wgpu panics on a frame with a mesh, the player draws none (src/render/loss.rs).

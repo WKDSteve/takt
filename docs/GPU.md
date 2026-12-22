@@ -75,6 +75,12 @@ Modulen unter `src/interop` und nirgends sonst im Crate. Bisher Windows auf DX12
   Hardware-Weg unter Windows). Heute schreibt es Ebenen aus dem Systemspeicher: so entsteht eine Textur, die für wgpu
   in jeder Hinsicht fremd ist (anderes Gerät, andere API, eigene Fertigmeldung), ohne Decoder und ohne Datei. Die
   Tests, die Messung und `takt-player --imported` benutzen das.
+- **Texture-Array**: ein Decoder kann seine Bilder in den Scheiben einer einzigen Textur halten. Direct3D 11 teilt
+  auch ein NV12- oder P010-Array über ein NT-Handle; `SharedSource::texture_array` legt es an, `write_layer` schreibt
+  eine Scheibe, und das Frame nennt sie mit `TextureFrame::in_layer`. Ohne `D3D11_BIND_DECODER` gibt Direct3D 11
+  einer planaren Textur höchstens zwei Scheiben (geteilt oder nicht), und WARP kennt das Flag nicht: `SharedSource`
+  kann darum zwei. Eine Lage hält höchstens 16 Texturen oder Scheiben gebunden; ein größerer Pool wird bei jedem
+  Bild neu gebunden.
 
 Unter Windows sucht `takt-gpu` sein Gerät auf DX12 (`preferred_backends`), weil der Import je Backend ist. Der Player
 bleibt bei der Wahl von eframe und wechselt nur mit `--imported` auf DX12; welches Backend der Player auf Dauer nimmt,
@@ -175,6 +181,7 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 | Gepolsterte Zeilen, zwei und drei Ebenen, `rgb0` deckend | `tests/gpu.rs`, `gpu_*` | auf einem Adapter |
 | Vier Lagen gegen eine von Hand gerechnete Mischung | `tests/gpu.rs`, `gpu_four_layers_*` | auf einem Adapter |
 | Import einer fremden Textur gegen den Upload ihrer Ebenen: gleiche Prüfsumme, NV12 und P010 | `tests/gpu.rs`, `import::gpu_*` | Windows, auf einem Adapter |
+| Scheiben eines Texture-Arrays: jede zeichnet ihr Bild (Prüfsumme des Uploads), das Schreiben einer Scheibe lässt die andere, wie sie ist | `tests/gpu.rs`, `import::gpu_a_picture_in_a_slice_*` | Windows, auf einem Adapter |
 | Rückgabe erst, wenn die GPU fertig ist; Zuschnitt; abgelehnte Handles und Größen | `tests/gpu.rs`, `import::gpu_*` | Windows, auf einem Adapter |
 | Warten auf einen Zaun mit Frist, einmal je totem Zaun | `src/interop/dx12.rs` | Windows, `cargo test -p takt-gpu` |
 | Ein Zaunwert, der nie kommt: Fehler des Frames, Queue und Lage arbeiten weiter | `tests/gpu.rs`, `import::gpu_a_fence_*` | Windows, auf einem Adapter |

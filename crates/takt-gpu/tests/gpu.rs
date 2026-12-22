@@ -841,8 +841,25 @@ mod import {
             picture: &Picture,
             visible: (u32, u32),
         ) -> TextureFrame {
-            let value = self.source.write(shared, &picture.view()).unwrap();
+            self.frame_in_layer(shared, texture, 0, picture, visible)
+        }
+
+        /// The same with the picture in array layer `layer`.
+        fn frame_in_layer(
+            &mut self,
+            shared: &SharedTexture,
+            texture: &wgpu::Texture,
+            layer: u32,
+            picture: &Picture,
+            visible: (u32, u32),
+        ) -> TextureFrame {
+            let value = self
+                .source
+                .write_layer(shared, layer, &picture.view())
+                .unwrap();
             TextureFrame::new(texture.clone(), shared.format(), visible, picture.color)
+                .unwrap()
+                .in_layer(layer)
                 .unwrap()
                 .ready_when(Ready::Fence {
                     fence: self.fence.clone(),
@@ -904,6 +921,109 @@ mod import {
                     }
                 }
             }
+        }
+    }
+
+    /// A decoder may keep its pictures in the slices of one texture array:
+    /// each slice draws its own picture, and writing one leaves the other as
+    /// it was.
+    #[test]
+    #[ignore = "SKIP: renders on a GPU adapter; TAKT_GPU_TESTS=1 cargo test -p takt-gpu gpu -- --ignored (CI: Windows with WARP)"]
+    fn gpu_a_picture_in_a_slice_of_a_texture_array_draws_as_its_upload_and_leaves_the_other() {
+        const LAYERS: u32 = 2;
+        if !gpu_wanted() {
+            return;
+        }
+        let gpu = gpu();
+        let mut foreign = Foreign::new(&gpu);
+        for format in formats(&gpu) {
+            for size in [(64_u32, 36_u32), (1920, 1080)] {
+                let shared = foreign
+                    .source
+                    .texture_array(format, size.0, size.1, LAYERS)
+                    .unwrap();
+                assert_eq!(shared.layers(), LAYERS);
+                let texture =
+                    dx12::open_shared_texture(&gpu.device, shared.handle(), format).unwrap();
+                assert_eq!(texture.depth_or_array_layers(), LAYERS);
+
+                // One slot for all of it: what it keeps bound must tell the slices of a texture apart.
+                let renderer = LayerRenderer::new(&gpu.device, TARGET, wgpu::FilterMode::Nearest);
+                let mut slot = renderer.slot(&gpu.device);
+                let target = readback::target(&gpu.device, TARGET, size);
+                let target = target.create_view(&wgpu::TextureViewDescriptor::default());
+                let uploaded = |picture: &Picture| {
+                    readback::checksum(&render(
+                        &gpu,
+                        &picture.view(),
+                        picture.color,
+                        wgpu::FilterMode::Nearest,
+                    ))
+                };
+
+                let mut pictures: Vec<Picture> =
+                    (0..LAYERS).map(|n| noise(format, size, 0, 1 + n)).collect();
+                let mut frames: Vec<Arc<GpuFrame>> = Vec::new();
+                for (layer, picture) in (0..).zip(&pictures) {
+                    let frame = foreign.frame_in_layer(&shared, &texture, layer, picture, size);
+                    frames.push(Arc::new(GpuFrame::from(frame)));
+                }
+                // The second round finds slice 1 rewritten and slice 0 untouched.
+                for round in 0..2 {
+                    let want: Vec<_> = pictures.iter().map(uploaded).collect();
+                    assert_ne!(want[0], want[1], "the pictures of the slices must differ");
+                    for layer in [1_usize, 0, 1] {
+                        slot.show(&gpu.device, &gpu.queue, &frames[layer]).unwrap();
+                        let drawn = read_back(&gpu, size, |pass| slot.draw(pass));
+                        assert_eq!(
+                            readback::checksum(&drawn),
+                            want[layer],
+                            "{format:?} {size:?} round {round}: slice {layer} is not its picture"
+                        );
+                    }
+                    assert_eq!(slot.imported_textures(), LAYERS as usize);
+                    if round == 0 {
+                        // The D3D11 device writes again only after the layer gave the texture back.
+                        slot.show_planes(
+                            &gpu.device,
+                            &gpu.queue,
+                            &pictures[0].view(),
+                            pictures[0].color,
+                        )
+                        .unwrap();
+                        pass(&gpu, &mut slot, &target);
+                        pass(&gpu, &mut slot, &target);
+                        assert_eq!(slot.frames_on_their_way_back(), 0);
+                        pictures[1] = noise(format, size, 0, 77);
+                        let frame =
+                            foreign.frame_in_layer(&shared, &texture, 1, &pictures[1], size);
+                        frames[1] = Arc::new(GpuFrame::from(frame));
+                    }
+                }
+
+                // A slice the texture does not have is neither written nor shown.
+                let refused = foreign
+                    .source
+                    .write_layer(&shared, LAYERS, &pictures[0].view());
+                assert!(matches!(refused, Err(ImportError::Size(_))), "{refused:?}");
+                assert_eq!(
+                    TextureFrame::new(texture.clone(), format, size, pictures[0].color)
+                        .unwrap()
+                        .in_layer(LAYERS)
+                        .map(|f| f.layer()),
+                    Err(takt_gpu::FrameError::Layer)
+                );
+            }
+        }
+        for layers in [0, 3] {
+            let refused = foreign
+                .source
+                .texture_array(PlanarFormat::Nv12, 64, 36, layers)
+                .map(|t| t.layers());
+            assert!(
+                matches!(refused, Err(ImportError::Size(_))),
+                "{layers} layers: {refused:?}"
+            );
         }
     }
 

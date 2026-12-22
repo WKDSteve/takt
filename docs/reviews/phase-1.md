@@ -553,8 +553,10 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
     ([GPU.md](../GPU.md#ein-zaun-der-nie-kommt)). Offen bleibt der Preis: eine Quelle, die jedes Bild knapp vor der
     Frist signalisiert, bremst das Fenster.
 16. **Der Import ist nur unter Windows auf DX12 umgesetzt und nur auf einer Nvidia-Karte und WARP geprüft.**
-    Intel und AMD, der Texture-Array-Modus eines Decoders (die Scheibe im View ist vorbereitet, aber ungetestet)
-    und Linux/macOS stehen aus (`takt/spike-zero-copy-linux-vulkan-import`).
+    Intel und AMD (`takt/takt-gpu-import-texture-array-und-andere-grafikkarten`) und Linux/macOS
+    (`takt/spike-zero-copy-linux-vulkan-import`) stehen aus. Der Texture-Array-Modus eines Decoders ist seit dem
+    2026-12-22 geprüft: Bilder aus beiden Scheiben eines geteilten Arrays, NV12 und P010
+    ([GPU.md](../GPU.md#fremde-texturen-importieren)).
 17. **Tonemapping ohne Metadaten**: die Spitze der Quelle ist fest 1000 nits, weil `FrameMeta` weder MaxCLL noch
     die Mastering-Angaben trägt (`takt/takt-gpu-hdr-metadaten-und-chroma-lage`, zusammen mit der Chroma-Lage).
 
