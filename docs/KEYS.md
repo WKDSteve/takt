@@ -17,6 +17,9 @@ Hat die Zahl neben dem Regler der Lautstärke den Fokus, gehören ihr alle Zeich
 | `#` | next sound track of the file |
 | `z` | subtitles 100 ms earlier |
 | `x` | subtitles 100 ms later |
+| `i` | a part that is kept starts here |
+| `o` | the part ends here |
+| `e` | show / hide the parts and the export |
 | `>` | next entry of the playlist |
 | `<` | entry before in the playlist |
 | `F8` | show / hide the playlist |

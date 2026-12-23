@@ -33,8 +33,13 @@
 //! keys and the drop work, the file itself is not read. An empty playlist
 //! shows the test picture again.
 //!
+//! `i` and `o` mark the parts of the file that are kept, `e` shows them and exports ([`cut`]); while
+//! the timeline is dragged they mark the place it is dragged to.
+//!
 //! The source learns the display period ([`RefreshMeter`], the median of the
 //! passes), so a frame is due at the refresh nearest its timestamp.
+
+mod cut;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,6 +107,8 @@ struct PlayerApp {
     last_seek: Option<(i64, i64)>,
     /// The position the timeline is dragged to, before the jump.
     scrub: Option<i64>,
+    /// The marks of the file that plays, and the export.
+    cut: cut::CutPanel,
     playlist: Playlist,
     /// What the last drop could not take (folders without media, errors).
     drop_problems: Vec<String>,
@@ -166,6 +173,7 @@ impl PlayerApp {
             seek_probe: None,
             last_seek: None,
             scrub: None,
+            cut: cut::CutPanel::default(),
             playlist: Playlist::default(),
             drop_problems: Vec::new(),
             uploads: None,
@@ -463,6 +471,18 @@ impl PlayerApp {
         }
     }
 
+    /// The parts of the file that plays, and the export (`e`).
+    fn cut_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let tracks = self.session.tracks(TrackKind::Audio);
+        if let Some(to) = self.cut.show(ctx, &mut open, &tracks) {
+            self.run(ctx, Command::SeekTo(to));
+        }
+        if !open {
+            self.state.apply(Command::ToggleCut);
+        }
+    }
+
     /// The list of keys (`?`), from the same table as `docs/KEYS.md`.
     fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
@@ -590,6 +610,14 @@ impl PlayerApp {
                 }
             }
             Command::SaveDiagnostics => self.save_diagnostics(ctx),
+            Command::MarkStart | Command::MarkEnd => {
+                let at = self.scrub.unwrap_or_else(|| self.now_millis());
+                self.notice = Some(if command == Command::MarkStart {
+                    self.cut.start_at(at)
+                } else {
+                    self.cut.end_at(at)
+                });
+            }
             Command::SwitchPipeline => {
                 let to = self.session.pipeline().other();
                 self.notice = Some(match self.session.switch_pipeline(to) {
@@ -612,7 +640,8 @@ impl PlayerApp {
             | Command::VolumeDown
             | Command::ToggleMute
             | Command::TogglePlaylist
-            | Command::ToggleHelp => {}
+            | Command::ToggleHelp
+            | Command::ToggleCut => {}
         }
         self.session.set_paused(!self.state.playing());
         self.session.set_volume(self.state.effective_volume());
@@ -793,6 +822,9 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
                     egui::Key::J => Some(command_for(Key::J)),
                     egui::Key::Z => Some(command_for(Key::Z)),
                     egui::Key::X => Some(command_for(Key::X)),
+                    egui::Key::I => Some(command_for(Key::I)),
+                    egui::Key::O => Some(command_for(Key::O)),
+                    egui::Key::E => Some(command_for(Key::E)),
                     _ => None,
                 },
                 // Characters that sit on different keys per layout come as text.
@@ -910,6 +942,9 @@ fn volume_slider(ui: &mut egui::Ui, mut volume: f32) -> Option<f32> {
 
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.cut
+            .follow(self.session.current().filter(|_| self.session.is_file()));
+        self.cut.poll();
         for command in commands(ctx) {
             self.run(ctx, command);
         }
@@ -927,6 +962,9 @@ impl eframe::App for PlayerApp {
         if self.state.help() {
             self.help_window(ctx);
         }
+        if self.state.cut() {
+            self.cut_window(ctx);
+        }
         let uploads = frame.wgpu_render_state().and_then(render::uploads);
         self.uploads.clone_from(&uploads);
 
@@ -942,7 +980,9 @@ impl eframe::App for PlayerApp {
                 }
                 let duration = self.session.duration_millis();
                 let now = self.now_millis();
-                let (position, jump) = timeline(ui, now, duration, &mut self.scrub);
+                let bar = ui.scope(|ui| timeline(ui, now, duration, &mut self.scrub));
+                self.cut.paint(ui, bar.response.rect, duration);
+                let (position, jump) = bar.inner;
                 if let Some(jump) = jump {
                     self.run(ctx, jump);
                 }
@@ -970,6 +1010,16 @@ impl eframe::App for PlayerApp {
                         "j steps through them, z and x move them",
                         TrackKind::Subtitle,
                     );
+                }
+                if self.session.is_file() {
+                    ui.separator();
+                    if ui
+                        .button("Cut")
+                        .on_hover_text("i starts a part that is kept, o ends it, e shows them")
+                        .clicked()
+                    {
+                        self.run(ctx, Command::ToggleCut);
+                    }
                 }
                 // What plays files, and the way to the other one: for a file, and whenever the
                 // own pipeline is the one (so the way back is on the bar too).
@@ -1403,6 +1453,9 @@ mod tests {
             (typed(egui::Key::J, "j"), Key::J),
             (typed(egui::Key::Z, "z"), Key::Z),
             (typed(egui::Key::X, "x"), Key::X),
+            (typed(egui::Key::I, "i"), Key::I),
+            (typed(egui::Key::O, "o"), Key::O),
+            (typed(egui::Key::E, "e"), Key::E),
             (vec![egui::Event::Text("#".to_owned())], Key::Hash),
             (vec![egui::Event::Text("?".to_owned())], Key::Question),
             (vec![egui::Event::Text(">".to_owned())], Key::Greater),

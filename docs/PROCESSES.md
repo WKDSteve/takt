@@ -1,9 +1,11 @@
 # Programs takt starts
 
-**`takt-player` with libmpv: none.** It plays through libmpv inside its own process
-(`apps/takt-player/src/mpv`), draws with the GPU in its own window and starts no program: the code
-of the player has no `std::process::Command`, `CreateProcess` or `ShellExecute`. Checked against a
-measurement with `app-proc-watch`.
+**`takt-player` with libmpv: none to play a file.** It plays through libmpv inside its own process
+(`apps/takt-player/src/mpv`) and draws with the GPU in its own window. Checked against a measurement
+with `app-proc-watch`.
+
+**Cut and export: `ffprobe` and `ffmpeg`, one at a time, only after `i` or `o`.** See
+[below](#ffmpeg-and-ffprobe-for-the-cut). Whoever marks no part never starts them.
 
 **`takt-player` with the own pipeline: two per file.** When files play through the own pipeline
 (`F6` in the window, or `TAKT_PIPELINE=own` at start; the default is libmpv), the player starts
@@ -14,6 +16,27 @@ described below, and ends both with the file. It looks for them next to `takt-pl
 The release build is a window program (GUI subsystem): a double click and the Start menu link
 open no console window. Started from a terminal it attaches to the terminal's console
 (`AttachConsole`), so its output and errors appear there; the shell does not wait for it.
+
+## ffmpeg and ffprobe for the cut
+
+The parts of a file marked with `i` and `o` are cut and exported by the user's own `ffmpeg`
+([SCHNITT.md](SCHNITT.md), German). Takt neither ships nor links these two programs. One place starts
+them: `apps/takt-player/src/cut/proc.rs`.
+
+| Program | When | What it does |
+|---|---|---|
+| `ffprobe` | twice, after the first mark of a file | Reads the streams, then the times of all pictures: where the file can be cut. |
+| `ffmpeg` | **Export** in the window "Cut" | Copies each part of the picture into a work file, measures the loudness if that was asked for, and writes the export. One run after the other. |
+
+| Rule | How |
+|---|---|
+| Which program | A closed list of two names, found in `PATH` or in the directory `TAKT_FFMPEG_BIN` names. No shell; every argument is passed on its own. |
+| Environment | Empty but for a fixed list (`PATH`, the directories of the system, of the user and for temporary files). |
+| What it may open | Local files (`-protocol_whitelist file`) of the Matroska and MP4 families; the list of the work files comes through stdin. No network, and a file cannot name another one. |
+| Limits | 64 MiB on stdout, the last 64 KiB of stderr. A child that reports no progress for 120 s is ended. There is no limit on the whole run: a film takes as long as the disk needs. |
+| An end on every path | Cancel, another file (while the keyframes are read) and closing the window end and reap the child, and the work files go. If the player itself is killed, a run of `ffmpeg` goes on to its end and its work file `takt-cut-…` stays beside the source. |
+
+No console window opens for them (`CREATE_NO_WINDOW`).
 
 ## Helper processes of the own pipeline
 

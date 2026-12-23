@@ -30,6 +30,7 @@ mod check_start;
 #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
 mod compare;
 mod console;
+mod cut;
 mod diagnostics;
 mod headless;
 #[cfg(takt_libmpv)]

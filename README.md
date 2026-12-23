@@ -23,7 +23,8 @@ Ein Medienplayer in Rust, der zu einem Live-Studio, einem Video-Editor und spät
 | Konzept (Zielbild, Nicht-Ziele, Architektur, Entscheidungen) | Vault [`tasks-vault/takt/KONZEPT.md`](https://github.com/WKDSteve/tasks-vault/blob/main/takt/KONZEPT.md) (privat) |
 | Threads, Uhren und Invarianten | [docs/THREADS-UND-UHREN.md](docs/THREADS-UND-UHREN.md) |
 | Phase 0 und ihr Review | [docs/PHASE-0.md](docs/PHASE-0.md), [docs/reviews/](docs/reviews/) |
-| Welche Programme takt startet (mit libmpv keins; die eigene Pipeline je Datei einen Hilfsprozess für den Demuxer und einen für den Decoder) und unter welchen Regeln | [docs/PROCESSES.md](docs/PROCESSES.md) |
+| Welche Programme takt startet (mit libmpv keins zum Abspielen; die eigene Pipeline je Datei einen Hilfsprozess für den Demuxer und einen für den Decoder; der Schnitt `ffprobe` und `ffmpeg`) und unter welchen Regeln | [docs/PROCESSES.md](docs/PROCESSES.md) |
+| Aufnahmen verlustfrei zurechtschneiden und exportieren (`i`, `o`, `e`) | [docs/SCHNITT.md](docs/SCHNITT.md) |
 | Fuzzing der Leseseite der Hilfsprozess-Protokolle (Demuxer, Decoder) | [fuzz/README.md](fuzz/README.md) |
 | Bauen mit libmpv und FFmpeg | [docs/BUILD.md](docs/BUILD.md) |
 | Tasten und Maus des Players (`?` im Fenster, `takt-player --keys`) | [docs/KEYS.md](docs/KEYS.md) |

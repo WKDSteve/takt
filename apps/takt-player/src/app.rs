@@ -43,6 +43,12 @@ pub enum Command {
     /// Play files through the other pipeline (libmpv or the own one); the
     /// file that plays goes on there.
     SwitchPipeline,
+    /// A part of the file that is kept starts here.
+    MarkStart,
+    /// The part that is kept ends here.
+    MarkEnd,
+    /// Show or hide the window with the parts and the export.
+    ToggleCut,
 }
 
 /// How far a subtitle key moves the subtitles against the picture, as in
@@ -96,11 +102,17 @@ pub enum Key {
     Z,
     /// `x`, subtitles later (as in mpv).
     X,
+    /// `i`, a part starts.
+    I,
+    /// `o`, the part ends.
+    O,
+    /// `e`, the parts and the export.
+    E,
 }
 
 /// Every key with its label and what it does: the one table the help overlay
 /// and `docs/KEYS.md` are made from (a test holds the file to it).
-pub const BINDINGS: [(Key, &str, &str); 19] = [
+pub const BINDINGS: [(Key, &str, &str); 22] = [
     (Key::Space, "Space", "play / pause"),
     (Key::Left, "Left", "jump back 5 s"),
     (Key::Right, "Right", "jump forward 5 s"),
@@ -112,6 +124,9 @@ pub const BINDINGS: [(Key, &str, &str); 19] = [
     (Key::Hash, "#", "next sound track of the file"),
     (Key::Z, "z", "subtitles 100 ms earlier"),
     (Key::X, "x", "subtitles 100 ms later"),
+    (Key::I, "i", "a part that is kept starts here"),
+    (Key::O, "o", "the part ends here"),
+    (Key::E, "e", "show / hide the parts and the export"),
     (Key::Greater, ">", "next entry of the playlist"),
     (Key::Less, "<", "entry before in the playlist"),
     (Key::F8, "F8", "show / hide the playlist"),
@@ -186,6 +201,9 @@ pub fn command_for(key: Key) -> Command {
         Key::Hash => Command::CycleAudio,
         Key::Z => Command::ShiftSubtitles(-SUBTITLE_STEP_MILLIS),
         Key::X => Command::ShiftSubtitles(SUBTITLE_STEP_MILLIS),
+        Key::I => Command::MarkStart,
+        Key::O => Command::MarkEnd,
+        Key::E => Command::ToggleCut,
     }
 }
 
@@ -205,6 +223,7 @@ pub struct PlayerState {
     overlay: bool,
     playlist: bool,
     help: bool,
+    cut: bool,
 }
 
 impl Default for PlayerState {
@@ -217,6 +236,7 @@ impl Default for PlayerState {
             overlay: false,
             playlist: false,
             help: false,
+            cut: false,
         }
     }
 }
@@ -250,6 +270,12 @@ impl PlayerState {
     #[must_use]
     pub fn help(&self) -> bool {
         self.help
+    }
+
+    /// Whether the window with the parts and the export shows.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut
     }
 
     /// Whether it is muted (the volume is kept for unmuting).
@@ -308,6 +334,10 @@ impl PlayerState {
                 self.help = !self.help;
                 false
             }
+            Command::ToggleCut => {
+                self.cut = !self.cut;
+                false
+            }
             // The clock and the source jump, the window saves; the state does
             // not change.
             Command::SeekBy(_)
@@ -319,6 +349,8 @@ impl PlayerState {
             | Command::CycleAudio
             | Command::ShiftSubtitles(_)
             | Command::SwitchPipeline
+            | Command::MarkStart
+            | Command::MarkEnd
             | Command::SaveDiagnostics => false,
         }
     }
@@ -443,7 +475,10 @@ mod tests {
             | Key::J
             | Key::Hash
             | Key::Z
-            | Key::X => (),
+            | Key::X
+            | Key::I
+            | Key::O
+            | Key::E => (),
         };
         for (key, _, _) in BINDINGS {
             all(key);
@@ -453,7 +488,7 @@ mod tests {
                 "{key:?}"
             );
         }
-        assert_eq!(BINDINGS.len(), 19, "every variant of Key, once");
+        assert_eq!(BINDINGS.len(), 22, "every variant of Key, once");
     }
 
     #[test]
@@ -486,6 +521,18 @@ mod tests {
         assert_eq!(command_for(Key::X), Command::ShiftSubtitles(100));
         assert!(!state.apply(command_for(Key::Z)) && !state.apply(command_for(Key::X)));
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn i_and_o_mark_and_e_shows_the_parts() {
+        let mut state = PlayerState::default();
+        let before = state.clone();
+        assert_eq!(command_for(Key::I), Command::MarkStart);
+        assert_eq!(command_for(Key::O), Command::MarkEnd);
+        assert!(!state.apply(Command::MarkStart) && !state.apply(Command::MarkEnd));
+        assert_eq!(state, before);
+        assert!(!state.apply(command_for(Key::E)) && state.cut());
+        assert!(!state.apply(Command::ToggleCut) && !state.cut());
     }
 
     #[test]

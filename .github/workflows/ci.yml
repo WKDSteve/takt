@@ -552,6 +552,16 @@ jobs:
           grep -q "test with_ffmpeg::a_flush_drops_what_was_on_its_way_and_the_new_position_plays ... ok" test.log
           grep -q "test with_ffmpeg::the_backend_plays_every_picture_of_a_file_on_a_clock_that_does_not_drop ... ok" test.log
           grep -q "test with_ffmpeg::the_ffmpeg_of_the_helper_is_an_lgpl_build_with_dav1d ... ok" test.log
+      # The cut of the player, with the programs ffmpeg and ffprobe of the same archive: the parts are compared with the
+      # source picture by picture. Windows only: the player needs no further packages there.
+      - name: Schnitt und Export des Players mit ffmpeg (Windows)
+        if: steps.archive.outputs.available == 'true' && runner.os == 'Windows'
+        shell: bash
+        env:
+          TAKT_CUT_TESTS: "1"
+        run: |
+          cargo test -p takt-player --bin takt-player cut:: -- --nocapture 2>&1 | tee cut.log
+          grep -q "the_parts_come_out_picture_by_picture_as_they_were ... ok" cut.log
       - name: SKIPs in die Zusammenfassung
         if: ${{ !cancelled() && (steps.archive.outputs.available == 'true' || steps.macos.outputs.available == 'true') }}
         shell: bash
