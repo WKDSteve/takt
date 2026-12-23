@@ -177,8 +177,13 @@ jobs:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.results)['libmpv-linux'] != 'reuse' }}
     runs-on: ubuntu-latest
-    # A run takes 2 to 8 minutes; a hang of libmpv ends the job after 20, not after 45.
-    timeout-minutes: 20
+    # A run takes 2 to 8 minutes; a hang of libmpv ends the job after 20, not after 45. With the FFmpeg below (the
+    # archive the ffmpeg job pins for Linux) a run takes longer.
+    timeout-minutes: 30
+    env:
+      FFMPEG_TAG: autobuild-2026-10-31-12-59
+      FFMPEG_ARCHIVE: ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-lgpl-shared-9.0.tar.xz
+      FFMPEG_SHA256: 5a58e2dffad4835ee3418939f2676d6898489f8e047299f5f62ee0da3f8dd5dc
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
         with:
@@ -212,6 +217,60 @@ jobs:
           grep -q "test mpv::backend::tests::a_file_plays_pauses_jumps_and_ends ... ok" test.log
           grep -q "test mpv::backend::tests::a_core_for_files_fetches_nothing_from_the_network ... ok" test.log
           grep -q "test session::tests::a_file_swaps_the_clock_and_the_test_picture_swaps_it_back ... ok" test.log
+      # The own pipeline against libmpv, as on Windows (docs/reviews/phase-1.md, Offen 14). The libmpv of Ubuntu loads the
+      # FFmpeg of Ubuntu (a GPL build, libav* of another soname than the archive's); the archive is the LGPL build of the
+      # ffmpeg job below, same tag and SHA-256, and only the helpers of the own pipeline load it.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, resolved 2026-11-14
+        with:
+          path: ffmpeg-archive
+          key: ffmpeg-${{ env.FFMPEG_SHA256 }}
+      - name: FFmpeg-Archiv holen, pruefen und entpacken
+        id: ffmpeg
+        shell: bash
+        run: |
+          file=ffmpeg-archive
+          if [ ! -f "$file" ]; then
+            url="https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_TAG/$FFMPEG_ARCHIVE"
+            status=$(curl -sSL --retry 3 --retry-delay 5 -o "$file" -w '%{http_code}' "$url")
+            if [ "$status" != 200 ]; then
+              rm -f "$file"
+              echo "::warning title=SKIP eigene Pipeline gegen libmpv (Ubuntu)::$FFMPEG_ARCHIVE not taken (HTTP $status): the own pipeline was not compared with libmpv here."
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if ! echo "$FFMPEG_SHA256  $file" | sha256sum -c -; then
+            rm -f "$file"
+            echo "the archive does not have the pinned SHA-256: not used"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xJf "$file" -C "$RUNNER_TEMP/ffmpeg"
+          root="$RUNNER_TEMP/ffmpeg/${FFMPEG_ARCHIVE%.tar.xz}"
+          test -d "$root/include/libavformat" && test -d "$root/lib"
+          echo "FFMPEG_DIR=$root" >> "$GITHUB_ENV"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+      - name: Eigene Pipeline gegen libmpv (Ubuntu)
+        if: steps.ffmpeg.outputs.available == 'true'
+        shell: bash
+        run: |
+          libdir="$(pkg-config --variable=libdir mpv)"
+          export TAKT_LIBMPV_DIR="$libdir"
+          # What libmpv loads, and what the archive has: other sonames, so that both live in one process.
+          echo "libmpv loads:"; ldd "$libdir/libmpv.so" | grep -E "libav(codec|format|util)" || true
+          echo "the archive has:"; ls "$FFMPEG_DIR/lib" | grep -E "^libav(codec|format|util)\.so\.[0-9]+$" || true
+          # Only the helper programs need the archive's libraries; the path is set for this step.
+          export LD_LIBRARY_PATH="$FFMPEG_DIR/lib"
+          cargo test -p takt-demux -p takt-decode -p takt-player -- --nocapture 2>&1 | tee compare.log || status=$?
+          {
+            echo "### Eigene Pipeline gegen libmpv (Ubuntu, libmpv $(pkg-config --modversion mpv))"
+            echo
+            echo '```'
+            grep -E "pictures at the same timestamp|the picture after|against libmpv|test compare::" compare.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
       - name: SKIPs in die Zusammenfassung
         if: ${{ !cancelled() }}
         run: python3 scripts/ci-skip-summary.py test.log --title "libmpv (Ubuntu)"
