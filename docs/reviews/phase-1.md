@@ -579,7 +579,12 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 13. **Eine Installation bringt die Hilfsprogramme nicht mit** (`scripts/build-install.ps1`, das Rolling-Zip): die
     eigene Pipeline spielt aus dem Checkout. Das Zip ist ohnehin ohne FFmpeg gebaut
     (`takt/installation-bringt-hilfsprogramme-mit`).
-14. **Der Vergleich mit libmpv läuft nur unter Windows** (Job mit gepinntem libmpv und gepinnter FFmpeg), siehe
+14. **Der Vergleich mit libmpv** (erledigt am 2026-12-23, `takt/eigene-pipeline-gegen-libmpv-unter-linux`) lief nur unter
+    Windows. Jetzt läuft er auch im Job `libmpv-linux`: das Linux-Archiv der LGPL-FFmpeg (dieselbe Fassung, derselbe
+    SHA-256 wie im Job `ffmpeg`) baut die Hilfsprozesse, libmpv 0.41.0 aus Ubuntu lädt die FFmpeg von Ubuntu
+    (`libavcodec.so.62`), das Archiv hat `.so.63`: die beiden begegnen sich nicht, auch mit `LD_LIBRARY_PATH` auf das
+    Archiv. Gemessen auf dem Runner: niedrigstes PSNR 55,98 dB (H.264), 55,94 (HEVC), 56,01 (AV1), 56,13 (VP9),
+    51,79 dB und 51,94 dB für 10 Bit, also dieselben Schwellen wie unter Windows (45 und 42 dB). Siehe
     Bildgleichheit.
 15. **Ein Zaun, der nie signalisiert wird, hielt die Queue an** (erledigt am 2026-12-22,
     `takt/takt-gpu-zaun-eines-hilfsprozesses-begrenzen`). `takt-gpu` ließ die Queue von wgpu auf der GPU auf den Zaun

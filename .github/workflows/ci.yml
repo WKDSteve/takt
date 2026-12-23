@@ -263,6 +263,12 @@ jobs:
           # Only the helper programs need the archive's libraries; the path is set for this step.
           export LD_LIBRARY_PATH="$FFMPEG_DIR/lib"
           cargo test -p takt-demux -p takt-decode -p takt-player -- --nocapture 2>&1 | tee compare.log || status=$?
+          # Evidence, not only a green run: the comparison did run, and the swap of the two pipelines with it.
+          grep -q "test compare::the_own_pipeline_shows_the_picture_libmpv_shows_at_the_same_time ... ok" compare.log || status=1
+          grep -q "test compare::a_picture_one_frame_off_or_of_the_wrong_matrix_fails_the_threshold ... ok" compare.log || status=1
+          grep -q "test session::tests::the_pipelines_are_swapped_while_a_file_plays_and_it_goes_on_where_it_was ... ok" compare.log || status=1
+          # The soname of libmpv's FFmpeg differs from the archive's: if not, the run proves nothing (ABI mix).
+          test "$(ldd "$libdir/libmpv.so" | grep -o 'libavcodec\.so\.[0-9]*')" != "$(ls "$FFMPEG_DIR/lib" | grep -o '^libavcodec\.so\.[0-9]*$' | head -1)" || status=1
           {
             echo "### Eigene Pipeline gegen libmpv (Ubuntu, libmpv $(pkg-config --modversion mpv))"
             echo
