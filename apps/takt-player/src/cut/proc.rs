@@ -406,6 +406,10 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n.eq_ignore_ascii_case("PATH")));
         for name in names {
+            // macOS adds `__CF_USER_TEXT_ENCODING` to every process it starts, whatever the parent passes.
+            if cfg!(target_os = "macos") && name == "__CF_USER_TEXT_ENCODING" {
+                continue;
+            }
             assert!(
                 name == CHILD || ENV_ALLOW.iter().any(|n| n.eq_ignore_ascii_case(name)),
                 "{name}"
