@@ -89,6 +89,36 @@ impl DeviceLoss {
     }
 }
 
+/// The variable that makes the player destroy its own device: its value is the wait in milliseconds. Only for the
+/// tests (`TESTS/sheets/device-loss-window.sheet.lua`): a loss cannot be caused on purpose under real GPU load. Without
+/// the variable nothing happens.
+pub const TEST_LOSE_ENV: &str = "TAKT_TEST_LOSE_DEVICE_AFTER_MS";
+
+/// The wait the variable asks for; `None` for no variable, no number or a wait of 0.
+#[must_use]
+pub fn test_loss_wait(value: Option<&str>) -> Option<std::time::Duration> {
+    let millis: u64 = value?.trim().parse().ok()?;
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}
+
+/// Destroys `device` after the wait of [`TEST_LOSE_ENV`], when it is set (what the GPU test does, in the real window).
+pub fn lose_on_request(device: &wgpu::Device) {
+    let Some(wait) = test_loss_wait(std::env::var(TEST_LOSE_ENV).ok().as_deref()) else {
+        return;
+    };
+    let device = device.clone();
+    let spawned = std::thread::Builder::new()
+        .name("takt-test-lose-device".to_owned())
+        .spawn(move || {
+            // A wait of a test switch, not a timer of the player: the device is destroyed once, then this ends.
+            std::thread::sleep(wait);
+            device.destroy();
+        });
+    if let Err(e) = spawned {
+        eprintln!("takt-player: {TEST_LOSE_ENV}: no thread: {e}");
+    }
+}
+
 /// The message a lost device ends the player with.
 #[must_use]
 pub fn ending_text(reason: &str) -> String {
@@ -152,6 +182,20 @@ impl<A: eframe::App> eframe::App for EndsOnLoss<A> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_test_switch_asks_for_a_wait_or_for_nothing() {
+        use super::test_loss_wait;
+        use std::time::Duration;
+        assert_eq!(test_loss_wait(None), None);
+        assert_eq!(test_loss_wait(Some("")), None);
+        assert_eq!(test_loss_wait(Some("soon")), None);
+        assert_eq!(test_loss_wait(Some("0")), None);
+        assert_eq!(
+            test_loss_wait(Some(" 1500 ")),
+            Some(Duration::from_millis(1500))
+        );
+    }
+
     use super::*;
 
     /// An app of nothing, ended on `loss` without a word to stderr or the log.

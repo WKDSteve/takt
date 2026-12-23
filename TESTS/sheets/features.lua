@@ -24,6 +24,11 @@ return {
         docs = "docs/BUILD.md",
     },
     {
+        id = "takt.window-device-loss",
+        title = "A lost GPU device ends the window with its reason and the exit code 1, not with a panic",
+        docs = "docs/GPU.md",
+    },
+    {
         id = "takt.window-broken-file",
         title = "A file that cannot play is named in the bar once, and the next entry of the playlist plays",
         docs = "docs/PHASE-0.md",

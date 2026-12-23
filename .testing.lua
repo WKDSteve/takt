@@ -59,6 +59,14 @@ return {
                 env = { TAKT_AUDIO = "sim" },
                 window = "Takt",
             },
+            -- The same build, which destroys its own GPU device 4 s after it started (the test switch of
+            -- render/loss.rs): the window has to close by itself, with the exit code 1.
+            ["takt-device-loss"] = {
+                build = { "python", "scripts/build-sheet-app.py", "plain" },
+                run = { "target/sheets-plain/debug/takt-player.exe" },
+                env = { TAKT_AUDIO = "sim", TAKT_TEST_LOSE_DEVICE_AFTER_MS = "4000" },
+                window = "Takt",
+            },
             -- The same build with `--imported`: the test picture reaches the GPU through a texture a D3D11 device wrote
             -- (the import path of takt-gpu, Windows on DX12), and the overlay says how it compared with the upload.
             ["takt-imported-picture"] = {

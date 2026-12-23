@@ -1215,6 +1215,10 @@ pub fn run(
                 .wgpu_render_state
                 .as_ref()
                 .map(|state| render::loss::DeviceLoss::watch(&state.device));
+            // Only for the device-loss sheet: the variable makes the player lose its device (`render::loss`).
+            if let Some(state) = &cc.wgpu_render_state {
+                render::loss::lose_on_request(&state.device);
+            }
             Ok(Box::new(render::loss::EndsOnLoss::new(
                 PlayerApp::new(cc, seconds, overlay, imported, &files),
                 loss,

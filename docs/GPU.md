@@ -192,6 +192,7 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 | Warten auf einen Zaun mit Frist, einmal je totem Zaun | `src/interop/dx12.rs` | Windows, `cargo test -p takt-gpu` |
 | Ein Zaunwert, der nie kommt: Fehler des Frames, Queue und Lage arbeiten weiter | `tests/gpu.rs`, `import::gpu_a_fence_*` | Windows, auf einem Adapter |
 | Ein verlorenes Gerät: egui-wgpu endet mit einem Mesh in der Panik, der Player zeichnet keins | `apps/takt-player/src/render/loss.rs`, `a_lost_device_*` | auf einem Adapter |
+| Ein verlorenes Gerät im echten Fenster: Fenster schließt von selbst, Exit-Code 1 (der Testschalter `TAKT_TEST_LOSE_DEVICE_AFTER_MS` zerstört das Gerät; die Zeile im Log liest ein Mensch) | `TESTS/sheets/device-loss-window.sheet.lua`, `render::loss::test_loss_wait` | privater Rechner, `testing sheets run --all` (noch nicht gelaufen) |
 | Der Importweg im echten Fenster | `TESTS/sheets/imported-picture-window.sheet.lua` | privater Rechner, `testing sheets run --all` |
 
 Die Tests auf einem Adapter sind `#[ignore]` und laufen so:
