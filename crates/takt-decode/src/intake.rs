@@ -24,7 +24,9 @@
 
 use std::time::Instant;
 
-use takt_core::{FrameMeta, FramePool, PixelFormat, PooledFrame, Rational, Timestamp, VideoFrame};
+use takt_core::{
+    FrameMeta, FramePool, HdrMetadata, PixelFormat, PooledFrame, Rational, Timestamp, VideoFrame,
+};
 use takt_ipc::ProtocolError;
 use takt_ipc::ring::PendingRecord;
 
@@ -152,6 +154,9 @@ pub struct Intake {
     /// What the container says about the colour, for what the bitstream leaves unspecified:
     /// range, primaries, transfer, matrix.
     container: [u8; 4],
+    /// What it says beyond that: the position of the chroma samples (0 is unspecified) and the
+    /// brightness.
+    container_detail: (u8, HdrMetadata),
     stats: DecodeStats,
     last_error: Option<(i32, String)>,
     /// One row of each chroma plane on its way to being interleaved; at most a row of the largest
@@ -177,6 +182,7 @@ impl Intake {
             consumed: 0,
             skip_before: None,
             container: [0, 2, 2, 2],
+            container_detail: (0, HdrMetadata::default()),
             stats: DecodeStats::default(),
             last_error: None,
             rows: Vec::new(),
@@ -189,6 +195,13 @@ impl Intake {
     /// says nothing, by this.
     pub const fn container_color(&mut self, range: u8, primaries: u8, transfer: u8, matrix: u8) {
         self.container = [range, primaries, transfer, matrix];
+    }
+
+    /// What the container says about the position of the chroma samples (FFmpeg's
+    /// `AVChromaLocation`, 0 is unspecified) and the brightness of the stream; used like
+    /// [`container_color`](Self::container_color).
+    pub const fn container_detail(&mut self, chroma: u8, hdr: HdrMetadata) {
+        self.container_detail = (chroma, hdr);
     }
 
     /// The counters.
@@ -350,6 +363,12 @@ impl Intake {
             primaries: stated(head.primaries, self.container[1]),
             transfer: stated(head.transfer, self.container[2]),
             matrix: stated(head.matrix, self.container[3]),
+            chroma: if head.chroma == 0 {
+                self.container_detail.0
+            } else {
+                head.chroma
+            },
+            hdr: takt_demux::hdr::or_container(head.hdr, self.container_detail.1),
             ..*head
         };
         let color = head.color();
@@ -360,6 +379,8 @@ impl Intake {
             primaries: color.primaries,
             transfer: color.transfer,
             range: color.range,
+            // Set with every picture below: it may change where the memory stays the same.
+            detail: takt_core::ColorDetail::default(),
             pts: Timestamp::zero(self.time_base),
         };
         if self.pool.as_ref().is_none_or(|(known, _)| *known != meta) {
@@ -389,6 +410,7 @@ impl Intake {
             .copied_bytes
             .saturating_add(head.body_len() as u64);
         self.stats.frames += 1;
+        frame.get_mut().set_color_detail(head.color_detail());
         if let Some(ticks) = head.pts {
             frame
                 .get_mut()
@@ -525,6 +547,8 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
+            chroma: 0,
+            hdr: HdrMetadata::default(),
             key: consumed == 1,
             corrupt: false,
         };
@@ -751,7 +775,7 @@ mod tests {
         let mut record = picture(WireFormat::Yuv420P8, 4, 4, 0, 1);
         // A bitstream that names its matrix and nothing else.
         let at = record.len() - crate::proto::FRAME_TAIL;
-        record[at + 41..at + 45].copy_from_slice(&[0, 2, 2, 6]);
+        record[at + 57..at + 61].copy_from_slice(&[0, 2, 2, 6]);
         let mut intake = Intake::new(BASE, Layout::Planar, 2);
         intake.sent();
         intake.sent();
@@ -773,6 +797,40 @@ mod tests {
             decoded.frame.get().meta().range,
             takt_core::ColorRange::Limited
         );
+    }
+
+    #[test]
+    fn the_detail_of_the_colour_follows_every_picture_in_the_same_pool() {
+        use takt_core::{ChromaLocation, MatrixCoefficients};
+        let stated = |consumed: u64, chroma: u8, max_cll: u32| {
+            let mut record = picture(WireFormat::Yuv420P8, 4, 4, 0, consumed);
+            let at = record.len() - crate::proto::FRAME_TAIL;
+            record[at + 48..at + 52].copy_from_slice(&max_cll.to_le_bytes());
+            record[at + 62] = chroma;
+            record
+        };
+        let mut intake = Intake::new(BASE, Layout::Planar, 1);
+        intake.sent();
+        intake.sent();
+        let container = HdrMetadata {
+            mastering_max: 40_000_000,
+            mastering_min: 50,
+            max_cll: 700,
+            max_fall: 100,
+        };
+        intake.container_detail(3, container);
+        let detail = |decoded: Decoded| decoded.frame.get().meta().detail;
+        // The bitstream names the position and its light, the container the display.
+        let first = detail(take(&mut intake, &stated(1, 2, 1500)));
+        assert_eq!(first.chroma, ChromaLocation::Center);
+        assert_eq!(first.matrix, Some(MatrixCoefficients::Bt709));
+        assert_eq!(first.hdr.mastering_max, 40_000_000);
+        assert_eq!(first.hdr.max_cll, 1500);
+        // The next one says nothing: the container again, not what the frame held before.
+        let second = detail(take(&mut intake, &stated(2, 0, 0)));
+        assert_eq!(second.chroma, ChromaLocation::TopLeft);
+        assert_eq!(second.hdr, container);
+        assert_eq!(intake.stats().pools, 1, "nothing about the memory changed");
     }
 
     #[test]
@@ -852,6 +910,7 @@ mod tests {
             primaries: takt_core::ColorPrimaries::Bt709,
             transfer: takt_core::TransferFunction::Bt709,
             range: takt_core::ColorRange::Limited,
+            detail: takt_core::ColorDetail::default(),
             pts: Timestamp::zero(BASE),
         };
         let mut other = VideoFrame::alloc(meta(6, PixelFormat::Yuv420P)).unwrap();

@@ -262,6 +262,13 @@ pub fn sample_frame(format: WireFormat, serial: u32, consumed: u64) -> Vec<u8> {
         primaries: 1,
         transfer: 1,
         matrix: 1,
+        chroma: 3,
+        hdr: takt_core::HdrMetadata {
+            mastering_max: 10_000_000,
+            mastering_min: 50,
+            max_cll: 900,
+            max_fall: 200,
+        },
         key: consumed == 1,
         corrupt: false,
     };

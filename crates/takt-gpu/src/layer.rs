@@ -14,12 +14,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::colour::{Conversion, Samples, ToneMap};
+use crate::colour::{Conversion, FrameColor, Samples, ToneMap, chroma_shift};
 use crate::frame::{GpuFrame, Ready, TextureFrame};
 use crate::layout::{LayoutError, PlanesView};
 
-/// Bytes of the uniform of `layer.wgsl`: ten `vec4`.
-const UNIFORM_BYTES: usize = 160;
+/// Bytes of the uniform of `layer.wgsl`: eleven `vec4`.
+const UNIFORM_BYTES: usize = 176;
 
 /// How many imported textures a slot keeps bound. The pool of a decoder is
 /// small and fixed, so every texture is wrapped once; an entry holds the
@@ -107,13 +107,16 @@ pub struct LayerRenderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Whether the sampler interpolates between texels.
+    interpolates: bool,
     srgb_target: bool,
 }
 
 impl LayerRenderer {
     /// A renderer for a target of `target_format`. `filter` is `Linear` on
     /// screen (scaling, chroma upsampling) and `Nearest` where every pixel
-    /// must be one texel (the comparison with the CPU reference).
+    /// must be one texel (the comparison with the CPU reference): the chroma
+    /// of a pixel is that of its block then, wherever the samples lie.
     #[must_use]
     pub fn new(
         device: &wgpu::Device,
@@ -203,6 +206,7 @@ impl LayerRenderer {
             pipeline,
             layout,
             sampler,
+            interpolates: filter == wgpu::FilterMode::Linear,
             srgb_target: target_format.is_srgb(),
         }
     }
@@ -238,6 +242,8 @@ struct PictureUniform {
     visible: (u32, u32),
     /// Whether the chroma planes have half the size.
     half_chroma: bool,
+    /// Where the chroma is read, beside its centred position in chroma texels.
+    chroma_shift: [f32; 2],
     samples: Samples,
     conversion: Conversion,
 }
@@ -329,6 +335,7 @@ impl LayerSlot {
         self.picture = Some(PictureUniform {
             visible: frame.size(),
             half_chroma: frame.format().is_subsampled_420(),
+            chroma_shift: self.chroma_shift(frame.format(), frame.color()),
             samples,
             conversion,
         });
@@ -347,7 +354,7 @@ impl LayerSlot {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &PlanesView<'_>,
-        color: crate::FrameColor,
+        color: FrameColor,
     ) -> Result<(), ShowError> {
         let conversion =
             Conversion::new(view.format(), color, self.tone).ok_or(LayoutError::Format)?;
@@ -359,11 +366,22 @@ impl LayerSlot {
         self.picture = Some(PictureUniform {
             visible: view.size(),
             half_chroma: view.format().is_subsampled_420(),
+            chroma_shift: self.chroma_shift(view.format(), color),
             samples,
             conversion,
         });
         self.write_uniform(queue);
         Ok(())
+    }
+
+    /// The shift for pictures of `format` that say `color`; none where the
+    /// chroma is not subsampled or not interpolated.
+    fn chroma_shift(&self, format: takt_core::PixelFormat, color: FrameColor) -> [f32; 2] {
+        if format.is_subsampled_420() && self.renderer.interpolates {
+            chroma_shift(color.chroma)
+        } else {
+            [0.0; 2]
+        }
     }
 
     fn upload(
@@ -537,7 +555,8 @@ impl LayerSlot {
     }
 
     /// The peaks HDR pictures of this layer are tone mapped between, from
-    /// the next [`LayerSlot::show`] on.
+    /// the next [`LayerSlot::show`] on. A PQ stream that states its own peak
+    /// is mapped from that one.
     pub fn set_tone_map(&mut self, tone: ToneMap) {
         self.tone = tone;
     }
@@ -627,7 +646,7 @@ fn uniform_bytes(
         (w, h)
     };
     let c = &picture.conversion;
-    let floats: [[f32; 4]; 9] = [
+    let floats: [[f32; 4]; 10] = [
         placement.rect,
         [w, h, chroma.0, chroma.1],
         c.ycc[0],
@@ -636,6 +655,7 @@ fn uniform_bytes(
         c.gamut[0],
         c.gamut[1],
         c.gamut[2],
+        [picture.chroma_shift[0], picture.chroma_shift[1], 0.0, 0.0],
         [
             placement.opacity.clamp(0.0, 1.0),
             c.tone.source_peak_nits,
@@ -679,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn the_uniform_is_ten_vectors_in_the_order_of_the_shader() {
+    fn the_uniform_is_eleven_vectors_in_the_order_of_the_shader() {
         let conversion = Conversion::new(
             PixelFormat::Nv12,
             ColorDescription::default().into(),
@@ -689,6 +709,7 @@ mod tests {
         let picture = PictureUniform {
             visible: (1920, 1080),
             half_chroma: true,
+            chroma_shift: [0.25, -0.25],
             samples: Samples::TwoPlanes,
             conversion,
         };
@@ -710,11 +731,12 @@ mod tests {
         assert_eq!(float_at(8), conversion.ycc[0][0]);
         assert_eq!(float_at(19), conversion.ycc[2][3]);
         assert_eq!(float_at(20), conversion.gamut[0][0]);
+        assert_eq!([float_at(32), float_at(33)], [0.25, -0.25]);
         // The opacity is clamped, then the two peaks.
         assert_eq!(
-            [float_at(32), float_at(33), float_at(34)],
+            [float_at(36), float_at(37), float_at(38)],
             [1.0, 1000.0, 203.0]
         );
-        assert_eq!([word_at(36), word_at(37), word_at(38)], [0, 0, 1]);
+        assert_eq!([word_at(40), word_at(41), word_at(42)], [0, 0, 1]);
     }
 }

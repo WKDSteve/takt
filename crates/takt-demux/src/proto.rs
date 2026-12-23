@@ -55,15 +55,17 @@
 //! 2^31, a timestamp must not be the "no value" marker, reserved bytes must be zero. A message that fails is a
 //! [`ProtocolError`], and the owner ends the helper.
 
-use takt_core::{Rational, Timestamp};
+use takt_core::{HdrMetadata, Rational, Timestamp};
 use takt_ipc::message::AppId;
 use takt_ipc::wire::{Reader, put_blob, put_i32, put_i64, put_text, put_u32, put_u64};
 use takt_ipc::{ProtocolError, tame};
 
+use crate::hdr;
+
 /// The application of the demux helper in the handshake.
 pub const APP: AppId = AppId {
     name: *b"DMUX",
-    version: 2,
+    version: 3,
 };
 
 /// The kinds of frames of this protocol.
@@ -205,6 +207,8 @@ pub struct VideoParams {
     pub color_matrix: u32,
     /// Position of the chroma samples (FFmpeg's `AVChromaLocation`).
     pub chroma_location: u32,
+    /// Brightness of the mastering display and of the content, for an HDR stream.
+    pub hdr: HdrMetadata,
     /// Field order (FFmpeg's `AVFieldOrder`): 0 unknown, 1 progressive.
     pub field_order: u32,
     /// Frames the decoder holds back for reordering.
@@ -441,6 +445,7 @@ impl StreamInfo {
         ] {
             put_u32(out, value);
         }
+        hdr::put(out, &video.hdr);
         let audio = self.audio.clone().unwrap_or_default();
         put_u32(out, audio.sample_rate);
         put_u32(out, audio.channels);
@@ -487,7 +492,7 @@ impl StreamInfo {
         if width > MAX_DIMENSION || height > MAX_DIMENSION {
             return Err(ProtocolError::Invalid("picture size"));
         }
-        let video = VideoParams {
+        let mut video = VideoParams {
             width,
             height,
             pixel_format: name(r, "pixel format")?,
@@ -500,7 +505,9 @@ impl StreamInfo {
             chroma_location: r.u32()?,
             field_order: r.u32()?,
             delay: r.u32()?,
+            hdr: HdrMetadata::default(),
         };
+        video.hdr = hdr::read(r)?;
         let audio = AudioParams {
             sample_rate: r.u32()?,
             channels: r.u32()?,
@@ -967,6 +974,12 @@ mod tests {
                 color_transfer: 1,
                 color_matrix: 1,
                 chroma_location: 1,
+                hdr: HdrMetadata {
+                    mastering_max: 10_000_000,
+                    mastering_min: 50,
+                    max_cll: 900,
+                    max_fall: 200,
+                },
                 field_order: 1,
                 delay: 0,
             }),

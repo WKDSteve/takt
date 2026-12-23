@@ -41,6 +41,8 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::offset_of;
 use std::ptr::{self, NonNull};
 
+use takt_demux::hdr;
+
 use takt_decode::proto::{
     self, Config, FrameHead, MAX_DIMENSION, MAX_STRIDE_PADDING, WireFormat, WirePacket,
 };
@@ -63,6 +65,8 @@ const AV_PKT_DATA_NEW_EXTRADATA: c_int = 1;
 const AV_PKT_FLAG_KEY: c_int = 1;
 const AV_PKT_FLAG_CORRUPT: c_int = 2;
 const AV_PKT_FLAG_DISCARD: c_int = 4;
+const AV_FRAME_DATA_MASTERING_DISPLAY_METADATA: c_int = 11;
+const AV_FRAME_DATA_CONTENT_LIGHT_LEVEL: c_int = 14;
 const AV_FRAME_FLAG_CORRUPT: c_int = 1;
 const AV_FRAME_FLAG_KEY: c_int = 2;
 /// Bytes of zeros libavcodec wants behind every buffer of compressed data.
@@ -158,7 +162,7 @@ struct AVFrame {
     buf: [*mut c_void; 8],
     extended_buf: *mut *mut c_void,
     nb_extended_buf: c_int,
-    side_data: *mut *mut c_void,
+    side_data: *mut *mut AVFrameSideData,
     nb_side_data: c_int,
     flags: c_int,
     color_range: c_int,
@@ -167,6 +171,14 @@ struct AVFrame {
     colorspace: c_int,
     chroma_location: c_int,
     best_effort_timestamp: i64,
+}
+
+/// The head of `AVFrameSideData` (libavutil 61), up to `size`.
+#[repr(C)]
+struct AVFrameSideData {
+    kind: c_int,
+    data: *mut u8,
+    size: usize,
 }
 
 // The offsets `layout/layout.c` printed for FFmpeg 9.0 (libavcodec 63, libavutil 61), identical
@@ -203,6 +215,11 @@ const _: () = {
     assert!(offset_of!(AVFrame, height) == 108);
     assert!(offset_of!(AVFrame, format) == 116);
     assert!(offset_of!(AVFrame, pts) == 136);
+    assert!(offset_of!(AVFrame, side_data) == 264);
+    assert!(offset_of!(AVFrame, nb_side_data) == 272);
+    assert!(offset_of!(AVFrameSideData, kind) == 0);
+    assert!(offset_of!(AVFrameSideData, data) == 8);
+    assert!(offset_of!(AVFrameSideData, size) == 16);
     assert!(offset_of!(AVFrame, flags) == 276);
     assert!(offset_of!(AVFrame, color_range) == 280);
     assert!(offset_of!(AVFrame, color_primaries) == 284);
@@ -637,11 +654,38 @@ impl Video {
                 primaries: code(frame.color_primaries),
                 transfer: code(frame.color_trc),
                 matrix: code(frame.colorspace),
+                chroma: u8::try_from(frame.chroma_location)
+                    .ok()
+                    .filter(|c| u32::from(*c) <= hdr::MAX_CHROMA_LOCATION)
+                    .unwrap_or(0),
+                hdr: hdr::from_side_data(
+                    self.side_data(AV_FRAME_DATA_MASTERING_DISPLAY_METADATA),
+                    self.side_data(AV_FRAME_DATA_CONTENT_LIGHT_LEVEL),
+                ),
                 key: frame.flags & AV_FRAME_FLAG_KEY != 0,
                 corrupt: frame.flags & AV_FRAME_FLAG_CORRUPT != 0,
             },
             planes,
         })
+    }
+
+    /// The side data of type `kind` of the picture of the last receive.
+    fn side_data(&self, kind: c_int) -> Option<&[u8]> {
+        // SAFETY: the frame belongs to this `Video`; `side_data` points to `nb_side_data` pointers
+        // to entries, each with `data` of `size` bytes, all valid until the frame is
+        // unreferenced, which needs `&mut self`. A blank frame has none.
+        unsafe {
+            let frame = self.frame.as_ref();
+            let count = usize::try_from(frame.nb_side_data).unwrap_or(0);
+            if count == 0 || frame.side_data.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(frame.side_data, count)
+                .iter()
+                .filter_map(|entry| entry.as_ref())
+                .find(|entry| entry.kind == kind && !entry.data.is_null())
+                .map(|entry| std::slice::from_raw_parts(entry.data, entry.size))
+        }
     }
 
     /// Gives the picture of the last receive back to the decoder.

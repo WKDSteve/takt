@@ -26,8 +26,8 @@
 //!
 //! ```text
 //! frame    planes | pts i64 | consumed u64 | serial u32 | width u32 | height u32
-//!                 | stride u32 x 3 | format u8 | range u8 | primaries u8 | transfer u8
-//!                 | matrix u8 | flags u8 | 0 | tag 1                          (tail: 48 bytes)
+//!                 | stride u32 x 3 | hdr u32 x 4 | format u8 | range u8 | primaries u8
+//!                 | transfer u8 | matrix u8 | flags u8 | chroma u8 | tag 1    (tail: 64 bytes)
 //! status          | consumed u64 | serial u32 | 0 | 0 | 0 | tag 2             (tail: 16 bytes)
 //! end      text   | code i32 | consumed u64 | serial u32 | 0 | 0 | 0 | tag 3  (tail: 20 bytes)
 //! error    text   | code i32 | consumed u64 | serial u32 | 0 | 0 | 0 | tag 4  (tail: 20 bytes)
@@ -36,7 +36,8 @@
 //! The planes of a frame lie one after the other as the decoder holds them: each row is `stride`
 //! bytes apart, and the last row of a plane ends with its last pixel (so a plane is
 //! `stride * (rows - 1) + row_bytes` long). What lies between the end of a row and the next row is
-//! padding of the decoder and never read.
+//! padding of the decoder and never read. `hdr` is the brightness the stream states
+//! ([`takt_demux::hdr`]), `chroma` the position of its chroma samples in the numbers of FFmpeg.
 //!
 //! # Trust
 //!
@@ -46,7 +47,11 @@
 //! planes of that geometry are. A message that fails is a [`ProtocolError`], and the owner ends
 //! the helper. The helper checks what it gets the same way.
 
-use takt_core::{ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
+use takt_core::{
+    ColorDetail, ColorPrimaries, ColorRange, HdrMetadata, MatrixCoefficients, PixelFormat,
+    TransferFunction,
+};
+use takt_demux::hdr;
 use takt_ipc::message::AppId;
 use takt_ipc::wire::{Reader, checked_len, put_blob, put_i32, put_text, put_u32};
 use takt_ipc::{ProtocolError, tame};
@@ -54,7 +59,7 @@ use takt_ipc::{ProtocolError, tame};
 /// The application of the decode helper in the handshake.
 pub const APP: AppId = AppId {
     name: *b"DECV",
-    version: 2,
+    version: 3,
 };
 
 /// The kinds of frames of this protocol.
@@ -127,7 +132,7 @@ pub const MAX_ERROR_TEXT: usize = 512;
 pub const MAX_THREADS: u32 = 64;
 
 /// Bytes of the tail of a frame record.
-pub const FRAME_TAIL: usize = 48;
+pub const FRAME_TAIL: usize = 64;
 /// Bytes of the tail of a packet on the pipe.
 pub const PACKET_TAIL: usize = 36;
 const STATUS_TAIL: usize = 16;
@@ -537,6 +542,10 @@ pub struct FrameHead {
     pub transfer: u8,
     /// Matrix coefficients (H.273), 2 for unspecified.
     pub matrix: u8,
+    /// Position of the chroma samples (FFmpeg's `AVChromaLocation`), 0 for unspecified.
+    pub chroma: u8,
+    /// What the bitstream says about its brightness.
+    pub hdr: HdrMetadata,
     /// The picture is a keyframe.
     pub key: bool,
     /// The decoder marks the picture as damaged.
@@ -566,13 +575,18 @@ impl FrameHead {
         tail[28..32].copy_from_slice(&self.stride[0].to_le_bytes());
         tail[32..36].copy_from_slice(&self.stride[1].to_le_bytes());
         tail[36..40].copy_from_slice(&self.stride[2].to_le_bytes());
-        tail[40] = self.format.code();
-        tail[41] = self.range;
-        tail[42] = self.primaries;
-        tail[43] = self.transfer;
-        tail[44] = self.matrix;
-        tail[45] = flags;
-        tail[47] = TAG_FRAME;
+        tail[40..44].copy_from_slice(&self.hdr.mastering_max.to_le_bytes());
+        tail[44..48].copy_from_slice(&self.hdr.mastering_min.to_le_bytes());
+        tail[48..52].copy_from_slice(&self.hdr.max_cll.to_le_bytes());
+        tail[52..56].copy_from_slice(&self.hdr.max_fall.to_le_bytes());
+        tail[56] = self.format.code();
+        tail[57] = self.range;
+        tail[58] = self.primaries;
+        tail[59] = self.transfer;
+        tail[60] = self.matrix;
+        tail[61] = flags;
+        tail[62] = self.chroma;
+        tail[63] = TAG_FRAME;
         tail
     }
 
@@ -602,6 +616,16 @@ impl FrameHead {
             } else {
                 ColorRange::Limited
             },
+        }
+    }
+
+    /// What the picture says about its colour beyond [`color`](Self::color).
+    #[must_use]
+    pub const fn color_detail(&self) -> ColorDetail {
+        ColorDetail {
+            matrix: MatrixCoefficients::from_code_point(self.matrix as u32),
+            chroma: hdr::chroma_location_of(self.chroma as u32),
+            hdr: self.hdr,
         }
     }
 }
@@ -782,11 +806,13 @@ fn frame_head(tail: &[u8; FRAME_TAIL]) -> Result<FrameHead, ProtocolError> {
     let width = r.u32()?;
     let height = r.u32()?;
     let stride = [r.u32()?, r.u32()?, r.u32()?];
+    let hdr = hdr::read(&mut r)?;
     let format = WireFormat::from_code(r.u8()?).ok_or(ProtocolError::Invalid("frame format"))?;
     let (range, primaries, transfer, matrix) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
     let flags = r.u8()?;
-    if r.u8()? != 0 {
-        return Err(ProtocolError::Invalid("reserved byte of a frame"));
+    let chroma = r.u8()?;
+    if u32::from(chroma) > hdr::MAX_CHROMA_LOCATION {
+        return Err(ProtocolError::Invalid("chroma location"));
     }
     if flags & !(FRAME_PTS | FRAME_KEY | FRAME_CORRUPT) != 0 {
         return Err(ProtocolError::Invalid("flags of a frame"));
@@ -806,6 +832,8 @@ fn frame_head(tail: &[u8; FRAME_TAIL]) -> Result<FrameHead, ProtocolError> {
         primaries,
         transfer,
         matrix,
+        chroma,
+        hdr,
         key: flags & FRAME_KEY != 0,
         corrupt: flags & FRAME_CORRUPT != 0,
     };
@@ -864,6 +892,13 @@ mod tests {
             primaries: 1,
             transfer: 1,
             matrix: 1,
+            chroma: 3,
+            hdr: HdrMetadata {
+                mastering_max: 10_000_000,
+                mastering_min: 50,
+                max_cll: 900,
+                max_fall: 200,
+            },
             key: true,
             corrupt: false,
         }
@@ -916,19 +951,32 @@ mod tests {
 
         let mut record = frame(&good);
         let at = record.len() - FRAME_TAIL;
-        record[at + 40] = 9;
+        record[at + 56] = 9;
         assert_eq!(
             parse_record(&record),
             Err(ProtocolError::Invalid("frame format"))
         );
         let mut record = frame(&good);
-        record[at + 46] = 1;
+        record[at + 62] = 7;
         assert_eq!(
             parse_record(&record),
-            Err(ProtocolError::Invalid("reserved byte of a frame"))
+            Err(ProtocolError::Invalid("chroma location"))
+        );
+        // More light than PQ can state.
+        let mut record = frame(&good);
+        record[at + 43] = 0xFF;
+        assert_eq!(
+            parse_record(&record),
+            Err(ProtocolError::Invalid("mastering luminance"))
         );
         let mut record = frame(&good);
-        record[at + 45] = 0x80;
+        record[at + 50] = 1;
+        assert_eq!(
+            parse_record(&record),
+            Err(ProtocolError::Invalid("content light level"))
+        );
+        let mut record = frame(&good);
+        record[at + 61] = 0x80;
         assert_eq!(
             parse_record(&record),
             Err(ProtocolError::Invalid("flags of a frame"))

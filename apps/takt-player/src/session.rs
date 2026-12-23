@@ -156,6 +156,7 @@ fn test_source() -> NullBackend {
         primaries: ColorPrimaries::Bt709,
         transfer: TransferFunction::Bt709,
         range: ColorRange::Limited,
+        detail: takt_core::ColorDetail::default(),
         pts: Timestamp::from_millis(0),
     };
     let mut backend = NullBackend::new(
@@ -1639,8 +1640,8 @@ mod tests {
         assert_ne!(std::ptr::from_ref(session.master()), second);
     }
 
-    /// A file of bytes mpv cannot play, with the name of a film.
-    #[cfg(takt_libmpv)]
+    /// A file of bytes nobody can play, with the name of a film.
+    #[cfg(any(takt_libmpv, takt_ffmpeg))]
     fn junk(tag: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("takt-junk-{}-{tag}.mkv", std::process::id()));
         std::fs::write(&path, b"this is not a film\n").unwrap();

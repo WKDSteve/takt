@@ -303,6 +303,7 @@ fn run_null(options: &Options) {
         primaries: ColorPrimaries::Bt709,
         transfer: TransferFunction::Bt709,
         range: ColorRange::Limited,
+        detail: takt_core::ColorDetail::default(),
         pts: Timestamp::from_millis(0),
     };
 
@@ -583,6 +584,7 @@ mod tests {
             primaries: ColorPrimaries::Bt709,
             transfer: TransferFunction::Bt709,
             range: ColorRange::Limited,
+            detail: takt_core::ColorDetail::default(),
             pts: Timestamp::from_millis(0),
         };
         let fps = Rational::lit(25, 1);

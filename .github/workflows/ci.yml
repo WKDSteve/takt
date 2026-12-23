@@ -378,11 +378,16 @@ jobs:
             grep -q "test compare::a_picture_one_frame_off_or_of_the_wrong_matrix_fails_the_threshold ... ok" test.log
             grep -q "test session::tests::a_file_plays_through_the_own_pipeline_on_the_clock_of_the_player ... ok" test.log
             grep -q "test session::tests::the_pipelines_are_swapped_while_a_file_plays_and_it_goes_on_where_it_was ... ok" test.log
+            # An HDR10 file through the own pipeline and takt-gpu (WARP) against the picture mpv made of it.
+            TAKT_GPU_TESTS=1 TAKT_GPU_ADAPTER=fallback cargo test -p takt-demux -p takt-decode -p takt-player \
+                hdr10_file -- --ignored --nocapture --test-threads=2 2>&1 | tee hdr.log
+            grep -q "test compare::an_hdr10_file_comes_out_as_mpv_shows_it ... ok" hdr.log
             {
               echo "### Eigene Pipeline gegen libmpv (Windows)"
               echo
               echo '```'
               grep -E "pictures at the same timestamp|the picture after" test.log
+              grep "hdr10 against mpv" hdr.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi

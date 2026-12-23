@@ -224,6 +224,7 @@ mod tests {
             primaries: ColorPrimaries::Bt709,
             transfer: TransferFunction::Bt709,
             range: ColorRange::Limited,
+            detail: takt_core::ColorDetail::default(),
             pts,
         }
     }

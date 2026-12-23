@@ -373,6 +373,27 @@ mod with_ffmpeg {
     }
 
     #[test]
+    fn the_brightness_and_the_chroma_position_of_an_hdr_file_arrive() {
+        let demuxer = Demuxer::open_path(clip("hdr10-metadata.mkv"), &helper()).unwrap();
+        let video = demuxer.info().streams[0].video.clone().unwrap();
+        // Mastered on 0.005 to 4000 nits, MaxCLL 2000, MaxFALL 400 (scripts/make-hdr-clip.py).
+        assert_eq!(
+            video.hdr,
+            takt_core::HdrMetadata {
+                mastering_max: 40_000_000,
+                mastering_min: 50,
+                max_cll: 2000,
+                max_fall: 400,
+            }
+        );
+        assert_eq!(video.chroma_location, 3, "top left");
+        // A file that says nothing about it.
+        let demuxer = Demuxer::open_path(clip("colour-hdr10.mkv"), &helper()).unwrap();
+        let video = demuxer.info().streams[0].video.clone().unwrap();
+        assert_eq!(video.hdr, takt_core::HdrMetadata::default());
+    }
+
+    #[test]
     fn mp4_with_hevc_matches_ffprobe() {
         matches_ffprobe(
             "format-hevc.mp4",

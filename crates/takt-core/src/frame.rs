@@ -19,7 +19,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::pixel::{ColorDescription, ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
+use crate::pixel::{
+    ColorDescription, ColorDetail, ColorPrimaries, ColorRange, PixelFormat, TransferFunction,
+};
 use crate::time::Timestamp;
 
 /// Beschreibung eines Frames ohne die Bilddaten selbst.
@@ -37,6 +39,8 @@ pub struct FrameMeta {
     pub transfer: TransferFunction,
     /// Wertebereich der Komponenten.
     pub range: ColorRange,
+    /// Matrix, Lage der Chroma-Werte und Helligkeit eines HDR-Stroms.
+    pub detail: ColorDetail,
     /// Praesentationszeitstempel.
     pub pts: Timestamp,
 }
@@ -168,6 +172,13 @@ impl VideoFrame {
     /// Pool aufgerufen.
     pub const fn set_pts(&mut self, pts: Timestamp) {
         self.meta.pts = pts;
+    }
+
+    /// Setzt, was der Strom ueber dieses Bild sagt und was am Speicher
+    /// nichts aendert. Ein Frame aus dem Pool traegt die Angaben des Bildes,
+    /// das zuletzt darin lag: wer sie nutzt, setzt sie mit jedem Bild.
+    pub const fn set_color_detail(&mut self, detail: ColorDetail) {
+        self.meta.detail = detail;
     }
 
     /// Lesezugriff auf eine Ebene: `stride` mal Zeilen Bytes ab einer
@@ -343,6 +354,7 @@ mod tests {
             primaries: ColorPrimaries::Bt709,
             transfer: TransferFunction::Bt709,
             range: ColorRange::Limited,
+            detail: ColorDetail::default(),
             pts: Timestamp::from_millis(0),
         }
     }

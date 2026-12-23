@@ -20,6 +20,8 @@ struct Layer {
     gamut0: vec4<f32>,
     gamut1: vec4<f32>,
     gamut2: vec4<f32>,
+    // xy: how far the chroma is read beside its centred position, in texels of the chroma planes.
+    shift: vec4<f32>,
     // x: opacity, y: peak of the source in nits, z: peak of the target in nits.
     light: vec4<f32>,
     // x: the layout of the samples, y: the transfer path, z: 1 when the target format encodes to sRGB itself.
@@ -78,13 +80,13 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Varyings {
     return out;
 }
 
-// Where `at` is in a plane whose visible part is `visible` texels of `size`. Clamped to the centres of the outer
+// Where `at` is in a plane whose visible part is `visible` texels of `size`, moved by `shift` texels. Clamped to the centres of the outer
 // texels that hold a part of the picture: a filter never reads what lies beside the picture in a texture larger than
 // it. `visible` is not whole for the chroma of a picture of odd size (2.5 texels for five pixels); the third texel
 // holds the chroma of the last pixel then, so the bound is the centre of the texel `visible` ends in.
-fn coords(at: vec2<f32>, visible: vec2<f32>, size: vec2<u32>) -> vec2<f32> {
+fn coords(at: vec2<f32>, visible: vec2<f32>, shift: vec2<f32>, size: vec2<u32>) -> vec2<f32> {
     let last = max(ceil(visible) - vec2<f32>(0.5), vec2<f32>(0.5));
-    return clamp(at * visible, vec2<f32>(0.5), last) / vec2<f32>(size);
+    return clamp(at * visible + shift, vec2<f32>(0.5), last) / vec2<f32>(size);
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -153,9 +155,10 @@ fn from_nits(nits: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
-    let first = textureSample(plane0, picture_sampler, coords(in.at, layer.visible.xy, textureDimensions(plane0)));
-    let second = textureSample(plane1, picture_sampler, coords(in.at, layer.visible.zw, textureDimensions(plane1)));
-    let third = textureSample(plane2, picture_sampler, coords(in.at, layer.visible.zw, textureDimensions(plane2)));
+    let first = textureSample(plane0, picture_sampler, coords(in.at, layer.visible.xy, vec2<f32>(0.0), textureDimensions(plane0)));
+    let shift = layer.shift.xy;
+    let second = textureSample(plane1, picture_sampler, coords(in.at, layer.visible.zw, shift, textureDimensions(plane1)));
+    let third = textureSample(plane2, picture_sampler, coords(in.at, layer.visible.zw, shift, textureDimensions(plane2)));
 
     var samples = first.rgb;
     var alpha = 1.0;

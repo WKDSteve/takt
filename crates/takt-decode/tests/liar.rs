@@ -137,6 +137,8 @@ fn head(serial: u32, consumed: u64) -> FrameHead {
         primaries: 1,
         transfer: 1,
         matrix: 1,
+        chroma: 0,
+        hdr: takt_core::HdrMetadata::default(),
         key: true,
         corrupt: false,
     }

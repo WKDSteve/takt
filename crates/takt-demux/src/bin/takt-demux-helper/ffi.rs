@@ -39,7 +39,7 @@ use std::marker::{PhantomData, PhantomPinned};
 use std::mem::offset_of;
 use std::ptr::{self, NonNull};
 
-use takt_core::{Rational, Timestamp};
+use takt_core::{HdrMetadata, Rational, Timestamp};
 use takt_ipc::ring::Heartbeat;
 
 use takt_demux::proto::{
@@ -85,6 +85,8 @@ const AV_PKT_FLAG_CORRUPT: c_int = 2;
 const AV_PKT_FLAG_DISCARD: c_int = 4;
 const AV_PKT_DATA_NEW_EXTRADATA: c_int = 1;
 const AV_PKT_DATA_SKIP_SAMPLES: c_int = 11;
+const AV_PKT_DATA_MASTERING_DISPLAY_METADATA: c_int = 20;
+const AV_PKT_DATA_CONTENT_LIGHT_LEVEL: c_int = 22;
 /// Bytes of `AV_PKT_DATA_SKIP_SAMPLES`: two numbers of 32 bits, little endian, and two reasons.
 const SKIP_SAMPLES_LEN: usize = 10;
 const AVMEDIA_TYPE_VIDEO: c_int = 0;
@@ -180,7 +182,7 @@ struct AVCodecParameters {
     codec_tag: u32,
     extradata: *mut u8,
     extradata_size: c_int,
-    coded_side_data: *mut c_void,
+    coded_side_data: *mut AVPacketSideData,
     nb_coded_side_data: c_int,
     format: c_int,
     bit_rate: i64,
@@ -265,6 +267,8 @@ const _: () = {
     assert!(offset_of!(AVCodecParameters, codec_tag) == 8);
     assert!(offset_of!(AVCodecParameters, extradata) == 16);
     assert!(offset_of!(AVCodecParameters, extradata_size) == 24);
+    assert!(offset_of!(AVCodecParameters, coded_side_data) == 32);
+    assert!(offset_of!(AVCodecParameters, nb_coded_side_data) == 40);
     assert!(offset_of!(AVCodecParameters, format) == 44);
     assert!(offset_of!(AVCodecParameters, bit_rate) == 48);
     assert!(offset_of!(AVCodecParameters, bits_per_coded_sample) == 56);
@@ -976,6 +980,28 @@ fn metadata(stream: &AVStream, key: &CStr, max: usize) -> String {
     takt_ipc::tame(&value, max)
 }
 
+/// What the container says about the brightness of a stream: the mastering display and the
+/// brightest content, which libavformat keeps as side data of the codec parameters.
+fn hdr_metadata(par: &AVCodecParameters) -> HdrMetadata {
+    let count = usize::try_from(par.nb_coded_side_data).unwrap_or(0);
+    if count == 0 || par.coded_side_data.is_null() {
+        return HdrMetadata::default();
+    }
+    // SAFETY: `coded_side_data` points to `nb_coded_side_data` entries the codec parameters own.
+    let entries = unsafe { std::slice::from_raw_parts(par.coded_side_data, count) };
+    let find = |kind: c_int| {
+        entries
+            .iter()
+            .find(|entry| entry.kind == kind && !entry.data.is_null())
+            // SAFETY: each entry has `data` of `size` bytes, valid as long as the parameters.
+            .map(|entry| unsafe { std::slice::from_raw_parts(entry.data, entry.size) })
+    };
+    takt_demux::hdr::from_side_data(
+        find(AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
+        find(AV_PKT_DATA_CONTENT_LIGHT_LEVEL),
+    )
+}
+
 fn stream_info(
     position: usize,
     stream: &AVStream,
@@ -1028,6 +1054,7 @@ fn stream_info(
         color_transfer: unsigned(par.color_trc),
         color_matrix: unsigned(par.color_space),
         chroma_location: unsigned(par.chroma_location),
+        hdr: hdr_metadata(par),
         field_order: unsigned(par.field_order),
         delay: unsigned(par.video_delay),
     });

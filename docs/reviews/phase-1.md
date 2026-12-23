@@ -19,6 +19,7 @@ Performance-Grenzen? Welche Angriffsfläche ist neu entstanden? Dazu kommt die G
   - [Performance](#performance)
     - [Software-Decoder durch die Prozessgrenze](#software-decoder-durch-die-prozessgrenze)
     - [Bildgleichheit gegen libmpv](#bildgleichheit-gegen-libmpv)
+    - [HDR10 gegen mpv (2026-12-23)](#hdr10-gegen-mpv-2026-12-23)
     - [Zero-Copy-Spike (2026-11-17)](#zero-copy-spike-2026-11-17)
     - [Compositing in takt-gpu (2026-11-17)](#compositing-in-takt-gpu-2026-11-17)
   - [Sicherheit und Angriffsflaeche](#sicherheit-und-angriffsflaeche)
@@ -224,9 +225,44 @@ sondern die Umrechnung: mpv interpoliert Chroma anders als die Referenz hier, un
 einem Dither-Muster auf 8 bit, das die Referenz nicht nachahmt. In der CI läuft der Vergleich im Job „libmpv gelinkt
 (Windows, Archiv gepinnt)“, der dafür auch das FFmpeg-Archiv lädt.
 
-Nicht verglichen: HDR (das `MpvBackend` schneidet bei Weiß ab, `takt-gpu` bildet ab; ein Vergleich wäre einer der
-Tone-Mapper), 4:4:4, echte Filme, Linux (die libmpv der Distribution lädt eine GPL-FFmpeg; zwei FFmpeg in einem Lauf
+Nicht verglichen: HDR über das `MpvBackend` (es schneidet bei Weiß ab, `takt-gpu` bildet ab; gegen den Tone-Mapper
+von mpv selbst siehe [HDR10 gegen mpv](#hdr10-gegen-mpv-2026-12-23)), 4:4:4, echte Filme, Linux (die libmpv der Distribution lädt eine GPL-FFmpeg; zwei FFmpeg in einem Lauf
 sind dort ABI-Glück, `docs/BUILD.md`).
+
+### HDR10 gegen mpv (2026-12-23)
+
+Eine HDR10-Datei durch die ganze eigene Pipeline (Container, Decoder, Tonemapping auf der GPU) gegen das Bild, das mpv
+0.41 daraus macht (`takt/takt-gpu-hdr-metadaten-und-chroma-lage`, Test `an_hdr10_file_comes_out_as_mpv_shows_it` in
+`apps/takt-player/src/compare.rs`). Die Datei (`scripts/make-hdr-clip.py`, 160x96, HEVC verlustlos) zeigt Farbbalken bei
+203 und bei 1000 nits und einen Graukeil bis 2000 nits; sie nennt ein Mastering-Display von 0,005 bis 4000 nits, MaxCLL
+2000, MaxFALL 400 und Chroma oben links. Das Bild von mpv liegt im Repository (`scripts/mpv-reference.py`:
+`--vo=gpu-next --tone-mapping=bt.2390 --tone-mapping-param=0.5`, Ziel BT.709 mit 203 nits und Gamma 2,4).
+
+| mpv | takt-gpu |
+|---|---|
+| ![HDR10-Testbild, wie mpv es zeigt](images/hdr10-mpv.png) | ![HDR10-Testbild, wie takt-gpu es zeigt](images/hdr10-takt-gpu.png) |
+
+| Band | PSNR | Gegenprobe |
+|---|---|---|
+| Graukeil bis 2000 nits | 39,6 dB | ohne die Spitze des Stroms (1000 nits) 29,2 dB |
+| Farbbalken bei 1000 nits | 41,5 dB | Chroma links statt oben links 34,6 dB |
+| Farbbalken bei 203 nits | 24,9 dB | nur berichtet, siehe unten |
+
+Gemessen auf WARP; eine RTX 4070 SUPER weicht um höchstens 0,3 dB ab. Der Test verlangt 38 dB in den ersten beiden
+Bändern und weniger bei jeder Gegenprobe. Der Rest im Keil ist der Schwarzpunkt: mpv bildet auf ein Display mit Kontrast
+1000:1 ab und liegt im Dunkeln bis zu vier Stufen tiefer.
+
+Drei Befunde, die den Vergleich bestimmen:
+
+- **Das Knie**: libplacebo setzt das Knie der Kurve mit einem Parameter, dessen Vorgabe 1,0 ist; BT.2390 hat es bei
+  1,5 · Weiß − 0,5, das ist der Wert 0,5. Mit der Vorgabe ist mpv in den Mitten bis zu 27 Stufen dunkler. Verglichen
+  wird mit dem Wert der Norm.
+- **Die Spitze**: mpv nimmt die Spitze des Mastering-Displays (4000), nicht MaxCLL (2000), wenn es das Bild nicht
+  selbst ausmisst. Die Werte im Keil passen nur zu 4000. `takt-gpu` hält es seitdem ebenso.
+- **Gesättigte Farben**: bei 203 nits ist Weiß gleich, reines Grün, Cyan und Blau sind in mpv bis zu 38 Stufen heller
+  (255 statt 220). mpv legt die Kurve auf die Intensität der Farbe, `takt-gpu` auf die größte Komponente
+  ([GPU.md](../GPU.md)): der Farbton bleibt, helle gesättigte Farben werden etwas dunkler. Das ist eine Frage des
+  Verfahrens, nicht der Metadaten.
 
 ### Zero-Copy-Spike (2026-11-17)
 
@@ -557,8 +593,9 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
     (`takt/spike-zero-copy-linux-vulkan-import`) stehen aus. Der Texture-Array-Modus eines Decoders ist seit dem
     2026-12-22 geprüft: Bilder aus beiden Scheiben eines geteilten Arrays, NV12 und P010
     ([GPU.md](../GPU.md#fremde-texturen-importieren)).
-17. **Tonemapping ohne Metadaten**: die Spitze der Quelle ist fest 1000 nits, weil `FrameMeta` weder MaxCLL noch
-    die Mastering-Angaben trägt (`takt/takt-gpu-hdr-metadaten-und-chroma-lage`, zusammen mit der Chroma-Lage).
+17. **Tonemapping ohne Metadaten** (erledigt am 2026-12-23, `takt/takt-gpu-hdr-metadaten-und-chroma-lage`): `FrameMeta`
+    trägt Mastering-Angaben, MaxCLL und MaxFALL, die Matrix und die Lage des Chromas, und `takt-gpu` rechnet damit
+    ([HDR10 gegen mpv](#hdr10-gegen-mpv-2026-12-23)). Offen bleiben Metadaten, die mit dem Bild wechseln (HDR10+).
 
 ---
 
@@ -594,6 +631,7 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 | `GpuFrame` trägt eine `wgpu::Texture` (NV12/P010, zwei Ebenen-Views) plus sichtbare Größe, Bereitschaftssignal und Rückgabe-Guard; der CPU-Puffer bleibt die zweite Variante (2026-11-17, Vorschlag des Spikes für `takt-gpu`) | Beide Wege enden im selben Shader und Bind-Group-Layout; das wgpu-Gerät entsteht vor dem Decoder und braucht `TEXTURE_FORMAT_NV12` und `TEXTURE_FORMAT_P010` | Ja, bis `takt-gpu` die Schnittstelle festschreibt |
 | 2026-11-17: ein Shader (`layer.wgsl`) für alle Formate statt je einem für NV12 und `rgb0`; die Umrechnung reist als affine Matrix im Uniform | Zwei und drei Ebenen, 8 und 10 bit, limited und full, drei Matrizen und vier Transferpfade wären sonst ein Dutzend Shader; die CPU-Referenz (`colour.rs`) rechnet dieselbe Matrix, also gibt es eine Quelle der Zahlen | ja |
 | 2026-11-17: HDR nach SDR mit der EETF aus BT.2390 auf der größten Komponente, Zielweiß 203 nits (BT.2408), Spitze der Quelle 1000 nits ohne Metadaten | Eine genormte Kurve mit nachrechenbaren Punkten statt einer eigenen; die größte Komponente hält den Farbton und lässt nichts über das Zielweiß laufen | ja, `ToneMap` je Lage |
+| 2026-12-23: die Spitze eines PQ-Stroms ist die des Mastering-Displays, ohne sie MaxCLL; ohne beides 1000 nits | MaxCLL fehlt oft oder ist falsch, ein zu kleiner Wert schneidet Lichter ab; mpv hält es ebenso. Preis: ein Bild, das sein Display nicht ausnutzt, wird etwas dunkler als nötig | ja, eine Zeile in `HdrMetadata::peak_nits` |
 | 2026-11-17: gemischt wird auf den Werten des Ziels (gamma-kodiert bei `Unorm`), nicht in einem linearen Zwischenraum | Der Player hat eine Lage und braucht keinen; ein `Rgba16F`-Zwischenraum kommt mit der HDR-Ausgabe und dem Studio | ja |
 | 2026-11-17: der Player bleibt beim Backend, das eframe wählt; DX12 nur mit `--imported` | Der Import braucht DX12, der Player hat aber noch keinen Hardware-Decoder; ein Wechsel des Backends ändert das gemessene Frame-Timing aus Phase 0 und gehört zur Entscheidung mit dem Decoder | ja, mit `takt/hardware-decode-vulkan-video-d3d` |
 | 2026-11-17: Referenzbilder als PPM im Textformat (16 mal 8 Pixel), aus der CPU-Referenz erzeugt, im Repository | Eine Änderung der Farbrechnung zeigt sich als Diff von Bildern; kein Bildformat-Crate nötig; Punkte daraus sind zusätzlich gegen die Normen geprüft | ja |

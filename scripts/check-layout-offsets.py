@@ -30,6 +30,7 @@ CRATES = {
 ALIASES = {
     ("AVCodec", "kind"): "type",
     ("AVPacketSideData", "kind"): "type",
+    ("AVFrameSideData", "kind"): "type",
     ("AVChannelLayout", "mask"): "u",
 }
 

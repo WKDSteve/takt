@@ -17,7 +17,10 @@
 
 use std::path::PathBuf;
 
-use takt_core::{ColorDescription, ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
+use takt_core::{
+    ChromaLocation, ColorDescription, ColorPrimaries, ColorRange, HdrMetadata, PixelFormat,
+    TransferFunction,
+};
 use takt_gpu::colour::to_8bit;
 use takt_gpu::{
     Compositor, Conversion, FrameColor, Gpu, GpuOptions, LayerRenderer, Placement, PlanesView,
@@ -299,6 +302,62 @@ fn reference(view: &PlanesView<'_>, color: FrameColor) -> Vec<[u8; 3]> {
     out
 }
 
+/// The CPU reference of an NV12 picture whose chroma is interpolated where
+/// its samples lie.
+///
+/// Written from the definition, not from the numbers of the shader: the
+/// sample `j` of a row lies at the luma pixel `2 j` (left), `2 j + 0.5`
+/// (centre) or, down the picture, also `2 j + 1` (bottom). A luma pixel takes
+/// the two samples around it by their distance, at the edge the last one.
+fn interpolated_reference(view: &PlanesView<'_>, color: FrameColor) -> Vec<[u8; 3]> {
+    use ChromaLocation as C;
+    assert_eq!(view.format(), PixelFormat::Nv12);
+    let (right, down) = match color.chroma {
+        C::Left => (0.0, 0.5),
+        C::Center => (0.5, 0.5),
+        C::TopLeft => (0.0, 0.0),
+        C::Top => (0.5, 0.0),
+        C::BottomLeft => (0.0, 1.0),
+        C::Bottom => (0.5, 1.0),
+    };
+    // The two samples around a luma pixel and the share of the second one.
+    let around = |pixel: u32, offset: f32, count: u32| {
+        let last = i32::try_from(count).unwrap() - 1;
+        let place = (f32::from(u16::try_from(pixel).unwrap()) - offset) / 2.0;
+        #[expect(clippy::cast_possible_truncation, reason = "a few pixels")]
+        let first = place.floor() as i32;
+        let clamped = |j: i32| u32::try_from(j.clamp(0, last)).unwrap();
+        (clamped(first), clamped(first + 1), place - place.floor())
+    };
+    let conversion = Conversion::new(view.format(), color, ToneMap::default()).unwrap();
+    let (w, h) = view.size();
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let (x0, x1, fx) = around(x, right, w.div_ceil(2));
+            let (y0, y1, fy) = around(y, down, h.div_ceil(2));
+            let chroma = |c: u32| {
+                let row =
+                    |y| sample(view, 1, x0, y, c) * (1.0 - fx) + sample(view, 1, x1, y, c) * fx;
+                row(y0) * (1.0 - fy) + row(y1) * fy
+            };
+            let texel = [sample(view, 0, x, y, 0), chroma(0), chroma(1)];
+            out.push(conversion.apply(texel).map(to_8bit));
+        }
+    }
+    out
+}
+
+/// What a case of [`reference_cases`] is on the CPU, with the filter the
+/// shader draws it with.
+fn case_reference(case: &Case) -> Vec<[u8; 3]> {
+    let (view, color) = (case.picture.view(), case.picture.color);
+    match case.filter {
+        wgpu::FilterMode::Nearest => reference(&view, color),
+        wgpu::FilterMode::Linear => interpolated_reference(&view, color),
+    }
+}
+
 /// Draws `draw` into a target of `size` cleared to red and reads it back.
 fn read_back(gpu: &Gpu, size: (u32, u32), draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) -> Vec<u8> {
     let target = readback::target(&gpu.device, TARGET, size);
@@ -359,8 +418,59 @@ fn assert_close(name: &str, got: &[u8], want: &[[u8; 3]], tolerance: u8) {
 // Reference pictures
 // ---------------------------------------------------------------------------
 
-/// The reference pictures: a name, the picture, and what it shows.
-fn reference_cases() -> Vec<(&'static str, Picture, &'static str)> {
+/// A reference picture.
+struct Case {
+    name: &'static str,
+    picture: Picture,
+    /// What it shows.
+    what: &'static str,
+    filter: wgpu::FilterMode,
+}
+
+/// The reference pictures.
+fn reference_cases() -> Vec<Case> {
+    let nearest = |(name, picture, what)| Case {
+        name,
+        picture,
+        what,
+        filter: wgpu::FilterMode::Nearest,
+    };
+    let mut cases: Vec<Case> = colour_cases().into_iter().map(nearest).collect();
+    // The colour bars, a chroma sample each, read where the stream says the samples lie.
+    for (name, chroma, what) in [
+        (
+            "chroma-left",
+            ChromaLocation::Left,
+            "the BT.709 bars with their chroma interpolated, the samples on the left luma column",
+        ),
+        (
+            "chroma-top-left",
+            ChromaLocation::TopLeft,
+            "the BT.709 bars with their chroma interpolated, the samples on the top left luma pixel",
+        ),
+        (
+            "chroma-center",
+            ChromaLocation::Center,
+            "the BT.709 bars with their chroma interpolated, the samples between four luma pixels",
+        ),
+    ] {
+        let mut picture = bars_bt709(0);
+        picture.color.chroma = chroma;
+        cases.push(Case {
+            name,
+            picture,
+            what,
+            filter: wgpu::FilterMode::Linear,
+        });
+    }
+    cases
+}
+
+fn colour_cases() -> Vec<(&'static str, Picture, &'static str)> {
+    let pq = |hdr| FrameColor {
+        hdr,
+        ..color(ColorPrimaries::Bt2020, TransferFunction::Pq)
+    };
     let bt2020 = |transfer| color(ColorPrimaries::Bt2020, transfer);
     let mut sd = bars_bt709(0);
     sd.color = color(ColorPrimaries::Bt601Pal, TransferFunction::Bt709);
@@ -379,6 +489,32 @@ fn reference_cases() -> Vec<(&'static str, Picture, &'static str)> {
             "bt2020-pq",
             p010(&hdr_pq(), 0, bt2020(TransferFunction::Pq)),
             "BT.2020 PQ, 10 bit limited: bars at 203 nits above a wedge up to 4000 nits, tone mapped to SDR",
+        ),
+        (
+            "bt2020-pq-4000",
+            p010(
+                &hdr_pq(),
+                0,
+                pq(HdrMetadata {
+                    mastering_max: 40_000_000,
+                    mastering_min: 50,
+                    ..HdrMetadata::default()
+                }),
+            ),
+            "the same codes of a stream mastered on a display of 4000 nits",
+        ),
+        (
+            "bt2020-pq-400",
+            p010(
+                &hdr_pq(),
+                0,
+                pq(HdrMetadata {
+                    max_cll: 400,
+                    max_fall: 100,
+                    ..HdrMetadata::default()
+                }),
+            ),
+            "the same codes of a stream that names no display, but a brightest pixel of 400 nits",
         ),
         (
             "bt2020-hlg",
@@ -438,8 +574,14 @@ fn load_reference(name: &str) -> ((u32, u32), Vec<[u8; 3]>) {
 #[test]
 fn the_reference_pictures_are_what_the_cpu_reference_computes() {
     let bless = std::env::var("TAKT_GPU_BLESS").as_deref() == Ok("1");
-    for (name, picture, what) in reference_cases() {
-        let computed = reference(&picture.view(), picture.color);
+    for case in reference_cases() {
+        let computed = case_reference(&case);
+        let Case {
+            name,
+            picture,
+            what,
+            ..
+        } = case;
         if bless {
             std::fs::write(reference_file(name), ppm(picture.size, &computed, what)).unwrap();
             continue;
@@ -499,6 +641,36 @@ fn the_reference_pictures_hold_the_values_the_standards_give() {
         red[0] == 255 && red[1] == 0 && red[2] == 0,
         "PQ red: {red:?}"
     );
+    // The peak the stream states moves the knee. Mastered for 4000 nits it lies at 40 nits, so 10 nits stay
+    // where they are, and 1000 nits keep a difference to white; with a brightest pixel of 400 nits the knee is
+    // at 143 nits: 100 nits come through untouched, (100 / 203)^(1/2.4) = 0.74, 190 of 255, and 203 nits are
+    // brighter than from a peak of 1000.
+    let (_, bright) = load_reference("bt2020-pq-4000");
+    near(at(&bright, 4, 4), [73, 73, 73], 2, "PQ 10 nits of 4000");
+    near(at(&bright, 8, 4), [210; 3], 2, "PQ 203 nits of 4000");
+    near(at(&bright, 12, 4), [250; 3], 2, "PQ 1000 nits of 4000");
+    near(
+        at(&bright, 14, 4),
+        [255, 255, 255],
+        0,
+        "PQ 4000 nits of 4000",
+    );
+    let (_, dim) = load_reference("bt2020-pq-400");
+    near(at(&dim, 6, 4), [190, 190, 190], 2, "PQ 100 nits of 400");
+    near(at(&dim, 8, 4), [244; 3], 2, "PQ 203 nits of 400");
+    near(at(&dim, 12, 4), [255, 255, 255], 0, "PQ 1000 nits of 400");
+
+    // Where the chroma lies: yellow (columns 2 and 3) beside cyan. On the left luma column a sample is hit by the
+    // even pixel exactly, and the odd one is half way to the next; between the columns no pixel hits one.
+    let (_, left) = load_reference("chroma-left");
+    let (_, center) = load_reference("chroma-center");
+    near(at(&left, 2, 0), [191, 191, 0], 2, "yellow, on its sample");
+    assert_ne!(at(&left, 3, 0), at(&left, 2, 0), "half way to cyan");
+    assert!(
+        at(&center, 2, 0)[2] > 20,
+        "a quarter of the white beside it"
+    );
+
     // The wedge never falls, and grey stays grey.
     let (_, hlg) = load_reference("bt2020-hlg");
     for (name, picture) in [("pq", &pq), ("hlg", &hlg)] {
@@ -530,18 +702,19 @@ fn gpu_the_shader_draws_the_reference_pictures() {
     }
     let gpu = gpu();
     let sixteen_bit = gpu.info().sixteen_bit;
-    for (name, picture, _) in reference_cases() {
+    for Case {
+        name,
+        picture,
+        filter,
+        ..
+    } in reference_cases()
+    {
         if picture.format == PixelFormat::P010 && !sixteen_bit {
             println!("SKIP {name}: the adapter has no 16-bit normalised textures");
             continue;
         }
         let (_, want) = load_reference(name);
-        let got = render(
-            &gpu,
-            &picture.view(),
-            picture.color,
-            wgpu::FilterMode::Nearest,
-        );
+        let got = render(&gpu, &picture.view(), picture.color, filter);
         // 2 of 255 for the float path of the GPU against the rounding of the CPU reference; the HDR paths go
         // through three power functions and get one step more.
         let tolerance = if picture.color.description.is_hdr() {
@@ -586,6 +759,40 @@ fn gpu_padded_rows_and_three_planes_draw_the_same_picture() {
     let got = render(&gpu, &three.view(), pq, wgpu::FilterMode::Nearest);
     let want: Vec<[u8; 3]> = want.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
     assert_close("three planes", &got, &want, 1);
+}
+
+#[test]
+#[ignore = "SKIP: renders on a GPU adapter; TAKT_GPU_TESTS=1 cargo test -p takt-gpu gpu -- --ignored (CI: Windows with WARP)"]
+fn gpu_chroma_is_interpolated_where_its_samples_lie() {
+    use ChromaLocation as C;
+    if !gpu_wanted() {
+        return;
+    }
+    let gpu = gpu();
+    // Also of a picture whose last samples lie half outside of it.
+    for mut picture in [bars_bt709(0), odd_nv12()] {
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for chroma in [
+            C::Left,
+            C::Center,
+            C::TopLeft,
+            C::Top,
+            C::BottomLeft,
+            C::Bottom,
+        ] {
+            picture.color.chroma = chroma;
+            let want = interpolated_reference(&picture.view(), picture.color);
+            let got = render(
+                &gpu,
+                &picture.view(),
+                picture.color,
+                wgpu::FilterMode::Linear,
+            );
+            assert_close(&format!("{:?} {chroma:?}", picture.size), &got, &want, 2);
+            assert!(!seen.contains(&got), "{chroma:?} makes a difference");
+            seen.push(got);
+        }
+    }
 }
 
 /// A picture of odd size: five by three pixels of NV12, every chroma pair

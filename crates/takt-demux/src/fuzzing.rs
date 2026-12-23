@@ -357,7 +357,13 @@ pub fn sample_table() -> MediaInfo {
         color_primaries: 1,
         color_transfer: 1,
         color_matrix: 1,
-        chroma_location: 1,
+        chroma_location: 3,
+        hdr: takt_core::HdrMetadata {
+            mastering_max: 10_000_000,
+            mastering_min: 50,
+            max_cll: 900,
+            max_fall: 200,
+        },
         field_order: 1,
         delay: 0,
     });

@@ -409,6 +409,38 @@ mod with_ffmpeg {
         }
     }
 
+    /// What the bitstream says about its brightness and its chroma comes with every picture, also
+    /// when the container is silent; and what only the container says comes as well.
+    #[test]
+    fn a_picture_carries_the_brightness_and_the_chroma_position_of_its_stream() {
+        use takt_core::{ChromaLocation, HdrMetadata, MatrixCoefficients};
+        let first = |name: &str, change: &dyn Fn(&mut takt_demux::VideoParams)| {
+            let mut run = Run::open(name, &options());
+            let mut stream = run.demuxer.info().streams[0].clone();
+            change(stream.video.as_mut().unwrap());
+            run.decoder = Decoder::open(&stream, &options()).unwrap();
+            run.next().unwrap().frame.get().meta().detail
+        };
+        let stated = HdrMetadata {
+            mastering_max: 40_000_000,
+            mastering_min: 50,
+            max_cll: 2000,
+            max_fall: 400,
+        };
+        let from_bitstream = first("hdr10-metadata.mkv", &|video| {
+            video.hdr = HdrMetadata::default();
+            video.chroma_location = 0;
+        });
+        assert_eq!(from_bitstream.hdr, stated);
+        assert_eq!(from_bitstream.chroma, ChromaLocation::TopLeft);
+        assert_eq!(from_bitstream.matrix, Some(MatrixCoefficients::Bt2020Ncl));
+
+        let from_container = first("colour-hdr10.mkv", &|video| video.hdr = stated);
+        assert_eq!(from_container.hdr, stated);
+        let silent = first("colour-hdr10.mkv", &|_| {});
+        assert_eq!(silent.hdr.peak_nits(), None);
+    }
+
     #[test]
     fn a_configuration_that_changes_in_the_file_reaches_the_decoder() {
         // Ten pictures of 160x90, then 25 of 128x72 whose parameter sets are nowhere but in the

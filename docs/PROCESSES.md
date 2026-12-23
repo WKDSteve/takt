@@ -48,7 +48,7 @@ needs, and throws the others away; the parent knows no way to receive them.
 |---|---|---|
 | `NEW_EXTRADATA` | passed on | The codec configuration changes in the middle of the file (an MP4 track with several sample descriptions). `takt-decode` hands it to the decoder; without it the rest of such a file does not decode. |
 | `SKIP_SAMPLES` | passed on | Samples to throw away after decoding: the delay of the encoder at the start, the padding at the end. The sound of the own pipeline needs it (`takt/eigene-pipeline-ton`). Its two "reason" bytes stay behind: nothing would read them. |
-| `DYNAMIC_HDR10_PLUS` and other metadata of the picture | dropped | No tone mapping of Takt uses metadata that changes with the picture. The static values (`takt/takt-gpu-hdr-metadaten-und-chroma-lage`: mastering display, MaxCLL) are no side data of a packet in the containers Takt opens: they belong to the stream, or stand in the bitstream. |
+| `DYNAMIC_HDR10_PLUS` and other metadata of the picture | dropped | No tone mapping of Takt uses metadata that changes with the picture. The static values (mastering display, MaxCLL, MaxFALL) are no side data of a packet in the containers Takt opens: they belong to the stream and travel with its parameters, or stand in the bitstream, and `takt-decode-helper` reads them from every picture. |
 | `MATROSKA_BLOCKADDITIONAL` | dropped | Mostly the alpha plane of VP9; the decoder takes no picture with alpha. |
 | `PALETTE`, `PARAM_CHANGE`, `ENCRYPTION_INFO`, `WEBVTT_*` and the rest | dropped | For codecs Takt does not decode, for encrypted files it does not play, or for text it does not show yet. |
 

@@ -117,8 +117,8 @@ Die Zahlen und ihre Herleitung stehen in `src/colour.rs`, das zugleich die CPU-R
 
 1. **Y'CbCr nach R'G'B'** mit einer affinen Matrix. Sie enthält die Skalierung der Samples (8 bit, 10 bit in den
    oberen oder den unteren Bits eines Worts), den Wertebereich (limited oder full) und die Koeffizienten
-   (`MatrixCoefficients`: BT.709, BT.601, BT.2020 nicht-konstante Luminanz). `takt_core::FrameMeta` trägt keine
-   Matrix; ohne Angabe gilt die zu den Primärwerten passende, ein Decoder kann sie in `FrameColor` selbst nennen.
+   (`MatrixCoefficients`: BT.709, BT.601, BT.2020 nicht-konstante Luminanz). Welche gilt, sagt der Strom
+   (`FrameMeta::detail`); ohne Angabe die zu den Primärwerten passende.
 2. **Auf Primärwerte und Bereich des Ziels**, das ist BT.709 SDR:
 
    | Quelle | Was passiert |
@@ -131,8 +131,10 @@ Die Zahlen und ihre Herleitung stehen in `src/colour.rs`, das zugleich die CPU-R
 3. Ein Ziel, dessen Format selbst nach sRGB kodiert, bekommt das Ergebnis mit der sRGB-Kurve linearisiert. Der
    kleine Unterschied zwischen dieser Kurve und Gamma 2,4 gehört zum Farbmanagement des Bildschirms, das noch fehlt.
 
-Chroma wird an denselben Koordinaten abgetastet wie Luma (mittig); die Lage der Chroma-Samples (links, wie bei den
-meisten Videos) ist nicht berücksichtigt.
+Chroma eines 4:2:0-Bilds wird dort interpoliert, wo seine Samples liegen (`ChromaLocation`, H.273 nennt sechs Lagen;
+`chroma_shift`): links auf halber Höhe, wenn der Strom nichts sagt (die übliche Lage von H.264, HEVC und AV1), oben links
+bei UHD-Material, mittig bei JPEG-artigem. Ein Renderer mit dem Filter `Nearest` nimmt das Sample seines Blocks und
+verschiebt nichts.
 
 ## Tonemapping
 
@@ -140,9 +142,12 @@ HDR nach SDR ist die EETF aus Report ITU-R BT.2390 (Abschnitt 5.4.1, der Hermite
 die größte der drei Komponenten; die anderen beiden werden mitskaliert. Damit endet keine Komponente über dem
 Zielweiß, und der Farbton bleibt.
 
-- **Spitze der Quelle** (`ToneMap::source_peak_nits`): 1000 nits, solange der Strom nichts anderes sagt. Die
-  HDR10-Metadaten (MaxCLL, Mastering Display) trägt `FrameMeta` noch nicht; wer sie kennt, setzt den Wert je Lage
-  (`LayerSlot::set_tone_map`).
+- **Spitze der Quelle**: was ein PQ-Strom über sich sagt (`HdrMetadata::peak_nits`), die Spitze des
+  Mastering-Displays, ohne sie MaxCLL. Das Display geht vor, obwohl MaxCLL näher am Bild wäre: der Wert fehlt oft oder
+  stimmt nicht, und ein zu kleiner schneidet Lichter ab; libplacebo (mpv) hält es ebenso. Sagt der Strom nichts, gilt
+  `ToneMap::source_peak_nits` (1000 nits, je Lage mit `LayerSlot::set_tone_map`), und bei HLG immer: dessen Spitze
+  gehört zur OOTF, mit der Schritt 2 rechnet. Die Angaben kommen aus dem Container oder dem Bitstrom, der Bitstrom
+  geht vor; Werte über 10 000 nits werden darauf begrenzt.
 - **Weiß des Ziels** (`target_peak_nits`): 203 nits, das HDR-Referenzweiß aus Report ITU-R BT.2408.
 
 Was unter dem Knie der Kurve liegt (etwa 88 nits bei 1000 auf 203), bleibt, wie es ist; darüber wird gestaucht.
@@ -177,7 +182,8 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 |---|---|---|
 | Farbrechnung gegen die Normen (Matrizen, PQ, HLG, BT.2390, Gamut BT.2020 nach BT.709) | `src/colour.rs` | überall, `cargo test -p takt-gpu` |
 | Referenzbilder gegen die CPU-Referenz, und Punkte darin, die aus den Normen folgen | `tests/gpu.rs`, `tests/data/reference-*.ppm` | überall |
-| Shader gegen die Referenzbilder (BT.709, BT.601, BT.2020 PQ und HLG nach SDR) | `tests/gpu.rs`, `gpu_*` | auf einem Adapter |
+| Shader gegen die Referenzbilder (BT.709, BT.601, BT.2020 PQ und HLG nach SDR, PQ mit der Spitze des Stroms, Chroma links, oben links und mittig) | `tests/gpu.rs`, `gpu_*` | auf einem Adapter |
+| Eine HDR10-Datei durch die ganze eigene Pipeline gegen das Bild, das mpv daraus macht | `apps/takt-player/src/compare.rs`, `an_hdr10_file_*` | Windows, auf einem Adapter, mit libmpv und FFmpeg |
 | Gepolsterte Zeilen, zwei und drei Ebenen, `rgb0` deckend | `tests/gpu.rs`, `gpu_*` | auf einem Adapter |
 | Vier Lagen gegen eine von Hand gerechnete Mischung | `tests/gpu.rs`, `gpu_four_layers_*` | auf einem Adapter |
 | Import einer fremden Textur gegen den Upload ihrer Ebenen: gleiche Prüfsumme, NV12 und P010 | `tests/gpu.rs`, `import::gpu_*` | Windows, auf einem Adapter |
@@ -235,8 +241,8 @@ Maschine ruhig ist (CPU-Last zehn Sekunden lang höchstens 10 %).
 - Import unter Linux (Vulkan, DMA-BUF) und macOS (IOSurface, Metal): `takt/spike-zero-copy-linux-vulkan-import`.
   Dort liefert ein Decoder bis dahin Frames im Systemspeicher.
 - Der Hardware-Decoder selbst (`takt/hardware-decode-vulkan-video-d3d`) und D3D12VA ohne Kopie.
-- HDR-Ausgabe (ein Ziel, das selbst HDR ist), HDR-Metadaten je Strom, Farbmanagement des Bildschirms (ICC),
-  Chroma-Lage, Skalierer besser als bilinear.
+- HDR-Ausgabe (ein Ziel, das selbst HDR ist), Metadaten, die mit dem Bild wechseln (HDR10+, Dolby Vision),
+  Farbmanagement des Bildschirms (ICC), Skalierer besser als bilinear.
 - Ob `takt-gpu` eine eigenständige Bibliothek wird, ist offen (`takt/entscheidung-takt-gpu-als-bibliothek`, fällig
   am Ende von Phase 2, [reviews/phase-2.md](reviews/phase-2.md)). Vorbereitet ist: das Crate hängt nur an
   `takt-core`, `wgpu` und unter Windows `windows`, an nichts aus `apps/`, und reicht sein `wgpu` als

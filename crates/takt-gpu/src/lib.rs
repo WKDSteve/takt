@@ -42,7 +42,7 @@ mod layer;
 mod layout;
 pub mod readback;
 
-pub use colour::{Conversion, FrameColor, MatrixCoefficients, ToneMap};
+pub use colour::{Conversion, FrameColor, MatrixCoefficients, ToneMap, chroma_shift};
 pub use compositor::Compositor;
 pub use device::{
     DeviceInfo, Gpu, GpuOptions, OpenError, WANTED_FEATURES, preferred_backends, wanted_features,

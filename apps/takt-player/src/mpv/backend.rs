@@ -383,6 +383,7 @@ fn frame_meta(size: (u32, u32)) -> FrameMeta {
         primaries: ColorPrimaries::Bt709,
         transfer: TransferFunction::Bt709,
         range: ColorRange::Full,
+        detail: takt_core::ColorDetail::default(),
         pts: Timestamp::new(0, Rational::MICROS),
     }
 }

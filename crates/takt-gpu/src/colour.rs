@@ -23,7 +23,12 @@
 //! 3. **Tone mapping** ([`ToneMap`]) is the EETF of Report ITU-R BT.2390
 //!    (section 5.4.1, the Hermite spline in PQ space) on the largest of the
 //!    three components, the other two scaled with it: no component ends above
-//!    the peak of the target, and the hue stays.
+//!    the peak of the target, and the hue stays. The peak of the source is
+//!    what a PQ stream says about itself ([`HdrMetadata::peak_nits`]), else
+//!    the one of [`ToneMap`].
+//!
+//! Before all of that the chroma of a 4:2:0 picture is interpolated where the
+//! stream says its samples lie ([`chroma_shift`]).
 //!
 //! The result is gamma-encoded R'G'B' for an SDR display. A target whose
 //! format encodes to sRGB itself gets it linearised with the sRGB curve; the
@@ -44,69 +49,93 @@
 //! with Kr = 0.2126 and Kb = 0.0722: 1.5748 = 2 (1 - Kr), 1.8556 = 2 (1 - Kb),
 //! 0.1873 = 2 Kb (1 - Kb) / Kg and 0.4681 = 2 Kr (1 - Kr) / Kg, Kg = 0.7152.
 
-use takt_core::{ColorDescription, ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
+use takt_core::{
+    ChromaLocation, ColorDescription, ColorDetail, ColorPrimaries, ColorRange, FrameMeta,
+    HdrMetadata, PixelFormat, TransferFunction,
+};
 
-/// The coefficients that turn Y'CbCr into R'G'B' (H.273 `MatrixCoefficients`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum MatrixCoefficients {
-    /// BT.709: Kr 0.2126, Kb 0.0722.
-    Bt709,
-    /// BT.601 (both line systems): Kr 0.299, Kb 0.114.
-    Bt601,
-    /// BT.2020, non-constant luminance: Kr 0.2627, Kb 0.0593.
-    Bt2020Ncl,
-}
+pub use takt_core::MatrixCoefficients;
 
-impl MatrixCoefficients {
-    /// The matrix a file with these primaries almost always uses; what a
-    /// source falls back to when it does not name its matrix.
-    #[must_use]
-    pub const fn for_primaries(primaries: ColorPrimaries) -> Self {
-        match primaries {
-            ColorPrimaries::Bt601Ntsc | ColorPrimaries::Bt601Pal => Self::Bt601,
-            ColorPrimaries::Bt2020 => Self::Bt2020Ncl,
-            _ => Self::Bt709,
-        }
-    }
-
-    /// (Kr, Kb).
-    const fn kr_kb(self) -> (f64, f64) {
-        match self {
-            Self::Bt709 => (0.2126, 0.0722),
-            Self::Bt601 => (0.299, 0.114),
-            Self::Bt2020Ncl => (0.2627, 0.0593),
-        }
+/// (Kr, Kb) of a matrix.
+const fn kr_kb(matrix: MatrixCoefficients) -> (f64, f64) {
+    match matrix {
+        MatrixCoefficients::Bt601 => (0.299, 0.114),
+        MatrixCoefficients::Bt2020Ncl => (0.2627, 0.0593),
+        // BT.709, and a matrix `takt-core` learns before this crate does.
+        _ => (0.2126, 0.0722),
     }
 }
 
 /// How the samples of a frame are to be read as colour: what
-/// [`ColorDescription`] says, and the matrix, which it does not carry.
+/// [`ColorDescription`] says, and what it does not carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameColor {
     /// Primaries, transfer function and range.
     pub description: ColorDescription,
     /// The Y'CbCr matrix; unused for an RGB frame.
     pub matrix: MatrixCoefficients,
+    /// Where the chroma samples lie; unused without subsampling.
+    pub chroma: ChromaLocation,
+    /// What the stream says about its brightness; used for PQ.
+    pub hdr: HdrMetadata,
+}
+
+impl FrameColor {
+    /// The colour of a stream that says `description` and `detail`. A matrix
+    /// it does not name is the one that goes with its primaries
+    /// ([`MatrixCoefficients::for_primaries`]).
+    #[must_use]
+    pub fn new(description: ColorDescription, detail: ColorDetail) -> Self {
+        Self {
+            description,
+            matrix: detail
+                .matrix
+                .unwrap_or(MatrixCoefficients::for_primaries(description.primaries)),
+            chroma: detail.chroma,
+            hdr: detail.hdr,
+        }
+    }
 }
 
 impl From<ColorDescription> for FrameColor {
-    /// With the matrix that goes with the primaries
-    /// ([`MatrixCoefficients::for_primaries`]).
+    /// Of a stream that says nothing more.
     fn from(description: ColorDescription) -> Self {
-        Self {
-            description,
-            matrix: MatrixCoefficients::for_primaries(description.primaries),
-        }
+        Self::new(description, ColorDetail::default())
+    }
+}
+
+impl From<&FrameMeta> for FrameColor {
+    fn from(meta: &FrameMeta) -> Self {
+        Self::new(meta.color(), meta.detail)
+    }
+}
+
+/// How far the chroma of a 4:2:0 picture is read beside its centred position,
+/// in chroma texels (x to the right, y down).
+///
+/// A texture is sampled as if each chroma texel sat in the middle of its four
+/// luma pixels ([`ChromaLocation::Center`]). A texel that sits on the left
+/// luma column is half a luma pixel further to the left, a quarter of a
+/// chroma texel, so the same place of the picture lies that much further to
+/// the right in the texture.
+#[must_use]
+pub const fn chroma_shift(location: ChromaLocation) -> [f32; 2] {
+    match location {
+        ChromaLocation::Center => [0.0, 0.0],
+        ChromaLocation::Left => [0.25, 0.0],
+        ChromaLocation::TopLeft => [0.25, 0.25],
+        ChromaLocation::Top => [0.0, 0.25],
+        ChromaLocation::BottomLeft => [0.25, -0.25],
+        ChromaLocation::Bottom => [0.0, -0.25],
     }
 }
 
 /// The peaks tone mapping works between, in nits (cd/m²).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToneMap {
-    /// The brightest the source means. Without metadata of the stream this
-    /// is 1000 nits: the peak most HDR10 is mastered for, and the nominal
-    /// peak of HLG.
+    /// The brightest the source means, for a source that does not say it
+    /// itself ([`HdrMetadata::peak_nits`]). 1000 nits by default: the peak
+    /// most HDR10 is mastered for, and the nominal peak of HLG.
     pub source_peak_nits: f32,
     /// The white of the SDR target, 203 nits (the HDR reference white of
     /// Report ITU-R BT.2408).
@@ -288,12 +317,24 @@ pub fn tone_map(nits: [f32; 3], tone: ToneMap) -> [f32; 3] {
     nits.map(|c| c * scale)
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "whole nits, at most 10 000: exact in an f32"
+)]
+fn nits(peak: u32) -> f32 {
+    peak as f32
+}
+
 fn dot3(row: [f32; 4], v: [f32; 3]) -> f32 {
     row[0] * v[0] + row[1] * v[1] + row[2] * v[2]
 }
 
 impl Conversion {
     /// The conversion of frames of `format` whose samples mean `color`.
+    ///
+    /// A PQ stream that states its peak is tone mapped from that peak, not
+    /// from the one of `tone`. HLG is relative: whatever the stream says, it
+    /// is shown as on a display of its nominal peak.
     ///
     /// `None` for a format no layer takes ([`Samples::of`]).
     #[must_use]
@@ -318,6 +359,12 @@ impl Conversion {
             _ if same_gamut => Transfer::AsItIs,
             _ => Transfer::Sdr,
         };
+        let mut tone = tone;
+        if transfer == Transfer::Pq
+            && let Some(peak) = color.hdr.peak_nits()
+        {
+            tone.source_peak_nits = nits(peak);
+        }
         Some(Self {
             ycc,
             gamut: gamut_rows(primaries),
@@ -402,7 +449,7 @@ fn ycc_rows(format: PixelFormat, range: ColorRange, matrix: MatrixCoefficients) 
             (0.0, top, 128.0 * step, top)
         }
     };
-    let (kr, kb) = matrix.kr_kb();
+    let (kr, kb) = kr_kb(matrix);
     let kg = 1.0 - kr - kb;
     // R'G'B' from Y (0..1) and Cb, Cr (-0.5..0.5).
     let from_ycc = [
@@ -699,8 +746,8 @@ mod tests {
         let sd = Conversion::new(
             PixelFormat::Nv12,
             FrameColor {
-                description: ColorDescription::default(),
                 matrix: M::Bt601,
+                ..ColorDescription::default().into()
             },
             ToneMap::default(),
         )
@@ -811,6 +858,73 @@ mod tests {
         };
         assert_eq!(tone_map([50.0, 300.0, 0.0], sdr), [50.0, 203.0, 0.0]);
         assert_eq!(tone_map([0.0; 3], tone), [0.0; 3]);
+    }
+
+    #[test]
+    fn a_pq_stream_is_mapped_from_the_peak_it_states() {
+        let hdr = |max_cll, mastering_max| HdrMetadata {
+            max_cll,
+            mastering_max,
+            ..HdrMetadata::default()
+        };
+        let peak = |transfer, hdr| {
+            let color = FrameColor {
+                hdr,
+                ..color(ColorPrimaries::Bt2020, transfer, ColorRange::Limited)
+            };
+            Conversion::new(PixelFormat::P010, color, ToneMap::default())
+                .unwrap()
+                .tone
+        };
+        let pq = TransferFunction::Pq;
+        assert_eq!(peak(pq, hdr(0, 0)), ToneMap::default());
+        assert_eq!(peak(pq, hdr(0, 40_000_000)).source_peak_nits, 4000.0);
+        assert_eq!(peak(pq, hdr(400, 0)).source_peak_nits, 400.0);
+        assert_eq!(peak(pq, hdr(400, 40_000_000)).source_peak_nits, 4000.0);
+        assert_eq!(peak(pq, hdr(400, 0)).target_peak_nits, 203.0);
+        // A stream that is no brighter than the target is not mapped at all.
+        let dark = peak(pq, hdr(100, 0));
+        assert_eq!(tone_map([80.0, 40.0, 0.0], dark), [80.0, 40.0, 0.0]);
+        // HLG is relative to its display, whatever somebody wrote into the file.
+        let hlg = peak(TransferFunction::Hlg, hdr(400, 40_000_000));
+        assert_eq!(hlg, ToneMap::default());
+    }
+
+    #[test]
+    fn a_frame_brings_its_matrix_its_chroma_and_its_light() {
+        let hdr = HdrMetadata {
+            max_cll: 900,
+            ..HdrMetadata::default()
+        };
+        let meta = FrameMeta {
+            width: 2,
+            height: 2,
+            format: PixelFormat::P010,
+            primaries: ColorPrimaries::Bt2020,
+            transfer: TransferFunction::Pq,
+            range: ColorRange::Limited,
+            detail: ColorDetail {
+                matrix: Some(MatrixCoefficients::Bt709),
+                chroma: ChromaLocation::TopLeft,
+                hdr,
+            },
+            pts: takt_core::Timestamp::from_millis(0),
+        };
+        let color = FrameColor::from(&meta);
+        assert_eq!(
+            color.matrix,
+            MatrixCoefficients::Bt709,
+            "the stream names it"
+        );
+        assert_eq!(color.chroma, ChromaLocation::TopLeft);
+        assert_eq!(color.hdr, hdr);
+        // One that names none gets the one of its primaries.
+        let silent = FrameMeta {
+            detail: ColorDetail::default(),
+            ..meta
+        };
+        let color = FrameColor::from(&silent);
+        assert_eq!(color.matrix, MatrixCoefficients::Bt2020Ncl);
     }
 
     #[test]

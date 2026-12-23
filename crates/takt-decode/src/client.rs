@@ -260,6 +260,7 @@ impl Decoder {
             code(video.color_transfer, 2),
             code(video.color_matrix, 2),
         );
+        intake.container_detail(code(video.chroma_location, 0), video.hdr);
         Ok(Self {
             helper,
             ring,

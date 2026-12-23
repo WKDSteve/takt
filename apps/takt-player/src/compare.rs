@@ -413,3 +413,133 @@ fn a_picture_one_frame_off_or_of_the_wrong_matrix_fails_the_threshold() {
     assert!(psnr(&right, &swapped) < least - 10.0);
     assert!((psnr(&right, &right) - 99.0).abs() < f64::EPSILON);
 }
+
+/// The least the grey wedge and the bars at 1000 nits of the HDR10 clip must have against the picture
+/// of mpv, in dB. Measured on 2026-12-23 on WARP (an RTX 4070 SUPER differs by 0.3): 39.6 and 41.5. What
+/// is left of the wedge is the black level: mpv maps for a display of contrast 1000:1 and comes out up
+/// to four steps darker there. With a peak of 1000 nits, which is what a stream without metadata gets,
+/// the wedge has 29.2 dB; with the chroma on the left instead of where the stream says, the bars have
+/// 34.6 dB. The threshold lies between right and wrong.
+///
+/// The bars at 203 nits are only reported (24.9 dB): white agrees, but saturated colours come out up to
+/// 38 steps brighter in mpv. It applies the curve to the intensity of a colour, `takt-gpu` to its largest
+/// component (docs/GPU.md), and that is no question of the metadata.
+const MIN_PSNR_DB_HDR: f64 = 38.0;
+
+/// `frame` drawn by the layer the video surface is drawn with, at its own size: R'G'B' bytes.
+fn drawn(frame: takt_core::PooledFrame, change: impl FnOnce(&mut VideoFrame)) -> Vec<u8> {
+    use takt_gpu::{Gpu, GpuFrame, GpuOptions, LayerRenderer, readback, wgpu};
+    const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+    let mut frame = frame;
+    change(frame.get_mut());
+    let gpu = pollster::block_on(Gpu::open(GpuOptions {
+        fallback_adapter: std::env::var("TAKT_GPU_ADAPTER").as_deref() == Ok("fallback"),
+        ..Default::default()
+    }))
+    .expect("a GPU adapter");
+    let frame = Arc::new(GpuFrame::from_frame(frame).unwrap());
+    let mut slot =
+        LayerRenderer::new(&gpu.device, TARGET, wgpu::FilterMode::Linear).slot(&gpu.device);
+    slot.show(&gpu.device, &gpu.queue, &frame).unwrap();
+    let target = readback::target(&gpu.device, TARGET, frame.size());
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hdr10 against mpv"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        slot.draw(&mut pass);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    let rgba = readback::read(&gpu.device, &gpu.queue, &target).unwrap();
+    let (pixels, _) = rgba.as_chunks::<4>();
+    pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// A binary PPM (P6) of 8-bit samples with the header `scripts/mpv-reference.py` writes: its size
+/// and its bytes.
+fn read_ppm(name: &str) -> ((u32, u32), Vec<u8>) {
+    let bytes = std::fs::read(clip(name)).unwrap();
+    let mut lines = bytes.splitn(4, |b| *b == b'\n');
+    assert_eq!(lines.next(), Some(&b"P6"[..]));
+    let size = std::str::from_utf8(lines.next().unwrap()).unwrap();
+    let (w, h) = size.split_once(' ').unwrap();
+    assert_eq!(lines.next(), Some(&b"255"[..]));
+    let pixels = lines.next().unwrap().to_vec();
+    ((w.parse().unwrap(), h.parse().unwrap()), pixels)
+}
+
+/// An HDR10 file through the whole own pipeline (container, decoder, tone mapping on the GPU)
+/// against the picture mpv makes of it with the same curve (`--tone-mapping=bt.2390`, made with
+/// `scripts/mpv-reference.py` and kept in the repository). `TAKT_COMPARE_OUT` names a file the own
+/// picture is written to, as a PPM.
+#[test]
+#[ignore = "SKIP: renders on a GPU adapter; TAKT_GPU_TESTS=1 cargo test -p takt-demux -p takt-decode -p takt-player hdr10_file -- --ignored (CI: Windows with WARP)"]
+fn an_hdr10_file_comes_out_as_mpv_shows_it() {
+    if std::env::var("TAKT_GPU_TESTS").as_deref() != Ok("1") {
+        println!("SKIP hdr10 against mpv: set TAKT_GPU_TESTS=1 to render on a GPU adapter");
+        return;
+    }
+    let first = || {
+        let mut backend = SoftwareBackend::new(BackendOptions::in_dir(&helpers()));
+        backend.open(&clip("hdr10-metadata.mkv")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "the own pipeline hangs");
+            if let Some(frame) = backend.next_frame(&Late).unwrap() {
+                break frame;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    };
+    let ((width, height), mpv) = read_ppm("hdr10-metadata-mpv.ppm");
+    let frame = first();
+    let meta = *frame.get().meta();
+    assert_eq!((meta.width, meta.height), (width, height));
+    assert_eq!(meta.detail.hdr.peak_nits(), Some(4000));
+    assert_eq!(meta.detail.chroma, takt_core::ChromaLocation::TopLeft);
+
+    let own = drawn(frame, |_| {});
+    if let Some(file) = std::env::var_os("TAKT_COMPARE_OUT") {
+        let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+        out.extend_from_slice(&own);
+        std::fs::write(file, out).unwrap();
+    }
+    // The same picture without its metadata, and with its chroma read where most streams have it.
+    let changed = |change: fn(&mut takt_core::ColorDetail)| {
+        drawn(first(), |frame| {
+            let mut detail = frame.meta().detail;
+            change(&mut detail);
+            frame.set_color_detail(detail);
+        })
+    };
+    let silent = changed(|detail| detail.hdr = takt_core::HdrMetadata::default());
+    let elsewhere = changed(|detail| detail.chroma = takt_core::ChromaLocation::Left);
+    // The clip has three bands: bars at 203 nits, bars at 1000 nits, a grey wedge.
+    let band = |picture: &[u8], at: usize| {
+        let third = picture.len() / 3;
+        psnr(&picture[at * third..][..third], &mpv[at * third..][..third])
+    };
+    let [dim, bright, grey] = [0, 1, 2].map(|at| band(&own, at));
+    let (no_peak, wrong_chroma) = (band(&silent, 2), band(&elsewhere, 1));
+    println!(
+        "hdr10 against mpv: grey wedge {grey:.1} dB (without the peak of the stream {no_peak:.1}), bars at 1000 nits \
+         {bright:.1} dB (with the chroma on the left {wrong_chroma:.1}), bars at 203 nits {dim:.1} dB"
+    );
+    assert!(grey >= MIN_PSNR_DB_HDR && bright >= MIN_PSNR_DB_HDR);
+    assert!(no_peak < MIN_PSNR_DB_HDR, "{no_peak:.1} dB");
+    assert!(wrong_chroma < MIN_PSNR_DB_HDR, "{wrong_chroma:.1} dB");
+}

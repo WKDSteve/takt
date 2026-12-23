@@ -185,6 +185,132 @@ impl ColorDescription {
     }
 }
 
+/// Die Koeffizienten, mit denen Y'CbCr zu R'G'B' wird (H.273
+/// `MatrixCoefficients`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MatrixCoefficients {
+    /// BT.709: Kr 0,2126, Kb 0,0722.
+    Bt709,
+    /// BT.601, beide Zeilensysteme: Kr 0,299, Kb 0,114.
+    Bt601,
+    /// BT.2020 mit nicht konstanter Leuchtdichte: Kr 0,2627, Kb 0,0593.
+    Bt2020Ncl,
+}
+
+impl MatrixCoefficients {
+    /// Die Matrix, die eine Datei mit diesen Primaerwerten fast immer nutzt:
+    /// der Rueckfall fuer eine Quelle, die ihre Matrix nicht nennt.
+    #[must_use]
+    pub const fn for_primaries(primaries: ColorPrimaries) -> Self {
+        match primaries {
+            ColorPrimaries::Bt601Ntsc | ColorPrimaries::Bt601Pal => Self::Bt601,
+            ColorPrimaries::Bt2020 => Self::Bt2020Ncl,
+            _ => Self::Bt709,
+        }
+    }
+
+    /// Die Matrix zu einem Codepunkt aus H.273, `None` fuer "nicht
+    /// angegeben" (2) und fuer jede, die Takt nicht rechnet.
+    #[must_use]
+    pub const fn from_code_point(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Bt709),
+            5 | 6 => Some(Self::Bt601),
+            9 => Some(Self::Bt2020Ncl),
+            _ => None,
+        }
+    }
+}
+
+/// Wo die Chroma-Werte eines 4:2:0-Bildes zwischen den Luma-Pixeln liegen
+/// (H.273 `ChromaLocType`).
+///
+/// Wer die Lage uebergeht, verschiebt die Farbe um einen halben Luma-Pixel
+/// gegen die Helligkeit: ein farbiger Saum an senkrechten Kanten.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChromaLocation {
+    /// Auf der linken Luma-Spalte, senkrecht zwischen zwei Zeilen: MPEG-2,
+    /// H.264, HEVC. Gilt auch, wo die Datei nichts sagt.
+    #[default]
+    Left,
+    /// In der Mitte der vier Luma-Pixel: JPEG, MPEG-1.
+    Center,
+    /// Auf dem linken oberen Luma-Pixel: UHD und HDR nach BT.2020.
+    TopLeft,
+    /// Waagerecht zwischen zwei Spalten, auf der oberen Zeile.
+    Top,
+    /// Auf dem linken unteren Luma-Pixel.
+    BottomLeft,
+    /// Waagerecht zwischen zwei Spalten, auf der unteren Zeile.
+    Bottom,
+}
+
+/// Was ein HDR-Strom ueber seine Helligkeit sagt: das Display, auf dem er
+/// gemastert wurde (SMPTE ST 2086), und sein hellster Inhalt (CTA-861.3).
+///
+/// Ganze Zahlen in den Einheiten der Normen, damit der Vergleich zweier
+/// Bilder exakt bleibt. 0 heisst ueberall "nicht angegeben".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HdrMetadata {
+    /// Groesste Leuchtdichte des Mastering-Displays in 0,0001 cd/m².
+    pub mastering_max: u32,
+    /// Kleinste Leuchtdichte des Mastering-Displays in 0,0001 cd/m².
+    pub mastering_min: u32,
+    /// `MaxCLL`: der hellste Pixel des Stroms in cd/m².
+    pub max_cll: u32,
+    /// `MaxFALL`: das hellste Bildmittel des Stroms in cd/m².
+    pub max_fall: u32,
+}
+
+impl HdrMetadata {
+    /// Leuchtdichte, die ein PQ-Signal von 1 meint, in cd/m²: heller kann
+    /// kein Strom sein.
+    pub const PEAK_LIMIT: u32 = 10_000;
+    /// Dieselbe Grenze in den Einheiten von
+    /// [`HdrMetadata::mastering_max`].
+    pub const MASTERING_LIMIT: u32 = Self::PEAK_LIMIT * 10_000;
+
+    /// Wie hell der Strom hoechstens wird, in cd/m²: die Spitze des
+    /// Mastering-Displays, ohne diese Angabe sein hellster Pixel. `None`,
+    /// wenn er keines von beiden nennt.
+    ///
+    /// Die Spitze des Displays geht vor, obwohl `MaxCLL` naeher am Bild
+    /// waere: der Wert fehlt oft oder stimmt nicht, und ein zu kleiner
+    /// schneidet Lichter ab. libplacebo (mpv) haelt es ebenso.
+    ///
+    /// Nie mehr als [`HdrMetadata::PEAK_LIMIT`]. Bruchteile eines cd/m²
+    /// fallen weg; eine Spitze unter 1 cd/m² ist keine Angabe.
+    #[must_use]
+    pub const fn peak_nits(&self) -> Option<u32> {
+        let mastering = self.mastering_max / 10_000;
+        let peak = if mastering > 0 {
+            mastering
+        } else {
+            self.max_cll
+        };
+        match peak {
+            0 => None,
+            Self::PEAK_LIMIT.. => Some(Self::PEAK_LIMIT),
+            peak => Some(peak),
+        }
+    }
+}
+
+/// Was ein Strom ueber sein Bild sagt und [`ColorDescription`] nicht traegt.
+///
+/// Der Default ist "nichts angegeben".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColorDetail {
+    /// Die Y'CbCr-Matrix; `None`, wenn der Strom keine (bekannte) nennt.
+    /// Dann gilt [`MatrixCoefficients::for_primaries`].
+    pub matrix: Option<MatrixCoefficients>,
+    /// Lage der Chroma-Werte; ohne Bedeutung ohne Unterabtastung.
+    pub chroma: ChromaLocation,
+    /// Helligkeitsangaben eines HDR-Stroms.
+    pub hdr: HdrMetadata,
+}
+
 /// Wertebereich der Komponenten.
 ///
 /// Die Verwechslung dieser beiden Faelle ist der Grund fuer ausgewaschene
@@ -269,9 +395,61 @@ mod tests {
     }
 
     #[test]
+    fn die_matrix_kommt_aus_dem_codepunkt_oder_aus_den_primaerwerten() {
+        use MatrixCoefficients as M;
+        let of = M::from_code_point;
+        assert_eq!(
+            [of(1), of(5), of(6), of(9)].map(Option::unwrap),
+            [M::Bt709, M::Bt601, M::Bt601, M::Bt2020Ncl]
+        );
+        // RGB, nicht angegeben, konstante Leuchtdichte, ICtCp, Unsinn.
+        assert!([0, 2, 10, 14, u32::MAX].iter().all(|&c| of(c).is_none()));
+        assert_eq!(M::for_primaries(ColorPrimaries::Bt2020), M::Bt2020Ncl);
+        assert_eq!(M::for_primaries(ColorPrimaries::Bt601Pal), M::Bt601);
+        assert_eq!(M::for_primaries(ColorPrimaries::Unknown), M::Bt709);
+    }
+
+    #[test]
+    fn die_spitze_ist_die_des_mastering_displays_sonst_der_hellste_pixel() {
+        let nothing = HdrMetadata::default();
+        assert_eq!(nothing.peak_nits(), None);
+        let mastering = HdrMetadata {
+            mastering_max: 40_000_000,
+            mastering_min: 50,
+            ..nothing
+        };
+        assert_eq!(mastering.peak_nits(), Some(4000));
+        let content = HdrMetadata {
+            max_cll: 650,
+            max_fall: 120,
+            ..nothing
+        };
+        assert_eq!(content.peak_nits(), Some(650));
+        let both = HdrMetadata {
+            max_cll: 650,
+            ..mastering
+        };
+        assert_eq!(both.peak_nits(), Some(4000));
+        // Mehr als PQ darstellen kann, und weniger als ein cd/m².
+        let bright = HdrMetadata {
+            max_cll: 65_535,
+            ..nothing
+        };
+        assert_eq!(bright.peak_nits(), Some(10_000));
+        let dark = HdrMetadata {
+            mastering_max: 9_999,
+            ..nothing
+        };
+        assert_eq!(dark.peak_nits(), None);
+    }
+
+    #[test]
     fn standardwerte_sind_der_sdr_alltagsfall() {
         assert_eq!(ColorPrimaries::default(), ColorPrimaries::Bt709);
         assert_eq!(TransferFunction::default(), TransferFunction::Bt709);
         assert_eq!(ColorRange::default(), ColorRange::Limited);
+        let detail = ColorDetail::default();
+        assert_eq!((detail.matrix, detail.chroma), (None, ChromaLocation::Left));
+        assert_eq!(detail.hdr.peak_nits(), None);
     }
 }

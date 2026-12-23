@@ -6,6 +6,15 @@
 #include <libavcodec/codec_par.h>
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
+#include <libavutil/mastering_display_metadata.h>
+
+// src/hdr.rs reads these out of the bytes of the side data and has no struct to assert them with: a header that says
+// something else ends the build of this file.
+_Static_assert(offsetof(AVMasteringDisplayMetadata, min_luminance) == 64, "MIN_LUMINANCE in src/hdr.rs");
+_Static_assert(offsetof(AVMasteringDisplayMetadata, max_luminance) == 72, "MAX_LUMINANCE in src/hdr.rs");
+_Static_assert(offsetof(AVMasteringDisplayMetadata, has_luminance) == 84, "HAS_LUMINANCE in src/hdr.rs");
+_Static_assert(offsetof(AVContentLightMetadata, MaxCLL) == 0 && offsetof(AVContentLightMetadata, MaxFALL) == 4,
+               "the content light level in src/hdr.rs");
 
 #define O(type, field) printf("%-20s %-22s %zu\n", #type, #field, offsetof(type, field))
 
@@ -35,6 +44,8 @@ int main(void) {
     O(AVCodecParameters, codec_tag);
     O(AVCodecParameters, extradata);
     O(AVCodecParameters, extradata_size);
+    O(AVCodecParameters, coded_side_data);
+    O(AVCodecParameters, nb_coded_side_data);
     O(AVCodecParameters, format);
     O(AVCodecParameters, bit_rate);
     O(AVCodecParameters, bits_per_coded_sample);
@@ -74,6 +85,8 @@ int main(void) {
     O(AVPacketSideData, data);
     O(AVPacketSideData, size);
     O(AVPacketSideData, type);
+    printf("AV_PKT_DATA_MASTERING_DISPLAY_METADATA %d AV_PKT_DATA_CONTENT_LIGHT_LEVEL %d\n",
+           AV_PKT_DATA_MASTERING_DISPLAY_METADATA, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
     printf("sizeof(AVPacketSideData) %zu AV_PKT_DATA_NEW_EXTRADATA %d AV_PKT_DATA_SKIP_SAMPLES %d\n",
            sizeof(AVPacketSideData), AV_PKT_DATA_NEW_EXTRADATA, AV_PKT_DATA_SKIP_SAMPLES);
     printf("AVMEDIA video %d audio %d data %d subtitle %d attachment %d\n", AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO,

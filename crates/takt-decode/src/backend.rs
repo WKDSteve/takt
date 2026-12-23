@@ -520,6 +520,11 @@ fn expected_meta(
         primaries: color.primaries,
         transfer: color.transfer,
         range: color.range,
+        detail: takt_core::ColorDetail {
+            matrix: takt_core::MatrixCoefficients::from_code_point(video.color_matrix),
+            chroma: takt_demux::hdr::chroma_location_of(video.chroma_location),
+            hdr: video.hdr,
+        },
         pts: Timestamp::zero(stream.time_base),
     };
     Some((meta, color))

@@ -19,6 +19,8 @@ int main(void) {
     O(AVFrame, height);
     O(AVFrame, format);
     O(AVFrame, pts);
+    O(AVFrame, side_data);
+    O(AVFrame, nb_side_data);
     O(AVFrame, flags);
     O(AVFrame, color_range);
     O(AVFrame, color_primaries);
@@ -26,6 +28,9 @@ int main(void) {
     O(AVFrame, colorspace);
     O(AVFrame, chroma_location);
     O(AVFrame, best_effort_timestamp);
+    O(AVFrameSideData, type);
+    O(AVFrameSideData, data);
+    O(AVFrameSideData, size);
     O(AVCodecParameters, codec_type);
     O(AVCodecParameters, codec_id);
     O(AVCodecParameters, codec_tag);
@@ -57,5 +62,7 @@ int main(void) {
     printf("AV_INPUT_BUFFER_PADDING_SIZE %d AV_NUM_DATA_POINTERS %d AV_CODEC_FLAG_OUTPUT_CORRUPT %d AV_OPT_SEARCH_CHILDREN %d\n",
            AV_INPUT_BUFFER_PADDING_SIZE, AV_NUM_DATA_POINTERS, AV_CODEC_FLAG_OUTPUT_CORRUPT, AV_OPT_SEARCH_CHILDREN);
     printf("AV_PKT_DATA_NEW_EXTRADATA %d\n", AV_PKT_DATA_NEW_EXTRADATA);
+    printf("AV_FRAME_DATA_MASTERING_DISPLAY_METADATA %d AV_FRAME_DATA_CONTENT_LIGHT_LEVEL %d\n",
+           AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
     return 0;
 }

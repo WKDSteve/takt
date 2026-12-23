@@ -300,6 +300,7 @@ fn upload_feed(kind: Kind, size: (u32, u32)) -> Feed {
                 primaries: color.primaries,
                 transfer: color.transfer,
                 range: color.range,
+                detail: takt_core::ColorDetail::default(),
                 pts: Timestamp::from_millis(0),
             },
             RING,

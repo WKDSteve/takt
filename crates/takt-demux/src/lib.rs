@@ -59,6 +59,7 @@
 mod client;
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod hdr;
 pub mod proto;
 
 pub use client::{DemuxError, Demuxer, Event, HELPER_NAME, Options};

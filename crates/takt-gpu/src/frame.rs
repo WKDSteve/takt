@@ -307,7 +307,7 @@ impl GpuFrame {
     pub fn color(&self) -> FrameColor {
         match self {
             Self::Texture(t) => t.color,
-            Self::Cpu(frame) => frame.get().meta().color().into(),
+            Self::Cpu(frame) => frame.get().meta().into(),
         }
     }
 
@@ -340,6 +340,7 @@ mod tests {
                 primaries: ColorPrimaries::Bt2020,
                 transfer: TransferFunction::Pq,
                 range: ColorRange::Limited,
+                detail: takt_core::ColorDetail::default(),
                 pts: Timestamp::from_millis(0),
             },
             capacity,
