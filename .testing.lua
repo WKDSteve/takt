@@ -106,6 +106,29 @@ return {
                 env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
                 window = "Takt",
             },
+            -- The own pipeline with colour bars tagged as HDR10, HLG and a PAL file (scripts/sheet-prepare.py): what
+            -- takt-gpu does with them on the way to the window. The same build as `takt-own-pipeline`.
+            ["takt-own-hdr10"] = {
+                build = { "python", "scripts/build-sheet-app.py", "own" },
+                prepare = { "python", "scripts/sheet-prepare.py", "hdr10", "${temp}" },
+                run = { "target/sheets-own/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
+                window = "Takt",
+            },
+            ["takt-own-hlg"] = {
+                build = { "python", "scripts/build-sheet-app.py", "own" },
+                prepare = { "python", "scripts/sheet-prepare.py", "hlg", "${temp}" },
+                run = { "target/sheets-own/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
+                window = "Takt",
+            },
+            ["takt-own-sd"] = {
+                build = { "python", "scripts/build-sheet-app.py", "own" },
+                prepare = { "python", "scripts/sheet-prepare.py", "sd", "${temp}" },
+                run = { "target/sheets-own/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
+                window = "Takt",
+            },
             -- The same build, started with a text that only has the ending of a film and then the clip: what a drop of the
             -- two did in the hand run.
             ["takt-broken-then-file"] = {

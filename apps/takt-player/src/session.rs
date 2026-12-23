@@ -1069,8 +1069,11 @@ impl Session {
                     .copy_nanos
                     .checked_div(stats.decode.frames)
                     .map_or("-".to_owned(), |nanos| format!("{} us", nanos / 1_000));
+                let colour = stats.shown.map_or(String::new(), |(color, detail)| {
+                    format!(", {}", own_colour_note(color, detail))
+                });
                 format!(
-                    "{} ({}), {size}, copy {copy}, pool empty {}x, decode errors {}",
+                    "{} ({}), {size}, copy {copy}, pool empty {}x, decode errors {}{colour}",
                     own.source.name(),
                     stats.decoder,
                     stats.decode.pool_exhausted,
@@ -1179,6 +1182,70 @@ fn duration_millis(info: &takt_backend::MediaInfo) -> i64 {
     info.duration
         .and_then(|d| d.rescale(Rational::MILLIS))
         .map_or(0, Timestamp::ticks)
+}
+
+/// The colour of the last picture of the own pipeline and the way `takt-gpu` takes it to the screen, for the
+/// diagnostics: what the picture says (the file, as the decoder read it), and what is done to it. A sheet reads this
+/// line where a screenshot does not show the video area.
+fn own_colour_note(color: takt_core::ColorDescription, detail: takt_core::ColorDetail) -> String {
+    use takt_core::{
+        ChromaLocation, ColorPrimaries, ColorRange, MatrixCoefficients, TransferFunction,
+    };
+    let primaries = match color.primaries {
+        ColorPrimaries::Bt709 => "bt.709",
+        ColorPrimaries::Bt601Ntsc => "bt.601-525",
+        ColorPrimaries::Bt601Pal => "bt.601-625",
+        ColorPrimaries::Bt2020 => "bt.2020",
+        ColorPrimaries::DciP3 => "dci-p3",
+        ColorPrimaries::DisplayP3 => "display-p3",
+        _ => "unknown primaries",
+    };
+    let transfer = match color.transfer {
+        TransferFunction::Bt709 => "bt.1886",
+        TransferFunction::Srgb => "srgb",
+        TransferFunction::Pq => "pq",
+        TransferFunction::Hlg => "hlg",
+        TransferFunction::Linear => "linear",
+        _ => "unknown transfer",
+    };
+    let range = match color.range {
+        ColorRange::Full => "full",
+        _ => "limited",
+    };
+    let matrix = match detail.matrix {
+        Some(MatrixCoefficients::Bt709) => "bt.709",
+        Some(MatrixCoefficients::Bt601) => "bt.601",
+        Some(MatrixCoefficients::Bt2020Ncl) => "bt.2020-ncl",
+        _ => "by primaries",
+    };
+    let chroma = match detail.chroma {
+        ChromaLocation::Left => "left",
+        ChromaLocation::Center => "center",
+        ChromaLocation::TopLeft => "topleft",
+        ChromaLocation::Top => "top",
+        ChromaLocation::BottomLeft => "bottomleft",
+        ChromaLocation::Bottom => "bottom",
+    };
+    let mut path = Vec::new();
+    if color.transfer == TransferFunction::Hlg {
+        // The peak of HLG belongs to its OOTF, whatever the stream says (docs/GPU.md, Tonemapping).
+        path.push("tone mapped (hlg)".to_owned());
+    } else if color.is_hdr() {
+        path.push(detail.hdr.peak_nits().map_or_else(
+            || "tone mapped from 1000 nits (not stated)".to_owned(),
+            |nits| format!("tone mapped from {nits} nits"),
+        ));
+    }
+    if color.primaries != ColorPrimaries::Bt709 {
+        path.push(format!("gamut {primaries} to bt.709"));
+    }
+    if path.is_empty() {
+        path.push("shown as it is".to_owned());
+    }
+    format!(
+        "colour {primaries}/{transfer} {range}, matrix {matrix}, chroma {chroma}, {}",
+        path.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -1904,5 +1971,56 @@ mod tests {
         session.show_test_picture();
         assert!(!session.opening() && !session.is_file());
         let _ = std::fs::remove_file(&junk);
+    }
+
+    #[test]
+    fn the_own_colour_note_names_what_the_picture_says_and_what_is_done_to_it() {
+        use takt_core::{
+            ChromaLocation, ColorDescription, ColorDetail, ColorPrimaries, ColorRange, HdrMetadata,
+            MatrixCoefficients, TransferFunction,
+        };
+        let hdr = ColorDescription {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: TransferFunction::Pq,
+            range: ColorRange::Limited,
+        };
+        let detail = ColorDetail {
+            matrix: Some(MatrixCoefficients::Bt2020Ncl),
+            chroma: ChromaLocation::TopLeft,
+            hdr: HdrMetadata {
+                mastering_max: 40_000_000,
+                ..HdrMetadata::default()
+            },
+        };
+        assert_eq!(
+            own_colour_note(hdr, detail),
+            "colour bt.2020/pq limited, matrix bt.2020-ncl, chroma topleft, tone mapped from 4000 nits, \
+             gamut bt.2020 to bt.709"
+        );
+        let unstated = own_colour_note(hdr, ColorDetail::default());
+        assert!(
+            unstated.contains("tone mapped from 1000 nits (not stated)"),
+            "{unstated}"
+        );
+        let hlg = ColorDescription {
+            transfer: TransferFunction::Hlg,
+            ..hdr
+        };
+        let said = own_colour_note(hlg, detail);
+        assert!(said.contains("tone mapped (hlg), gamut"), "{said}");
+        let sd = ColorDescription {
+            primaries: ColorPrimaries::Bt601Pal,
+            transfer: TransferFunction::Bt709,
+            range: ColorRange::Limited,
+        };
+        assert_eq!(
+            own_colour_note(sd, ColorDetail::default()),
+            "colour bt.601-625/bt.1886 limited, matrix by primaries, chroma left, gamut bt.601-625 to bt.709"
+        );
+        let plain = ColorDescription {
+            primaries: ColorPrimaries::Bt709,
+            ..sd
+        };
+        assert!(own_colour_note(plain, ColorDetail::default()).ends_with("shown as it is"));
     }
 }

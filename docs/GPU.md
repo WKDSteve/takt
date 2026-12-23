@@ -194,6 +194,7 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 | Ein verlorenes Gerät: egui-wgpu endet mit einem Mesh in der Panik, der Player zeichnet keins | `apps/takt-player/src/render/loss.rs`, `a_lost_device_*` | auf einem Adapter |
 | Ein verlorenes Gerät im echten Fenster: Fenster schließt von selbst, Exit-Code 1 (der Testschalter `TAKT_TEST_LOSE_DEVICE_AFTER_MS` zerstört das Gerät; die Zeile im Log liest ein Mensch) | `TESTS/sheets/device-loss-window.sheet.lua`, `render::loss::test_loss_wait` | privater Rechner, `testing sheets run --all` (noch nicht gelaufen) |
 | Der Importweg im echten Fenster | `TESTS/sheets/imported-picture-window.sheet.lua` | privater Rechner, `testing sheets run --all` |
+| Farbbalken als HDR10, HLG und PAL über die eigene Pipeline im Fenster; das Overlay nennt die Farbe des Frames und den Weg (Tonemapping, Gamut) | `TESTS/sheets/colour-{hdr10,hlg,sd}-window.sheet.lua`, Zeile in `session::own_colour_note` | privater Rechner, `testing sheets run --all` (noch nicht gelaufen) |
 
 Die Tests auf einem Adapter sind `#[ignore]` und laufen so:
 

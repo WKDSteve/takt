@@ -29,6 +29,11 @@ return {
         docs = "docs/GPU.md",
     },
     {
+        id = "takt.window-colour",
+        title = "Colour bars tagged as HDR10, HLG or PAL play through the own pipeline, and the overlay names the colour of the picture and the way takt-gpu takes it to the window",
+        docs = "docs/GPU.md",
+    },
+    {
         id = "takt.window-broken-file",
         title = "A file that cannot play is named in the bar once, and the next entry of the playlist plays",
         docs = "docs/PHASE-0.md",

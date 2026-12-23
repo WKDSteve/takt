@@ -90,6 +90,8 @@ pub struct PipelineStats {
     pub decoder: String,
     /// Matrix coefficients (ITU-T H.273) of the last picture, 2 for unspecified.
     pub matrix: u8,
+    /// What the last picture handed out says about its colour; `None` before the first.
+    pub shown: Option<(takt_core::ColorDescription, takt_core::ColorDetail)>,
     /// How the file ended when it did not end at its end: the read error of the demuxer.
     pub read_error: Option<String>,
 }
@@ -325,6 +327,7 @@ struct Playing {
     last_ticks: Option<i64>,
     untimed: u64,
     matrix: u8,
+    shown: Option<(takt_core::ColorDescription, takt_core::ColorDetail)>,
 }
 
 impl Playing {
@@ -380,6 +383,8 @@ impl Playing {
         let pts = decoded.frame.get().meta().pts;
         self.last_ticks = Some(pts.ticks());
         self.matrix = decoded.matrix;
+        let meta = decoded.frame.get().meta();
+        self.shown = Some((meta.color(), meta.detail));
         let shown = self.shown(pts);
         decoded.frame.get_mut().set_pts(shown);
         Some(decoded.frame)
@@ -443,6 +448,7 @@ impl SoftwareBackend {
             .clone();
         stats.untimed = playing.untimed;
         stats.matrix = playing.matrix;
+        stats.shown = playing.shown;
         stats
     }
 
@@ -615,6 +621,7 @@ impl VideoBackend for SoftwareBackend {
             last_ticks: None,
             untimed: 0,
             matrix: 2,
+            shown: None,
         });
         Ok(info)
     }
