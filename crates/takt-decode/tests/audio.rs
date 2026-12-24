@@ -915,6 +915,42 @@ mod with_ffmpeg {
         assert_eq!(backend.pipeline_stats().audio_decoder, "");
     }
 
+    /// The sound does not wait for the pictures: with no picture fetched, the decoder of the
+    /// pictures is full after a few packets, and the thread reads on for the sound.
+    #[test]
+    fn the_thread_reads_on_for_sound_that_lies_behind_the_pictures() {
+        let file = film("backend-ahead");
+        let wanted = reference(&file);
+        let mut backend = SoftwareBackend::new(backend_options());
+        backend.open(file.to_str().unwrap()).unwrap();
+        let index = backend.audio_tracks()[0].index;
+        backend.select_audio(Some(index)).unwrap();
+        let mut samples = Vec::new();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match backend.next_audio() {
+                Some(AudioEvent::Block(block)) => {
+                    samples.extend_from_slice(&block.samples);
+                    backend.recycle_audio(block);
+                }
+                Some(AudioEvent::End) => break,
+                Some(AudioEvent::Failed(why)) => panic!("{why}"),
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{} of {} samples without a picture fetched",
+                        samples.len(),
+                        wanted.len()
+                    );
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+        same(&samples, &wanted, "the sound without its pictures");
+        // The pictures it passed are all there afterwards.
+        assert_eq!(play(&mut backend, false).pictures, PICTURES);
+    }
+
     /// An audio decoder that does not start ends the sound, with its reason, and not the film.
     #[test]
     fn sound_that_fails_does_not_end_the_film() {

@@ -16,8 +16,11 @@
 //! pictures before it are. An audio decoder that fails ends the sound and not the film.
 //!
 //! Packets are read as the pictures need them, the sound of the same stretch of the file comes
-//! along. A file whose sound lies far from its pictures (badly interleaved) plays with gaps in
-//! the sound; nothing is read ahead for it.
+//! along. Where the sound of a stretch lies behind its pictures in the file (many MP4 files
+//! keep half a second or more of one stream together), the thread reads on for the sound while
+//! none of it waits to be fetched, and keeps the packets of the pictures it passes: up to 512
+//! of them and 32 MiB. Sound that lies farther away than that comes late, a gap for the caller
+//! to fill.
 //!
 //! # Threads
 //!
@@ -64,6 +67,13 @@ const PACKETS_PER_PASS: usize = 16;
 /// Packets of sound that wait for room in the window of the audio decoder. When they are that
 /// many, nothing more is read from the file until the sound is fetched.
 const AUDIO_HELD: usize = 32;
+
+/// Packets of pictures kept while the thread reads on for sound that lies behind them in the
+/// file.
+const VIDEO_HELD: usize = 512;
+
+/// And their size in bytes together: a second of a film at 250 Mbit/s.
+const VIDEO_HELD_BYTES: usize = 32 << 20;
 
 /// Blocks of sound decoded ahead and waiting to be fetched.
 const AUDIO_QUEUE: usize = 8;
@@ -231,8 +241,13 @@ struct Pump {
     out: SyncSender<Message>,
     shared: Arc<Shared>,
     generation: u64,
-    /// A packet the window of the decoder had no room for.
-    held: Option<Packet>,
+    /// Packets of pictures the window of the decoder had no room for, oldest first: one, or
+    /// more while the thread reads on for the sound.
+    held: VecDeque<Packet>,
+    /// Their size in bytes together.
+    held_bytes: usize,
+    /// The end of the file was passed on to the decoder of the pictures.
+    drained: bool,
     /// A message the channel had no room for.
     pending: Option<Message>,
     /// The demuxer said that no more packets come.
@@ -311,10 +326,22 @@ impl Pump {
                 .sound
                 .as_ref()
                 .is_none_or(|sound| sound.held.len() < AUDIO_HELD);
-            if self.held.is_none() && audio_room && !self.ended {
+            // The sound has nothing to hand out and nothing to decode: its packets lie behind
+            // the pictures that wait here.
+            let hungry = self.audio_pending.is_none()
+                && self
+                    .sound
+                    .as_ref()
+                    .is_some_and(|sound| sound.held.is_empty() && !sound.drained);
+            let room = self.held.is_empty()
+                || (hungry && self.held.len() < VIDEO_HELD && self.held_bytes < VIDEO_HELD_BYTES);
+            if room && audio_room && !self.ended {
                 match self.demuxer.try_next().map_err(|e| e.to_string())? {
                     Some(Event::Packet(packet)) if packet.stream == self.stream => {
-                        self.held = Some(packet);
+                        self.held_bytes += packet.data.len();
+                        self.held.push_back(packet);
+                        // Read for the sound, it is not a packet the decoder got.
+                        moved = self.held.len() > 1;
                     }
                     Some(Event::Packet(packet)) => {
                         match &mut self.sound {
@@ -328,7 +355,6 @@ impl Pump {
                     Some(Event::End { error }) => {
                         self.ended = true;
                         self.read_error = error.map(|(code, text)| format!("{text} ({code})"));
-                        self.decoder.drain().map_err(|e| e.to_string())?;
                         moved = true;
                     }
                     Some(Event::Dropped { stream, .. }) => {
@@ -340,19 +366,24 @@ impl Pump {
                     None => {}
                 }
             }
-            if let Some(packet) = self.held.take() {
+            if let Some(packet) = self.held.pop_front() {
                 match self.decoder.send(&packet).map_err(|e| e.to_string())? {
-                    Sent::WindowFull => self.held = Some(packet),
-                    Sent::TooLarge => {
-                        self.oversized += 1;
-                        self.demuxer.recycle(packet);
-                        moved = true;
-                    }
-                    Sent::Taken => {
+                    Sent::WindowFull => self.held.push_front(packet),
+                    sent => {
+                        if sent == Sent::TooLarge {
+                            self.oversized += 1;
+                        }
+                        self.held_bytes = self.held_bytes.saturating_sub(packet.data.len());
                         self.demuxer.recycle(packet);
                         moved = true;
                     }
                 }
+            }
+            // The file is at its end and the last packet of the pictures is with the decoder.
+            if self.ended && self.held.is_empty() && !self.drained {
+                self.drained = true;
+                self.decoder.drain().map_err(|e| e.to_string())?;
+                moved = true;
             }
             moved |= self.feed_sound();
             if !moved {
@@ -492,9 +523,10 @@ impl Pump {
     ) -> Result<(), String> {
         // Whatever was on its way belongs to the position before.
         self.pending = None;
-        if let Some(packet) = self.held.take() {
+        for packet in self.held.drain(..) {
             self.demuxer.recycle(packet);
         }
+        self.held_bytes = 0;
         self.generation = generation;
         // The same for the sound; that it failed stays to be said, under the new tag.
         // A choice of track made after this jump was acted on before it (`pass`): its tag is the
@@ -522,6 +554,7 @@ impl Pump {
         self.decoder.flush().map_err(|e| e.to_string())?;
         self.decoder.skip_before(first);
         self.ended = false;
+        self.drained = false;
         self.read_error = None;
         if let Some(sound) = &mut self.sound {
             sound.drained = false;
@@ -1017,7 +1050,9 @@ impl VideoBackend for SoftwareBackend {
             out: message_tx,
             shared: Arc::clone(&shared),
             generation: 0,
-            held: None,
+            held: VecDeque::new(),
+            held_bytes: 0,
+            drained: false,
             pending: None,
             ended: false,
             oversized: 0,
