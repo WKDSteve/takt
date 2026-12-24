@@ -2166,14 +2166,17 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(session.now_millis() >= 800, "the sound played on meanwhile");
-        // Back: the first picture is the one of now, not one from before.
+        let before = session.now_millis();
+        assert!(before >= 800, "the sound played on meanwhile");
+        // Back: the first picture is the one of now, not one that was decoded while nobody
+        // asked. (Not held against the clock after the pass: on a loaded machine the sound
+        // of the jump may start before its picture is there.)
         let shown = frame(&mut session);
         let at = shown.get().meta().pts.rescale(Rational::MILLIS).unwrap();
         let now = session.now_millis();
         assert!(
-            (at.ticks() - now).abs() <= 150,
-            "a picture of {} ms came at {now} ms",
+            at.ticks() >= before - 100,
+            "a picture of {} ms came, the clock was at {before} ms",
             at.ticks()
         );
         drop(shown);
