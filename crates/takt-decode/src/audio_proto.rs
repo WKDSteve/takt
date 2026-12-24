@@ -418,6 +418,97 @@ pub fn parse_ending(end: &[u8], len: usize) -> Result<(u32, u64, AudioEnding), P
     Ok((head.serial, head.consumed, AudioEnding::Audio(head)))
 }
 
+/// How a decoder holds one sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleKind {
+    /// Signed 16 bit, native byte order.
+    I16,
+    /// Signed 32 bit, native byte order (what decoders use for 24 bit as well).
+    I32,
+    /// 32 bit floating point, native byte order.
+    F32,
+}
+
+impl SampleKind {
+    /// Bytes of one sample.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::I16 => 2,
+            Self::I32 | Self::F32 => 4,
+        }
+    }
+
+    /// The sample at the start of `bytes` (at least [`bytes`](Self::bytes) long) as `f32` with
+    /// full scale at 1: the conversions libswresample makes, so the result is what the `ffmpeg`
+    /// program writes for the same block.
+    fn read(self, bytes: &[u8]) -> f32 {
+        match (self, bytes) {
+            (Self::I16, [a, b, ..]) => f32::from(i16::from_ne_bytes([*a, *b])) * (1.0 / 32_768.0),
+            // The nearest `f32` of the number, then the scale: rounding is the point here.
+            #[allow(clippy::cast_precision_loss)]
+            (Self::I32, [a, b, c, d, ..]) => {
+                i32::from_ne_bytes([*a, *b, *c, *d]) as f32 * (1.0 / 2_147_483_648.0)
+            }
+            (Self::F32, [a, b, c, d, ..]) => f32::from_ne_bytes([*a, *b, *c, *d]),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Writes `frames` frames of a decoded block, from frame `from` on, as the body of a record:
+/// interleaved little-endian `f32` appended to `out`.
+///
+/// `planes` is the block as the decoder holds it: one slice with the frames interleaved, or one
+/// slice per channel (`planes.len() == channels`). Returns `false` and appends nothing when the
+/// slices do not hold what is asked for.
+#[must_use]
+pub fn pack_samples(
+    kind: SampleKind,
+    planes: &[&[u8]],
+    channels: usize,
+    from: usize,
+    frames: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let size = kind.bytes();
+    let Some(end) = from.checked_add(frames) else {
+        return false;
+    };
+    match planes {
+        [packed] if channels >= 1 => {
+            let step = size * channels;
+            let Some(part) = end
+                .checked_mul(step)
+                .and_then(|end| packed.get(from * step..end))
+            else {
+                return false;
+            };
+            out.reserve(frames * channels * 4);
+            for sample in part.chunks_exact(size) {
+                out.extend_from_slice(&kind.read(sample).to_le_bytes());
+            }
+            true
+        }
+        planar if channels >= 2 && planar.len() == channels => {
+            let Some(end) = end.checked_mul(size) else {
+                return false;
+            };
+            if planar.iter().any(|plane| plane.len() < end) {
+                return false;
+            }
+            out.reserve(frames * channels * 4);
+            for frame in from..from + frames {
+                for plane in planar {
+                    out.extend_from_slice(&kind.read(&plane[frame * size..]).to_le_bytes());
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// One sample as it may be used: what is no number is silence, the rest stays within
 /// [`MAX_SAMPLE`].
 #[must_use]
@@ -443,6 +534,100 @@ pub fn copy_samples(body: &[u8], out: &mut [f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_are_packed_as_swresample_converts_them() {
+        // Interleaved 16 bit, two channels, three frames; the last two are taken.
+        let packed: Vec<u8> = [0_i16, 1, i16::MIN, i16::MAX, -16_384, 8_192]
+            .iter()
+            .flat_map(|s| s.to_ne_bytes())
+            .collect();
+        let mut out = Vec::new();
+        assert!(pack_samples(SampleKind::I16, &[&packed], 2, 1, 2, &mut out));
+        let mut got = [0.0_f32; 4];
+        assert_eq!(copy_samples(&out, &mut got), 4);
+        assert_eq!(got, [-1.0, 32_767.0 / 32_768.0, -0.5, 0.25]);
+
+        // Planar float: frame after frame, channel after channel.
+        let left: Vec<u8> = [0.1_f32, 0.2, 0.3]
+            .iter()
+            .flat_map(|s| s.to_ne_bytes())
+            .collect();
+        let right: Vec<u8> = [-0.1_f32, -0.2, -0.3]
+            .iter()
+            .flat_map(|s| s.to_ne_bytes())
+            .collect();
+        out.clear();
+        assert!(pack_samples(
+            SampleKind::F32,
+            &[&left, &right],
+            2,
+            0,
+            3,
+            &mut out
+        ));
+        let mut got = [0.0_f32; 6];
+        assert_eq!(copy_samples(&out, &mut got), 6);
+        assert_eq!(got, [0.1, -0.1, 0.2, -0.2, 0.3, -0.3]);
+
+        // 32 bit: the nearest float of the number, scaled.
+        let wide: Vec<u8> = [i32::MIN, i32::MAX, 1 << 30]
+            .iter()
+            .flat_map(|s| s.to_ne_bytes())
+            .collect();
+        out.clear();
+        assert!(pack_samples(SampleKind::I32, &[&wide], 1, 0, 3, &mut out));
+        let mut got = [0.0_f32; 3];
+        assert_eq!(copy_samples(&out, &mut got), 3);
+        assert_eq!(got, [-1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn packing_refuses_what_the_slices_do_not_hold() {
+        let mut out = vec![7u8];
+        let short = [0u8; 7];
+        // Two frames of two 16-bit channels need eight bytes.
+        assert!(!pack_samples(SampleKind::I16, &[&short], 2, 0, 2, &mut out));
+        assert!(!pack_samples(SampleKind::I16, &[&short], 2, 1, 1, &mut out));
+        // A plane too short, the wrong number of planes, no channel, a range that overflows.
+        assert!(!pack_samples(
+            SampleKind::F32,
+            &[&short, &short],
+            2,
+            0,
+            2,
+            &mut out
+        ));
+        assert!(!pack_samples(
+            SampleKind::F32,
+            &[&short, &short],
+            3,
+            0,
+            1,
+            &mut out
+        ));
+        assert!(!pack_samples(SampleKind::I16, &[&short], 0, 0, 1, &mut out));
+        assert!(!pack_samples(SampleKind::I16, &[], 1, 0, 1, &mut out));
+        assert!(!pack_samples(
+            SampleKind::I16,
+            &[&short],
+            1,
+            usize::MAX,
+            2,
+            &mut out
+        ));
+        assert!(!pack_samples(
+            SampleKind::I16,
+            &[&short],
+            1,
+            usize::MAX / 2,
+            1,
+            &mut out
+        ));
+        assert_eq!(out, [7], "nothing was appended");
+        assert!(pack_samples(SampleKind::I16, &[&short], 1, 0, 3, &mut out));
+        assert_eq!(out.len(), 1 + 12);
+    }
 
     fn head() -> AudioHead {
         AudioHead {

@@ -15,6 +15,7 @@ Dieses Dokument hält zwei Dinge fest, die in Phase 0 festgelegt werden und dana
   - [Die drei Uhren](#die-drei-uhren)
   - [Der Ankerpunkt und das Seqlock](#der-ankerpunkt-und-das-seqlock)
   - [Thread-Priorität und ihre Fallstricke](#thread-prioritaet-und-ihre-fallstricke)
+  - [Der Ton der eigenen Pipeline](#der-ton-der-eigenen-pipeline)
   - [Invarianten](#invarianten)
 
 ---
@@ -185,6 +186,32 @@ Der Audio-Thread braucht erhöhte Priorität. Das ist plattformabhängig und sch
 Der Linux-Fall ist der klassische „funktioniert bei mir": auf einem für Audio konfigurierten Arch läuft es, auf einem Standard-Ubuntu nicht. Wer das nicht bemerkt, sucht die Ursache von Xruns wochenlang im eigenen Code.
 
 **Regel für Takt:** Priorität anfordern, Fehlschlag *erkennen*, dem Nutzer sichtbar melden, und mit normaler Priorität weiterlaufen. Niemals stumm scheitern, und niemals abbrechen.
+
+---
+
+## Der Ton der eigenen Pipeline
+
+Stand 2026-12-24: die Bausteine liegen in `takt-audio`, `takt-clock` und `takt-decode`; der Player benutzt sie noch nicht (die eigene Pipeline spielt bis dahin stumm).
+
+**Wer rechnet was.** Der Callback rechnet nichts Neues: er nimmt fertige Frames aus dem Ring. Gemischt und umgetastet wird davor, im Thread, der den Ring füllt (`takt_audio::convert`). Beide Werkzeuge werden einmal angelegt und allokieren danach nicht mehr (Test unter `AllocDisabler`).
+
+| Baustein | Was er tut | Festgelegt |
+|---|---|---|
+| `Mixer` | bringt 1 bis 8 Kanäle der Spur auf die Kanäle des Geräts | Mehrkanal auf Stereo nach ITU-R BS.775: Center und Surround mit -3 dB auf beide Seiten, der LFE-Kanal entfällt. Die Summe ist normalisiert, damit Vollaussteuerung auf allen Kanälen nicht übersteuert; 5.1 klingt dadurch leiser als seine beiden vorderen Kanäle allein. Mono geht mit vollem Pegel auf beide Seiten. Ein Gerät mit mehr Kanälen bekommt den Stereo-Downmix vorn, der Rest bleibt still. Beides ist eine vorläufige Entscheidung (2026-12-24), keine Messung. |
+| `Resampler` | tastet auf die Rate des Geräts um | gefenstertes Sinc (Kaiser), 64 Stützstellen beim Hochtasten, mehr beim Heruntertasten. Die Position in der Eingabe ist ein ganzzahliger Bruch: die Zahl der Ausgabe-Frames ist exakt, wie lange es auch läuft und wie die Eingabe auch gestückelt ist, und es gibt keine Drift gegen die Uhr. |
+
+**Der Ring als Zeitachse.** Ein Callback, der bloß spielt, was im Ring liegt, verschiebt nach jedem Unterlauf allen späteren Ton gegen die Uhr, denn die Uhr (und mit ihr das Bild) läuft weiter. Mit einem Tor (`OutputCallback::gate`, `takt_audio::Gate`) gehört Frame `n` des Rings zur Geräteposition `start + n`: nach einem Unterlauf werden die Frames verworfen, deren Platz vorbei ist (`OutputStats::late_frames`), und der Ton danach sitzt wieder richtig. Das Tor ist drei Atomics, kein Lock.
+
+**Sprung und Pause.** Ton kann nicht „jetzt“ beginnen, sondern mit dem ersten Frame, den der Callback nach dem Sprung nimmt. Darum zwei Schritte:
+
+1. Tor schließen (`Gate::close`): der Callback spielt Stille und leert den Ring einmal; die Medienuhr hält die Zielposition (`SeekableClock::hold`).
+2. Sobald der Ring geleert ist (`Gate::is_flushed`), den Ton der neuen Stelle schreiben und das Tor öffnen (`Gate::open`). Der Callback meldet die Geräteposition des ersten Frames (`Gate::started_at`), und `SeekableClock::release_at` lässt die Medienuhr genau dort weiterlaufen (plus die Latenz des Geräts).
+
+Bild und Ton hängen danach an derselben Zählung von Frames, nicht daran, wann zwei Threads zufällig nachgesehen haben.
+
+„Vom Nutzer pausiert“ (`set_paused`, `is_paused`) und „wartet auf den Ton“ (`hold`, `is_holding`) sind zwei getrennte Zustände der Uhr; sie läuft nur, wenn keiner von beiden hält. Eine Pause während eines Sprungs bleibt über `release_at` hinaus bestehen, und „Weiter“ während eines Sprungs startet die Uhr nicht vor dem Ton.
+
+**Wie genau ein Sprung trifft.** Der Ton-Decoder schneidet weg, was vor dem Ziel liegt (`AudioDecoder::skip_before`), so genau, wie der Container die Zeit eines Blocks nennt: auf das Sample, wo ein Tick ein Sample ist (MP4), auf die Millisekunde in Matroska (bis zu 48 Frames bei 48 kHz).
 
 ---
 

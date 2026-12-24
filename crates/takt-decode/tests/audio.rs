@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The audio decoder against real files: every decoded sample compared bit for bit with what the
+//! `ffmpeg` program of the same FFmpeg decodes from the file.
+//!
+//! The files are made by that `ffmpeg` program when the test runs (tones from its own sources,
+//! nothing from a film), into the temporary folder of the build: every codec of the list has an
+//! encoder in the LGPL build the helper is made for. The Opus clip is `side-skip.mkv` of the
+//! repository (`scripts/make-side-data-clips.py`), whose lead-in and padding the container wants
+//! thrown away.
+//!
+//! The tests that decode need both helpers built with FFmpeg (`FFMPEG_DIR`, `docs/BUILD.md`):
+//! `cargo test -p takt-demux -p takt-decode` builds the demux helper next to the decode helpers.
+//! Without FFmpeg they say SKIP and one test checks that the helper says so too.
+
+use takt_core::Rational;
+use takt_decode::{AudioDecoder, AudioOptions, DecodeError};
+use takt_demux::{AudioParams, StreamInfo, StreamKind};
+
+fn options() -> AudioOptions {
+    let mut options = AudioOptions::new(env!("CARGO_BIN_EXE_takt-audio-decode-helper"));
+    // A machine that runs every test at once may take longer than a second to end a process;
+    // the tests ask for the exit code of a helper that left by itself.
+    options.limits.exit_grace = std::time::Duration::from_secs(20);
+    options
+}
+
+/// An audio stream as a demuxer would describe it, for the tests that need no file.
+fn stream(codec: &str) -> StreamInfo {
+    StreamInfo {
+        index: 0,
+        kind: StreamKind::Audio,
+        codec: codec.to_owned(),
+        codec_tag: 0,
+        time_base: Rational::lit(1, 1000),
+        start: None,
+        duration: None,
+        frames: None,
+        disposition: 0,
+        profile: -99,
+        level: -99,
+        bit_rate: None,
+        extradata: Vec::new(),
+        language: String::new(),
+        title: String::new(),
+        video: None,
+        audio: Some(AudioParams {
+            sample_rate: 48_000,
+            channels: 2,
+            channel_mask: 3,
+            ..AudioParams::default()
+        }),
+    }
+}
+
+#[test]
+fn a_stream_the_helper_does_not_decode_starts_no_helper() {
+    // Refused before any process is started: the path of the helper leads nowhere.
+    let nowhere = AudioOptions::new("no-such-helper");
+    let err = AudioDecoder::open(&stream("mp3"), &nowhere).unwrap_err();
+    assert_eq!(err, DecodeError::Unsupported("codec mp3".to_owned()));
+    let mut picture = stream("aac");
+    picture.kind = StreamKind::Video;
+    assert!(matches!(
+        AudioDecoder::open(&picture, &nowhere),
+        Err(DecodeError::Unsupported(_))
+    ));
+    let mut bare = stream("aac");
+    bare.audio = None;
+    assert!(matches!(
+        AudioDecoder::open(&bare, &nowhere),
+        Err(DecodeError::Unsupported(_))
+    ));
+    // A time base the protocol does not carry.
+    let mut odd = stream("aac");
+    odd.time_base = Rational::lit(1, i64::from(u32::MAX));
+    assert!(matches!(
+        AudioDecoder::open(&odd, &nowhere),
+        Err(DecodeError::Unsupported(_))
+    ));
+    // A codec on the list gets as far as the helper that is not there.
+    assert!(matches!(
+        AudioDecoder::open(&stream("aac"), &nowhere),
+        Err(DecodeError::Helper(_))
+    ));
+}
+
+#[test]
+fn a_helper_started_by_hand_says_what_it_is() {
+    let helper = env!("CARGO_BIN_EXE_takt-audio-decode-helper");
+    let out = std::process::Command::new(helper).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("started by Takt"), "{text}");
+    let about = std::process::Command::new(helper)
+        .arg("--about")
+        .output()
+        .unwrap();
+    assert!(about.status.success());
+    let text = String::from_utf8_lossy(&about.stdout);
+    assert!(text.starts_with("takt-audio-decode-helper "), "{text}");
+    if cfg!(takt_ffmpeg) {
+        for codec in ["aac", "opus", "ac3", "flac", "pcm_s24le"] {
+            let line = format!("{codec}: decoder {codec}\n");
+            assert!(format!("{text}\n").contains(&line), "{codec} in {text}");
+        }
+    } else {
+        assert!(text.contains("built without FFmpeg"), "{text}");
+    }
+}
+
+/// A picture helper is no audio helper: the handshake names the application, and the parent
+/// refuses the other one before a byte of a stream is sent.
+#[test]
+fn the_helper_for_pictures_is_refused_as_an_audio_helper() {
+    let mut wrong = options();
+    wrong.helper = env!("CARGO_BIN_EXE_takt-decode-helper").into();
+    assert!(matches!(
+        AudioDecoder::open(&stream("aac"), &wrong),
+        Err(DecodeError::Helper(_))
+    ));
+}
+
+#[cfg(not(takt_ffmpeg))]
+mod without_ffmpeg {
+    use super::*;
+    use takt_decode::audio_proto;
+
+    #[test]
+    fn a_helper_without_ffmpeg_says_so_instead_of_decoding() {
+        let err = AudioDecoder::open(&stream("aac"), &options()).unwrap_err();
+        let DecodeError::Refused { code, text } = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(code, audio_proto::fault::NO_FFMPEG);
+        assert!(text.contains("FFMPEG_DIR"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "SKIP: FFmpeg not linked, no sound is decoded; set FFMPEG_DIR (docs/BUILD.md)"]
+    fn every_codec_of_the_list_decodes_to_the_samples_ffmpeg_decodes() {}
+}
+
+#[cfg(takt_ffmpeg)]
+mod with_ffmpeg {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use takt_core::Timestamp;
+    use takt_decode::{AudioBlock, AudioNext, Sent, audio_proto};
+    use takt_demux::{Demuxer, Event};
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// Two tones a channel can be told by, for `channels` channels at `rate`, 1.5 s long: the
+    /// source of every clip made here.
+    fn tones(channels: usize, rate: u32) -> String {
+        let voices: Vec<String> = (0..channels)
+            .map(|n| format!("0.4*sin({}*2*PI*t)", 220 * (n + 1)))
+            .collect();
+        let layout = match channels {
+            1 => "mono",
+            2 => "stereo",
+            6 => "5.1",
+            _ => panic!("no layout for {channels} channels"),
+        };
+        format!("aevalsrc={}:c={layout}:s={rate}:d=1.5", voices.join("|"))
+    }
+
+    /// The clips made at run time: file name, decoder, channels, rate, and how ffmpeg encodes it.
+    const MADE: [(&str, &str, usize, u32, &[&str]); 12] = [
+        ("aac.mp4", "aac", 2, 44_100, &["-c:a", "aac", "-b:a", "96k"]),
+        ("aac.mkv", "aac", 2, 48_000, &["-c:a", "aac", "-b:a", "96k"]),
+        ("aac-mono.mkv", "aac", 1, 48_000, &["-c:a", "aac"]),
+        ("ac3-51.mkv", "ac3", 6, 48_000, &["-c:a", "ac3"]),
+        (
+            "flac-16.mkv",
+            "flac",
+            2,
+            44_100,
+            &["-c:a", "flac", "-sample_fmt", "s16"],
+        ),
+        (
+            "flac-24.mkv",
+            "flac",
+            2,
+            96_000,
+            &[
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-bits_per_raw_sample",
+                "24",
+            ],
+        ),
+        (
+            "pcm-s16le.mkv",
+            "pcm_s16le",
+            2,
+            48_000,
+            &["-c:a", "pcm_s16le"],
+        ),
+        (
+            "pcm-s24le.mkv",
+            "pcm_s24le",
+            6,
+            48_000,
+            &["-c:a", "pcm_s24le"],
+        ),
+        (
+            "pcm-s32le.mkv",
+            "pcm_s32le",
+            1,
+            8_000,
+            &["-c:a", "pcm_s32le"],
+        ),
+        (
+            "pcm-f32le.mkv",
+            "pcm_f32le",
+            2,
+            192_000,
+            &["-c:a", "pcm_f32le"],
+        ),
+        (
+            "pcm-s16be.mkv",
+            "pcm_s16be",
+            2,
+            48_000,
+            &["-c:a", "pcm_s16be"],
+        ),
+        (
+            "pcm-s24be.mkv",
+            "pcm_s24be",
+            2,
+            48_000,
+            &["-c:a", "pcm_s24be"],
+        ),
+    ];
+
+    fn ffmpeg() -> PathBuf {
+        std::env::var_os("FFMPEG_DIR")
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("bin")
+                    .join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))
+            })
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    }
+
+    fn run_ffmpeg(args: &[&std::ffi::OsStr]) -> Vec<u8> {
+        let program = ffmpeg();
+        let out = Command::new(&program)
+            .args(["-v", "error", "-nostdin"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{} does not run: {e}", program.display()));
+        assert!(
+            out.status.success(),
+            "ffmpeg {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    /// Makes the clip `name` in a folder of its own for the test `test` (tests run side by side)
+    /// and returns its path.
+    fn make(test: &str, name: &str, channels: usize, rate: u32, encode: &[&str]) -> PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("audio-clips")
+            .join(test);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        let source = tones(channels, rate);
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "-y".as_ref(),
+            "-f".as_ref(),
+            "lavfi".as_ref(),
+            "-i".as_ref(),
+            source.as_ref(),
+        ];
+        args.extend(encode.iter().map(AsRef::<std::ffi::OsStr>::as_ref));
+        // The same bytes on every run: no time of creation, no name of the program version.
+        args.extend(["-bitexact", "-map_metadata", "-1"].map(AsRef::<std::ffi::OsStr>::as_ref));
+        args.push(file.as_os_str());
+        run_ffmpeg(&args);
+        file
+    }
+
+    fn repository_clip(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/takt-player/tests/data")
+            .join(name)
+    }
+
+    /// The first audio stream of `file` as the `ffmpeg` program of the helper's FFmpeg decodes
+    /// it: interleaved `f32`.
+    fn reference(file: &Path) -> Vec<f32> {
+        let raw = run_ffmpeg(&[
+            "-i".as_ref(),
+            file.as_os_str(),
+            "-map".as_ref(),
+            "0:a:0".as_ref(),
+            "-f".as_ref(),
+            "f32le".as_ref(),
+            "-".as_ref(),
+        ]);
+        let (samples, rest) = raw.as_chunks::<4>();
+        assert!(rest.is_empty(), "whole samples");
+        samples.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    /// The demux helper, which cargo puts next to the decode helpers when `takt-demux` is built
+    /// in the same run.
+    fn demux_options() -> takt_demux::Options {
+        let helper =
+            Path::new(env!("CARGO_BIN_EXE_takt-audio-decode-helper")).with_file_name(format!(
+                "{}{}",
+                takt_demux::HELPER_NAME,
+                std::env::consts::EXE_SUFFIX
+            ));
+        assert!(
+            helper.is_file(),
+            "{} is missing: build it in the same run (cargo test -p takt-demux -p takt-decode)",
+            helper.display()
+        );
+        let mut options = takt_demux::Options::new(helper);
+        options.limits.exit_grace = Duration::from_secs(20);
+        options
+    }
+
+    /// A file being decoded: the demuxer, the decoder and the loop between them, by hand.
+    struct Run {
+        demuxer: Demuxer,
+        decoder: AudioDecoder,
+        stream: StreamInfo,
+        held: Option<takt_demux::Packet>,
+        ended: bool,
+    }
+
+    impl Run {
+        fn open(file: &Path, options: &AudioOptions) -> Self {
+            let demuxer = Demuxer::open_path(file, &demux_options()).unwrap();
+            let stream = demuxer
+                .info()
+                .streams
+                .iter()
+                .find(|stream| stream.kind == StreamKind::Audio)
+                .unwrap()
+                .clone();
+            let decoder = AudioDecoder::open(&stream, options).unwrap();
+            Self {
+                demuxer,
+                decoder,
+                stream,
+                held: None,
+                ended: false,
+            }
+        }
+
+        /// Moves packets to the decoder as far as its window allows.
+        fn feed(&mut self) {
+            while !self.ended && self.decoder.can_send() {
+                if self.held.is_none() {
+                    match self.demuxer.try_next().unwrap() {
+                        Some(Event::Packet(packet)) if packet.stream == self.stream.index => {
+                            self.held = Some(packet);
+                        }
+                        Some(Event::Packet(packet)) => self.demuxer.recycle(packet),
+                        Some(Event::End { error }) => {
+                            assert_eq!(error, None);
+                            self.ended = true;
+                            self.decoder.drain().unwrap();
+                        }
+                        Some(Event::Dropped { .. }) => panic!("a packet too large"),
+                        None => return,
+                    }
+                }
+                if let Some(packet) = self.held.take() {
+                    match self.decoder.send(&packet).unwrap() {
+                        Sent::Taken => self.demuxer.recycle(packet),
+                        Sent::WindowFull => {
+                            self.held = Some(packet);
+                            return;
+                        }
+                        Sent::TooLarge => panic!("a packet too large"),
+                    }
+                }
+            }
+        }
+
+        /// The next block, `None` at the end.
+        fn next(&mut self) -> Option<AudioBlock> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                self.feed();
+                match self.decoder.try_next().unwrap() {
+                    AudioNext::Block(block) => return Some(block),
+                    AudioNext::End => return None,
+                    AudioNext::Idle => {}
+                }
+                assert!(Instant::now() < deadline, "no sound in {WAIT:?}");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+
+        /// Jumps to `to`: the demuxer to the packet before it, the decoder to the target.
+        fn seek(&mut self, to: Timestamp) {
+            self.demuxer.seek(to).unwrap();
+            self.held = None;
+            self.ended = false;
+            self.decoder.flush().unwrap();
+            self.decoder.skip_before(Some(to));
+        }
+
+        /// Everything up to the end: the samples, and the time of the first frame.
+        fn rest(
+            &mut self,
+            channels: usize,
+            rate: u32,
+            what: &str,
+        ) -> (Vec<f32>, Option<Timestamp>) {
+            let mut samples = Vec::new();
+            let mut first = None;
+            let mut expected: Option<i64> = None;
+            let base = self.stream.time_base;
+            while let Some(block) = self.next() {
+                assert_eq!(usize::from(block.channels), channels, "{what}");
+                assert_eq!(block.rate, rate, "{what}");
+                assert!(block.frames() >= 1 && block.frames() <= 16_384, "{what}");
+                assert!(!block.corrupt, "{what}");
+                let pts = block
+                    .pts
+                    .unwrap_or_else(|| panic!("{what}: a block without a time"));
+                assert_eq!(pts.base(), base, "{what}");
+                // The blocks follow each other without a gap: at most the rounding of a tick.
+                if let Some(expected) = expected {
+                    assert!(
+                        (pts.ticks() - expected).abs() <= 1,
+                        "{what}: a block at {} where {expected} was due",
+                        pts.ticks()
+                    );
+                }
+                let frames = samples.len() / channels + block.frames();
+                let start = first.get_or_insert(pts).ticks();
+                // ticks = frames / rate / (num / den), on from the first block.
+                let ticks = i128::from(u32::try_from(frames).unwrap()) * i128::from(base.den())
+                    / (i128::from(rate) * i128::from(base.num()));
+                expected = Some(start + i64::try_from(ticks).unwrap());
+                samples.extend_from_slice(&block.samples);
+                self.decoder.recycle(block);
+            }
+            (samples, first)
+        }
+    }
+
+    /// Where two rows of samples differ first, for a message a person can use.
+    fn same(got: &[f32], wanted: &[f32], what: &str) {
+        assert_eq!(got.len(), wanted.len(), "{what}: number of samples");
+        let differs = got
+            .iter()
+            .zip(wanted)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        if let Some(at) = differs {
+            panic!(
+                "{what}: sample {at} is {} where ffmpeg decodes {}",
+                got[at], wanted[at]
+            );
+        }
+    }
+
+    #[test]
+    fn every_codec_of_the_list_decodes_to_the_samples_ffmpeg_decodes() {
+        for (name, decoder, channels, rate, encode) in MADE {
+            let file = make("whole", name, channels, rate, encode);
+            let wanted = reference(&file);
+            // A second and a half, give or take what a codec pads.
+            assert!(wanted.len() >= channels * rate as usize, "{name}");
+            let mut run = Run::open(&file, &options());
+            assert_eq!(run.decoder.decoder_name(), decoder, "{name}");
+            let (got, first) = run.rest(channels, rate, name);
+            same(&got, &wanted, name);
+            // The sound starts where the file starts: no lead-in of a codec is left in front.
+            let first = first.unwrap();
+            assert_eq!(first.ticks(), 0, "{name}");
+            let stats = run.decoder.stats();
+            assert_eq!(stats.frames, (wanted.len() / channels) as u64, "{name}");
+            assert_eq!((stats.errors, stats.stale), (0, 0), "{name}");
+            assert!(stats.blocks >= 1 && stats.packets >= 1, "{name}");
+            assert_eq!(run.decoder.last_error(), None, "{name}");
+            // Both helpers leave in good order.
+            assert_eq!(run.decoder.close(), Some(0), "{name}");
+            assert_eq!(run.demuxer.close(), Some(0), "{name}");
+        }
+    }
+
+    /// Opus in Matroska: the decoder puts out a lead-in the container wants thrown away, and a
+    /// last packet that is longer than the sound. What comes out is the 24 500 samples the clip
+    /// was made of, not one more.
+    #[test]
+    fn the_lead_in_and_the_padding_of_opus_are_thrown_away() {
+        let file = repository_clip("side-skip.mkv");
+        let wanted = reference(&file);
+        assert_eq!(wanted.len(), 24_500, "one channel, 24 500 samples");
+        let mut run = Run::open(&file, &options());
+        assert_eq!(run.decoder.decoder_name(), "opus");
+        let (got, first) = run.rest(1, 48_000, "side-skip.mkv");
+        same(&got, &wanted, "side-skip.mkv");
+        assert_eq!(
+            first.unwrap().ticks(),
+            0,
+            "the time of the first sample kept"
+        );
+        assert_eq!(run.decoder.close(), Some(0));
+    }
+
+    /// Frames one tick of the stream's time base holds, rounded up: how far the time of a block
+    /// can be from where its first frame really lies, and with it the cut of a jump. Matroska
+    /// counts in milliseconds (48 frames at 48 kHz), MP4 in samples (the cut is exact).
+    fn tick_frames(run: &Run, rate: u32) -> usize {
+        let base = run.stream.time_base;
+        let frames = u64::from(rate) * u64::try_from(base.num()).unwrap();
+        usize::try_from(frames.div_ceil(u64::try_from(base.den()).unwrap())).unwrap()
+    }
+
+    /// The frame of `wanted` at which `got` starts when `got` is its end, checked to be within
+    /// `slack` frames of `frame`.
+    fn landed(got: &[f32], wanted: &[f32], channels: usize, frame: usize, slack: usize) -> usize {
+        assert!(got.len() <= wanted.len() && got.len().is_multiple_of(channels));
+        let at = (wanted.len() - got.len()) / channels;
+        assert!(
+            at.abs_diff(frame) <= slack,
+            "landed on frame {at}, the target is {frame} (within {slack})"
+        );
+        at
+    }
+
+    /// A jump lands on the target: the demuxer goes to a packet at or before it, the decoder cuts
+    /// what lies in front of it, as exactly as the container tells the time (to the sample in
+    /// MP4, to the millisecond in Matroska). For codecs without memory the rest is bit for bit
+    /// the rest of the whole file.
+    #[test]
+    fn a_jump_lands_on_the_target() {
+        for (name, channels, rate, encode) in [
+            (
+                "pcm-s16le.mkv",
+                2,
+                48_000,
+                &["-c:a", "pcm_s16le"] as &[&str],
+            ),
+            (
+                "flac-16.mkv",
+                2,
+                48_000,
+                &["-c:a", "flac", "-sample_fmt", "s16"],
+            ),
+            (
+                "flac-16.mp4",
+                2,
+                48_000,
+                &["-c:a", "flac", "-sample_fmt", "s16"],
+            ),
+        ] {
+            let file = make("jump", name, channels, rate, encode);
+            let wanted = reference(&file);
+            let mut run = Run::open(&file, &options());
+            let tick = tick_frames(&run, rate);
+            // A tick of one frame or less tells the time of every frame: no slack.
+            let slack = if tick <= 1 { 0 } else { tick };
+            assert_eq!(
+                slack == 0,
+                name.ends_with(".mp4"),
+                "{name}: {tick} frames a tick"
+            );
+            // Some sound first, so that the decoder and the ring hold something old.
+            let block = run.next().unwrap();
+            run.decoder.recycle(block);
+            for millis in [700_i64, 100, 1_250] {
+                let to = Timestamp::from_millis(millis)
+                    .rescale(run.stream.time_base)
+                    .unwrap();
+                run.seek(to);
+                let (got, first) = run.rest(channels, rate, name);
+                assert_eq!(first.unwrap(), to, "{name}: the first frame is the target");
+                let frame = usize::try_from(millis).unwrap() * rate as usize / 1000;
+                let at = landed(&got, &wanted, channels, frame, slack);
+                same(
+                    &got,
+                    &wanted[at * channels..],
+                    &format!("{name} from {millis} ms"),
+                );
+            }
+            let stats = run.decoder.stats();
+            assert!(stats.skipped_frames > 0, "{name}: something was cut");
+            assert_eq!(stats.errors, 0, "{name}");
+            assert_eq!(run.decoder.close(), Some(0), "{name}");
+        }
+    }
+
+    /// After a jump in a codec with memory (AAC) the sound is not bit for bit the same at once,
+    /// but it starts at the target and is the same sound: close to the reference once the decoder
+    /// has run in.
+    #[test]
+    fn a_jump_in_aac_starts_at_the_target() {
+        let file = make(
+            "jump-aac",
+            "aac.mkv",
+            2,
+            48_000,
+            &["-c:a", "aac", "-b:a", "96k"],
+        );
+        let wanted = reference(&file);
+        let mut run = Run::open(&file, &options());
+        let to = Timestamp::from_millis(500)
+            .rescale(run.stream.time_base)
+            .unwrap();
+        run.seek(to);
+        let (got, first) = run.rest(2, 48_000, "aac.mkv");
+        assert_eq!(first.unwrap(), to);
+        let at = landed(&got, &wanted, 2, 24_000, tick_frames(&run, 48_000));
+        let rest = &wanted[at * 2..];
+        // Half a second in, the two agree closely but not bit for bit (the decoder has state that
+        // a jump does not restore, such as its noise substitution). The bound tells that apart from
+        // a wrong place: one frame off would differ by more than 0.02 on the 440 Hz channel.
+        let worst = got[48_000..]
+            .iter()
+            .zip(&rest[48_000..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(worst < 8e-3, "differs by {worst}");
+        assert_eq!(run.decoder.close(), Some(0));
+    }
+
+    /// Sound of packets from before a flush never comes out, and the decoder goes on after an
+    /// end: drain, end, flush, the same file again.
+    #[test]
+    fn a_decoder_is_used_again_after_its_end() {
+        let file = make("again", "pcm-s16le.mkv", 2, 48_000, &["-c:a", "pcm_s16le"]);
+        let wanted = reference(&file);
+        let mut run = Run::open(&file, &options());
+        let (got, _) = run.rest(2, 48_000, "first pass");
+        same(&got, &wanted, "first pass");
+        run.seek(Timestamp::new(0, run.stream.time_base));
+        let (got, first) = run.rest(2, 48_000, "second pass");
+        same(&got, &wanted, "second pass");
+        assert_eq!(first.unwrap().ticks(), 0);
+        assert_eq!(run.decoder.close(), Some(0));
+    }
+
+    /// Bytes that are no stream of the codec: the decoder reports errors, the helper lives, and
+    /// nothing that comes out is outside the bounds of a sample.
+    #[test]
+    fn noise_in_place_of_a_stream_is_an_error_and_no_crash() {
+        let mut decoder = AudioDecoder::open(&stream("ac3"), &options()).unwrap();
+        let mut state = 0x9E37_79B9_u32;
+        let mut sent = 0;
+        let deadline = Instant::now() + WAIT;
+        let mut ended = false;
+        while !ended {
+            if sent < 40 && decoder.can_send() {
+                let data: Vec<u8> = (0..700)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        state.to_be_bytes()[0]
+                    })
+                    .collect();
+                let packet = takt_demux::Packet {
+                    data,
+                    ..takt_demux::Packet::default()
+                };
+                assert_eq!(decoder.send(&packet).unwrap(), Sent::Taken);
+                sent += 1;
+                if sent == 40 {
+                    decoder.drain().unwrap();
+                }
+            }
+            match decoder.try_next().unwrap() {
+                AudioNext::Block(block) => {
+                    assert!(
+                        block
+                            .samples
+                            .iter()
+                            .all(|s| s.abs() <= audio_proto::MAX_SAMPLE)
+                    );
+                }
+                AudioNext::End => ended = true,
+                AudioNext::Idle => std::thread::sleep(Duration::from_micros(200)),
+            }
+            assert!(Instant::now() < deadline, "no end in {WAIT:?}");
+        }
+        let stats = decoder.stats();
+        assert_eq!(stats.packets, 40);
+        assert!(stats.errors > 0, "noise is no AC-3: {stats:?}");
+        assert!(decoder.last_error().is_some());
+        assert_eq!(decoder.close(), Some(0), "the helper lived through it");
+    }
+}

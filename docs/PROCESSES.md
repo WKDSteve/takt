@@ -59,6 +59,7 @@ No console window opens for a helper (`CREATE_NO_WINDOW`).
 |---|---|---|---|
 | `takt-demux-helper` | `takt_demux::Demuxer`, one per open file | Parses one container file with libavformat (FFmpeg 9.0, LGPL, dynamically linked) and writes its packets into the ring. It gets the open file as a handle and no path, may use a fixed list of demuxers (Matroska, WebM, the MP4 family) and opens nothing else. | 2 GiB of memory, packets up to 8 MiB, a ring of 16 MiB, 30 s to open a file, 512 MiB of reads without a packet |
 | `takt-decode-helper` | `takt_decode::Decoder`, one per video stream that is decoded in software | Decodes H.264, HEVC and VP9 with libavcodec and AV1 with dav1d (libavcodec's decoder `libdav1d`; FFmpeg 9.0, LGPL, dynamically linked) and writes the pictures into the ring. It gets no file and no handle but its pipes and the ring: the compressed packets come from the parent over the control pipe, at most a fixed number at a time. It decodes the codecs of a fixed list and nothing else. | 3 GiB of memory, packets up to 8 MiB, a ring for three pictures of the stream's size (16 MiB to 1 GiB), 10 s to open the decoder |
+| `takt-audio-decode-helper` | `takt_decode::AudioDecoder`, one per audio stream that is decoded (since 2026-12-24; the player does not start it yet) | Decodes AAC, Opus, AC-3, FLAC and six kinds of PCM with libavcodec's own decoders (FFmpeg 9.0, LGPL, dynamically linked) and writes the sound into the ring as interleaved 32-bit float, in records of at most 16 384 frames. Like the decode helper it gets no file and no handle but its pipes and the ring, takes its packets over the control pipe within a window and decodes the codecs of a fixed list and nothing else. What the container wants thrown away (the lead-in of a codec, the padding at the end) goes with the packet and is cut by libavcodec. The parent checks every record before it uses it and bounds every sample (no NaN, nothing above eight times full scale). | 512 MiB of memory, packets up to 1 MiB, a ring of 4 MiB, 10 s to open the decoder |
 | `takt-ipc-probe` | the tests of `takt-ipc` only | A helper that hangs, floods, lies or dies on demand. Not part of any product. | set by each test |
 
 ### What a packet carries besides its data
@@ -102,6 +103,6 @@ it opens nothing at all.
 An install does not carry the helpers yet (`scripts/build-install.ps1`, the rolling zip): the own
 pipeline plays from a checkout, where cargo puts all three programs into one directory.
 
-`takt-demux-helper --about` and `takt-decode-helper --about` print the FFmpeg they run with (the
-decode helper also which decoder it has for each codec). Started by hand without that argument a
+`takt-demux-helper --about`, `takt-decode-helper --about` and `takt-audio-decode-helper --about`
+print the FFmpeg they run with (the decode helpers also which decoder they have for each codec). Started by hand without that argument a
 helper says that it is started by Takt and exits with code 2.

@@ -20,11 +20,12 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# crate -> the file with the asserts
-CRATES = {
-    "takt-demux": "src/bin/takt-demux-helper/ffi.rs",
-    "takt-decode": "src/bin/takt-decode-helper/ffi.rs",
-}
+# (crate, the file with the asserts): every file is compared with what the layout.c of its crate prints
+CRATES = [
+    ("takt-demux", "src/bin/takt-demux-helper/ffi.rs"),
+    ("takt-decode", "src/bin/takt-decode-helper/ffi.rs"),
+    ("takt-decode", "src/bin/takt-audio-decode-helper/ffi.rs"),
+]
 # (type, field) as the Rust side names it -> the name layout.c prints: the Rust struct renames a reserved word, or
 # names the first member of the union the C struct holds.
 ALIASES = {
@@ -108,7 +109,7 @@ def run():
         print("FFMPEG_DIR is not set", file=sys.stderr)
         return 2
     failed = False
-    for crate, ffi in CRATES.items():
+    for crate, ffi in CRATES:
         try:
             asserts = asserted((ROOT / "crates" / crate / ffi).read_text(encoding="utf-8"))
         except ValueError as err:
@@ -123,7 +124,7 @@ def run():
             subprocess.run(["cc", f"-I{root}/include", str(src), "-o", str(exe)], check=True)
             out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
         bad = problems(asserts, printed(out))
-        print(f"{crate}: {len(asserts)} offsets asserted, {len(bad)} not as the headers say")
+        print(f"{crate} ({Path(ffi).parent.name}): {len(asserts)} offsets asserted, {len(bad)} not as the headers say")
         for line in bad:
             print(f"  {line}")
             failed = True

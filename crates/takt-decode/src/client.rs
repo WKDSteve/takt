@@ -477,7 +477,7 @@ impl Decoder {
 
 /// A helper that died while Windows was loading it for want of a DLL is not a helper that
 /// crashed: it is a build with FFmpeg whose libraries are not where the system looks for them.
-fn missing_libraries(err: IpcError) -> DecodeError {
+pub(crate) fn missing_libraries(err: IpcError) -> DecodeError {
     /// `STATUS_DLL_NOT_FOUND` as the exit code of a process.
     const DLL_NOT_FOUND: i32 = 0xC000_0135_u32.cast_signed();
     match err {
@@ -496,7 +496,7 @@ fn missing_libraries(err: IpcError) -> DecodeError {
 }
 
 /// Ends a helper that sent something impossible and makes the error of it.
-fn condemn(helper: &Helper, err: ProtocolError) -> DecodeError {
+pub(crate) fn condemn(helper: &Helper, err: ProtocolError) -> DecodeError {
     let reason = IpcError::Protocol(err);
     helper.condemn(reason.clone());
     DecodeError::Helper(reason)

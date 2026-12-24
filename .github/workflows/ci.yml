@@ -617,6 +617,10 @@ jobs:
           grep -q "test with_ffmpeg::a_flush_drops_what_was_on_its_way_and_the_new_position_plays ... ok" test.log
           grep -q "test with_ffmpeg::the_backend_plays_every_picture_of_a_file_on_a_clock_that_does_not_drop ... ok" test.log
           grep -q "test with_ffmpeg::the_ffmpeg_of_the_helper_is_an_lgpl_build_with_dav1d ... ok" test.log
+          # And for the sound: samples were decoded and compared with what ffmpeg decodes.
+          grep -q "test with_ffmpeg::every_codec_of_the_list_decodes_to_the_samples_ffmpeg_decodes ... ok" test.log
+          grep -q "test with_ffmpeg::the_lead_in_and_the_padding_of_opus_are_thrown_away ... ok" test.log
+          grep -q "test with_ffmpeg::a_jump_lands_on_the_target ... ok" test.log
       # The cut of the player, with the programs ffmpeg and ffprobe of the same archive: the parts are compared with the
       # source picture by picture. Windows only: the player needs no further packages there.
       - name: Schnitt und Export des Players mit ffmpeg (Windows)

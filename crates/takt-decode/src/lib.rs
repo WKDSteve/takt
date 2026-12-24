@@ -52,6 +52,14 @@
 //! [`SoftwareBackend`] is that loop on a thread of its own behind `takt_backend::VideoBackend`:
 //! the second backend of the player next to libmpv.
 //!
+//! # Sound
+//!
+//! [`AudioDecoder`] is the same arrangement for an audio stream, with a helper program of its own
+//! (`takt-audio-decode-helper`): packets in over the control pipe, blocks of interleaved `f32`
+//! back through the ring ([`audio_proto`], [`audio_intake`]). It decodes the codecs of
+//! [`audio_proto::CODECS`] (AAC, Opus, AC-3, FLAC, PCM) and hands the samples the container wants
+//! thrown away (the lead-in of a codec, the padding at the end) to libavcodec with the packet.
+//!
 //! # The frame pool
 //!
 //! Pictures land in a pool of fixed size ([`Options::pool_frames`]). When every frame is out, the
@@ -82,6 +90,7 @@
 
 #![forbid(unsafe_code)]
 
+mod audio_client;
 pub mod audio_intake;
 pub mod audio_proto;
 mod backend;
@@ -91,6 +100,7 @@ pub mod fuzzing;
 pub mod intake;
 pub mod proto;
 
+pub use audio_client::{AUDIO_HELPER_NAME, AudioDecoder, AudioNext, AudioOptions};
 pub use audio_intake::{AudioBlock, AudioStats};
 pub use backend::{BackendOptions, PipelineStats, SoftwareBackend};
 pub use client::{DecodeError, Decoder, HELPER_NAME, Next, Options, Sent};
