@@ -578,8 +578,11 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    `cargo test -p takt-demux -p takt-decode` mit den Bindings gegen die echte Bibliothek, und die Offsets beider
    Hilfsprozesse gegen die Header (`scripts/check-layout-offsets.py`). Ein Zielgerät gibt es weiterhin nicht
    (kein Handlauf, nur CI); Limits gehören zu `takt/takt-ipc-os-sandbox`.
-3. **Unter Unix erbt ein Hilfsprozess**, was im Hauptprozess ohne close-on-exec offen ist. std öffnet alles
-   mit dem Flag; eine C-Bibliothek im Hauptprozess (libmpv) muss das nicht tun (`takt/takt-ipc-os-sandbox`).
+3. **Unter Unix erbte ein Hilfsprozess**, was im Hauptprozess ohne close-on-exec offen ist (erledigt am
+   2026-12-25, `takt/takt-ipc-os-sandbox`): std öffnet alles mit dem Flag, eine C-Bibliothek im Hauptprozess
+   (libmpv) muss das nicht tun. Jetzt setzt das Kind vor `exec` das Flag auf alles ab Deskriptor 3
+   (`close_range` unter Linux ab 5.11, sonst einzeln bis zum Limit offener Dateien, höchstens bis 65 536) und
+   nimmt es nur von den genannten wieder weg: Ring und übergebene Dateien.
 4. **Zwischen Start und Job-Zuweisung** läuft ein Hilfsprozess unter Windows einen Augenblick ohne Job; er hat
    bis dahin nichts Fremdes gelesen (die Datei liest er erst nach dem Handshake).
 5. **Polling statt Ereignis**: ein leerer oder voller Ring wird mit Pausen bis 1 ms abgefragt. Für einen

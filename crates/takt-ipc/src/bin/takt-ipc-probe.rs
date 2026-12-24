@@ -17,6 +17,7 @@
 //! | `alloc` | tries to reserve 1 GiB and reports whether it got it |
 //! | `spawn` | tries to start a process and reports whether it could |
 //! | `file` | answers with the first bytes of the file it inherited |
+//! | `fd` | reports whether the descriptor its second argument names is open in it (Unix) |
 //! | `slow` | takes a second and a half to say hello, then behaves like `echo` |
 //! | `nest` | starts another probe in mode `deaf` as its own helper and reports that probe's process id |
 //!
@@ -114,6 +115,15 @@ fn main() -> ExitCode {
                 .and_then(|mut file| file.read(&mut head).ok())
                 .unwrap_or(0);
             let _ = ctx.send(REPLY, 0, &head[..n]);
+            serve(&mut ctx, ring)
+        }
+        "fd" => {
+            // `/dev/fd` lists the descriptors of the process that looks.
+            let open = std::env::args_os()
+                .nth(2)
+                .and_then(|arg| arg.into_string().ok())
+                .is_some_and(|fd| std::path::Path::new(&format!("/dev/fd/{fd}")).exists());
+            let _ = ctx.send(REPLY, 0, &[u8::from(open)]);
             serve(&mut ctx, ring)
         }
         "nest" => {

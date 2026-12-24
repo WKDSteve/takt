@@ -365,3 +365,56 @@ fn dropping_the_helper_ends_the_process() {
     drop(helper);
     assert!(gone_within(pid, Duration::from_secs(10)));
 }
+
+/// A descriptor of this process that a child inherits: what a C library leaves behind when it
+/// opens something without close-on-exec.
+#[cfg(unix)]
+mod leak {
+    #![allow(unsafe_code)]
+
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// A copy of a descriptor of `/dev/null` without the close-on-exec flag, at a number far above
+    /// the ones a fresh process hands out by itself.
+    pub fn inheritable() -> OwnedFd {
+        let null = File::open("/dev/null").unwrap();
+        // SAFETY: duplicates a descriptor this function owns; the kernel picks a free number.
+        let raw = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 200) };
+        assert_ne!(raw, -1, "no copy of the descriptor");
+        // SAFETY: the copy was made above and belongs to nobody else.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+}
+
+// What the parent holds open without close-on-exec (a C library does not always set the flag)
+// must not reach a helper: it gets its pipes, its ring and the files named for it.
+#[cfg(unix)]
+#[test]
+fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {
+    use std::os::fd::AsRawFd;
+
+    let leaked = leak::inheritable();
+    let number = leaked.as_raw_fd().to_string();
+    // The descriptor does reach a child that is started without the care of a helper.
+    let reaches = Command::new("sh")
+        .args(["-c", &format!("test -e /dev/fd/{number}")])
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        reaches,
+        "the descriptor is not inheritable: the test proves nothing"
+    );
+
+    let (mut helper, _reader) = probe("fd").arg(&number).spawn_reading().unwrap();
+    let reply = helper.recv(Duration::from_secs(20)).unwrap();
+    assert_eq!(reply.payload, [0], "the helper sees descriptor {number}");
+    assert_eq!(helper.shutdown(), Some(0));
+    drop(leaked);
+}
+
+#[cfg(not(unix))]
+#[test]
+#[ignore = "SKIP: descriptors without close-on-exec are a matter of Unix"]
+fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {}
