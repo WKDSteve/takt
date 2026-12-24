@@ -639,13 +639,84 @@ struct Playing {
     /// The audio streams of the file, as the demuxer listed them.
     audio_streams: Vec<StreamInfo>,
     tracks: Vec<AudioTrack>,
+    /// The sound of the file as it is handed out, shared with the taps.
+    sound: Arc<Mutex<AudioOut>>,
+}
+
+/// The sound the thread decoded, and what of it is handed out.
+struct AudioOut {
     /// The stream whose sound is decoded.
     selected: Option<u32>,
-    audio: Receiver<AudioMessage>,
+    rx: Receiver<AudioMessage>,
+    commands: Sender<Command>,
     /// The tag sound must carry to be handed out: a new one with every jump and every choice.
-    audio_tag: u64,
+    tag: u64,
     /// The start of the file in the unit of the selected stream: the sound counts from zero too.
-    audio_start: Option<Timestamp>,
+    start: Option<Timestamp>,
+}
+
+impl AudioOut {
+    fn next(&mut self) -> Option<AudioEvent> {
+        self.selected?;
+        loop {
+            match self.rx.try_recv().ok()? {
+                AudioMessage::Block(tag, mut block) if tag == self.tag => {
+                    // From zero at the start of the file, as the pictures.
+                    if let (Some(pts), Some(start)) = (block.pts, self.start) {
+                        block.pts = Some(pts.offset(start.ticks().saturating_neg()).unwrap_or(pts));
+                    }
+                    return Some(AudioEvent::Block(block));
+                }
+                AudioMessage::End(tag) if tag == self.tag => return Some(AudioEvent::End),
+                AudioMessage::Failed(tag, why) if tag == self.tag => {
+                    self.selected = None;
+                    return Some(AudioEvent::Failed(why));
+                }
+                // From before the last jump or of the track before.
+                AudioMessage::Block(_, block) => {
+                    let _ = self.commands.send(Command::Recycle(block));
+                }
+                AudioMessage::End(_) | AudioMessage::Failed(..) => {}
+            }
+        }
+    }
+}
+
+/// The sound of the file that is open, for a thread of its own: what
+/// [`SoftwareBackend::next_audio`] hands out, without the backend. A caller that fills the
+/// device from a thread other than the one that shows the pictures holds one of these; it
+/// ends with the file (nothing comes any more).
+///
+/// A jump and a choice of track are made at the backend. Whoever must not hand sound of the
+/// place before to the device after one holds its own lock around the jump and the fetching.
+#[derive(Clone)]
+pub struct AudioTap(Arc<Mutex<AudioOut>>);
+
+impl std::fmt::Debug for AudioTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioTap").finish_non_exhaustive()
+    }
+}
+
+impl AudioTap {
+    /// As [`SoftwareBackend::next_audio`].
+    #[must_use]
+    pub fn next_audio(&self) -> Option<AudioEvent> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).next()
+    }
+
+    /// As [`SoftwareBackend::recycle_audio`].
+    pub fn recycle_audio(&self, block: AudioBlock) {
+        let out = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Without a thread there is nobody to keep it for.
+        let _ = out.commands.send(Command::Recycle(block));
+    }
+}
+
+impl Playing {
+    fn sound(&self) -> std::sync::MutexGuard<'_, AudioOut> {
+        self.sound.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Playing {
@@ -717,8 +788,15 @@ impl Drop for Playing {
         self.commands = commands;
         let (_, messages) = std::sync::mpsc::sync_channel(1);
         self.messages = messages;
-        let (_, audio) = std::sync::mpsc::sync_channel(1);
-        self.audio = audio;
+        // A tap may outlive the file: it holds the two ends of the sound no longer either.
+        {
+            let (commands, _) = std::sync::mpsc::channel();
+            let (_, audio) = std::sync::mpsc::sync_channel(1);
+            let mut out = self.sound();
+            out.selected = None;
+            out.commands = commands;
+            out.rx = audio;
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -800,7 +878,18 @@ impl SoftwareBackend {
     /// The stream whose sound is decoded.
     #[must_use]
     pub fn selected_audio(&self) -> Option<u32> {
-        self.playing.as_ref().and_then(|playing| playing.selected)
+        self.playing
+            .as_ref()
+            .and_then(|playing| playing.sound().selected)
+    }
+
+    /// The sound of the file that is open for a thread of its own (see [`AudioTap`]); `None`
+    /// without a file.
+    #[must_use]
+    pub fn audio_tap(&self) -> Option<AudioTap> {
+        self.playing
+            .as_ref()
+            .map(|playing| AudioTap(Arc::clone(&playing.sound)))
     }
 
     /// Decodes the sound of the stream `index` from here on, or of none. The sound that comes
@@ -839,46 +928,26 @@ impl SoftwareBackend {
                 Some(Box::new(stream.clone()))
             }
         };
-        playing.audio_start = stream.as_ref().and_then(|stream| {
+        let start = stream.as_ref().and_then(|stream| {
             Timestamp::new(playing.start_ticks, playing.time_base).rescale(stream.time_base)
         });
-        playing.selected = index;
-        playing.audio_tag += 1;
+        let tag = {
+            let mut out = playing.sound();
+            out.start = start;
+            out.selected = index;
+            out.tag += 1;
+            out.tag
+        };
         playing
             .commands
-            .send(Command::Audio {
-                stream,
-                tag: playing.audio_tag,
-            })
+            .send(Command::Audio { stream, tag })
             .map_err(|_| takt_core::Error::Backend("sound: the decoder thread ended".to_owned()))
     }
 
     /// The next block of the selected track if one is decoded, the end of its sound, or why it
     /// is over. Does not wait. `None` when nothing is there (yet) or no track is selected.
     pub fn next_audio(&mut self) -> Option<AudioEvent> {
-        let playing = self.playing.as_mut()?;
-        playing.selected?;
-        loop {
-            match playing.audio.try_recv().ok()? {
-                AudioMessage::Block(tag, mut block) if tag == playing.audio_tag => {
-                    // From zero at the start of the file, as the pictures.
-                    if let (Some(pts), Some(start)) = (block.pts, playing.audio_start) {
-                        block.pts = Some(pts.offset(start.ticks().saturating_neg()).unwrap_or(pts));
-                    }
-                    return Some(AudioEvent::Block(block));
-                }
-                AudioMessage::End(tag) if tag == playing.audio_tag => return Some(AudioEvent::End),
-                AudioMessage::Failed(tag, why) if tag == playing.audio_tag => {
-                    playing.selected = None;
-                    return Some(AudioEvent::Failed(why));
-                }
-                // From before the last jump or of the track before.
-                AudioMessage::Block(_, block) => {
-                    let _ = playing.commands.send(Command::Recycle(block));
-                }
-                AudioMessage::End(_) | AudioMessage::Failed(..) => {}
-            }
-        }
+        self.playing.as_ref()?.sound().next()
     }
 
     /// Gives the memory of a block back for the blocks to come.
@@ -1051,6 +1120,7 @@ impl VideoBackend for SoftwareBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .decoder = decoder.decoder_name().to_owned();
         let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let sound_commands = command_tx.clone();
         let (message_tx, message_rx) = std::sync::mpsc::sync_channel(self.options.queue.max(1));
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(AUDIO_QUEUE);
         // The track asked for with the file: its decoder is there before the first packet is
@@ -1112,10 +1182,13 @@ impl VideoBackend for SoftwareBackend {
             shown: None,
             audio_streams,
             tracks,
-            selected,
-            audio: audio_rx,
-            audio_tag: 0,
-            audio_start,
+            sound: Arc::new(Mutex::new(AudioOut {
+                selected,
+                rx: audio_rx,
+                commands: sound_commands,
+                tag: 0,
+                start: audio_start,
+            })),
         });
         Ok(info)
     }
@@ -1145,14 +1218,18 @@ impl VideoBackend for SoftwareBackend {
         playing.ended = false;
         playing.first = true;
         playing.last_ticks = Some(first.ticks().saturating_sub(playing.frame_ticks));
-        playing.audio_tag += 1;
+        let audio_tag = {
+            let mut out = playing.sound();
+            out.tag += 1;
+            out.tag
+        };
         playing
             .commands
             .send(Command::Seek {
                 to: target,
                 first: Some(first),
                 generation: playing.generation,
-                audio_tag: playing.audio_tag,
+                audio_tag,
             })
             .map_err(|_| takt_core::Error::Backend("seek: the decoder thread ended".to_owned()))
     }

@@ -11,6 +11,7 @@
 //!
 //! A file with sound of its own ([`start_file`]) has no such feeder: its ring
 //! is a timeline behind a gate (`takt_audio::Gate`), filled by the session
+//! and by a thread of its own (a minimized window makes no pass)
 //! through a [`Feed`] with what the file sounds like, and silent where the
 //! file is. The simulated path of a file runs the same callback on a thread,
 //! every 10 ms into a buffer nobody hears, so that the sound takes the same
@@ -41,8 +42,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 const MAX_EXTRAPOLATION_NANOS: u64 = 20_000_000;
 /// Stock of the ring: 100 ms of stereo.
 const RING_FRAMES: usize = 4_800;
-/// Stock of the ring of a file's sound: half a second of stereo. The session
-/// fills it once a picture; this is how long it may be late.
+/// Stock of the ring of a file's sound: half a second of stereo. A thread
+/// fills it every few milliseconds; this is how long it may be late.
 const FILE_RING_FRAMES: usize = 24_000;
 /// Frames per period of the simulated callback (10 ms).
 const PERIOD_FRAMES: u64 = 480;

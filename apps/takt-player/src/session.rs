@@ -29,8 +29,8 @@
 //! [`Session::clock`] and cannot keep the old one.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use takt_audio::OutputStats;
 use takt_backend::{BackendStats, NullBackend, Pattern, SeekMode, VideoBackend};
@@ -40,7 +40,7 @@ use takt_core::{
     TransferFunction,
 };
 
-use takt_decode::{AudioEvent, AudioTrack, BackendOptions, Layout, SoftwareBackend};
+use takt_decode::{AudioEvent, AudioTap, AudioTrack, BackendOptions, Layout, SoftwareBackend};
 
 use crate::audio::{self, AudioPath};
 #[cfg(takt_libmpv)]
@@ -207,8 +207,13 @@ struct Own {
     audio_line: String,
     source: SoftwareBackend,
     info: takt_backend::MediaInfo,
-    /// Fills the ring of the device with the sound of the track that plays.
-    feed: Feed,
+    /// Fills the ring of the device with the sound of the track that plays;
+    /// shared with the thread that does so while the interface makes no pass.
+    fed: Arc<Mutex<Fed>>,
+    /// Where the sound comes from, for that thread and for this one.
+    tap: Option<AudioTap>,
+    /// That thread; it ends with the file.
+    feeder: Option<Feeder>,
     /// What a new sound path is built with, after the device was lost.
     time: Arc<SystemMonotonic>,
     silent: bool,
@@ -219,19 +224,112 @@ struct Own {
     limit_told: bool,
 }
 
+/// The feed of the sound and what it has to tell the session. A window that
+/// is minimized gets no pass of the interface (on Windows no redraw comes),
+/// and a ring filled once a picture would run dry in half a second while the
+/// person only listens. So a thread fills it as well, every few milliseconds,
+/// and both hold this lock: around a pass, and around a jump together with
+/// the new start, so that no sound of the place before reaches the new
+/// timeline. What only the session can act on (the clock, a new sound path)
+/// is kept in `told` until its next pass.
+struct Fed {
+    feed: Feed,
+    /// A start has reached the device, or gave up: not acted on yet.
+    told: Option<Tick>,
+}
+
+impl Fed {
+    /// Hands the feed the sound that is decoded and moves it on.
+    fn pump(&mut self, tap: Option<&AudioTap>) {
+        while let Some(tap) = tap
+            && self.feed.wants()
+        {
+            match tap.next_audio() {
+                Some(AudioEvent::Block(block)) => {
+                    self.feed.push(&block);
+                    tap.recycle_audio(block);
+                }
+                Some(AudioEvent::End) => self.feed.end(),
+                Some(AudioEvent::Failed(why)) => {
+                    eprintln!("takt-player: sound: {why}");
+                    self.feed.end();
+                }
+                None => break,
+            }
+        }
+        match self.feed.tick(std::time::Instant::now()) {
+            told @ (Tick::Started(_) | Tick::Stalled) => self.told = Some(told),
+            Tick::Idle | Tick::Waiting => {}
+        }
+    }
+}
+
+fn locked(fed: &Mutex<Fed>) -> std::sync::MutexGuard<'_, Fed> {
+    fed.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How often the thread of the sound makes a pass: the ring holds half a
+/// second, a pass moves what is decoded.
+const FEEDER_PERIOD: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// The thread that feeds the sound of a file; dropping it ends it.
+struct Feeder {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Feeder {
+    /// `None` when the system gives no thread: the sound is then fed once a
+    /// pass of the interface only.
+    fn start(fed: Arc<Mutex<Fed>>, tap: AudioTap) -> Option<Self> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("takt-sound-feed".to_owned())
+            .spawn(move || {
+                while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    locked(&fed).pump(Some(&tap));
+                    std::thread::sleep(FEEDER_PERIOD);
+                }
+            });
+        match thread {
+            Ok(thread) => Some(Self {
+                stop,
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                eprintln!("takt-player: sound: no thread to feed it ({e})");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Feeder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 impl Own {
     /// Starts the sound of the track that plays at `at`, after an open, a
     /// jump or a change of track: the clock is held there until the first
     /// frame of the sound is on its way out (`pump_sound`). Paused, nothing
     /// starts before the resume. Without a track the clock is left alone.
-    fn start_sound(&mut self, at: Timestamp, paused: bool) {
+    /// The caller holds the lock of the feed since before the jump.
+    fn start_sound(&mut self, fed: &mut Fed, at: Timestamp, paused: bool) {
+        fed.told = None;
         if self.source.selected_audio().is_none() {
-            self.feed.stop();
+            fed.feed.stop();
             return;
         }
-        self.feed.begin(at, std::time::Instant::now());
+        fed.feed.begin(at, std::time::Instant::now());
         if paused {
-            self.feed.pause();
+            fed.feed.pause();
         } else {
             self.clock.hold(at);
         }
@@ -263,7 +361,9 @@ impl Own {
         self.clock.set_paused(paused);
         self.audio_line = audio.describe();
         self.audio = audio;
-        self.feed = feed;
+        let shared = Arc::clone(&self.fed);
+        let mut fed = locked(&shared);
+        fed.feed = feed;
         self.audio.set_volume(self.volume);
         eprintln!(
             "takt-player: sound: {why}; playing on with {}",
@@ -275,7 +375,7 @@ impl Own {
                 eprintln!("takt-player: sound: {e}");
             }
         }
-        self.start_sound(at, paused);
+        self.start_sound(&mut fed, at, paused);
     }
 
     /// Hands the feed the sound that is decoded, once a pass, and releases
@@ -284,22 +384,13 @@ impl Own {
         if let Some(why) = self.audio.lost() {
             self.rebuild_sound(&why);
         }
-        while self.feed.wants() {
-            match self.source.next_audio() {
-                Some(AudioEvent::Block(block)) => {
-                    self.feed.push(&block);
-                    self.source.recycle_audio(block);
-                }
-                Some(AudioEvent::End) => self.feed.end(),
-                Some(AudioEvent::Failed(why)) => {
-                    eprintln!("takt-player: sound: {why}");
-                    self.feed.end();
-                }
-                None => break,
-            }
-        }
-        match self.feed.tick(std::time::Instant::now()) {
-            Tick::Started(at) => {
+        let told = {
+            let mut fed = locked(&self.fed);
+            fed.pump(self.tap.as_ref());
+            fed.told.take()
+        };
+        match told {
+            Some(Tick::Started(at)) => {
                 // The device position of the first frame, the latency taken off: the
                 // audio master clock is there when that frame is heard.
                 let at = i64::try_from(at)
@@ -310,8 +401,8 @@ impl Own {
             }
             // A device that does not call back sets no clock either: waiting for it
             // again at every start would hold the film each time.
-            Tick::Stalled => self.rebuild_sound("the device does not answer"),
-            Tick::Idle | Tick::Waiting => {}
+            Some(Tick::Stalled) => self.rebuild_sound("the device does not answer"),
+            Some(Tick::Idle | Tick::Waiting) | None => {}
         }
     }
 
@@ -324,19 +415,21 @@ impl Own {
             self.clock.set_paused(paused);
         } else if paused {
             self.clock.set_paused(true);
-            self.feed.pause();
+            locked(&self.fed).feed.pause();
         } else {
             // The clock starts with the sound again, from where it stands.
             let at = self.clock.now();
             self.clock.hold(at);
             self.clock.set_paused(false);
             let now = std::time::Instant::now();
-            if !self.feed.resume(at, now) {
+            let mut fed = locked(&self.fed);
+            fed.told = None;
+            if !fed.feed.resume(at, now) {
                 // The feed has that sound no more: decode it again.
                 if let Err(e) = self.source.seek(at, SeekMode::Exact) {
                     eprintln!("takt-player: resume: {e}");
                 }
-                self.feed.begin(at, now);
+                fed.feed.begin(at, now);
             }
         }
     }
@@ -344,6 +437,8 @@ impl Own {
     /// Plays the audio stream `index` of the file, or none, from where the
     /// clock stands.
     fn select_audio(&mut self, index: Option<u32>, paused: bool) -> Result<(), String> {
+        let shared = Arc::clone(&self.fed);
+        let mut fed = locked(&shared);
         self.source.select_audio(index).map_err(|e| e.to_string())?;
         // The thread is ahead of what is shown: back to where the clock is.
         let at = self.clock.now();
@@ -355,7 +450,7 @@ impl Own {
             let now = self.clock.inner().now();
             self.clock.release_at(now);
         }
-        self.start_sound(at, paused);
+        self.start_sound(&mut fed, at, paused);
         Ok(())
     }
 
@@ -602,7 +697,9 @@ impl Session {
                 audio,
                 source,
                 info,
-                feed,
+                fed: Arc::new(Mutex::new(Fed { feed, told: None })),
+                tap: None,
+                feeder: None,
                 time: Arc::clone(&self.time),
                 silent: self.silent,
                 volume: self.volume,
@@ -617,7 +714,13 @@ impl Session {
             let (start, paused) = (Timestamp::from_millis(0), self.paused);
             own.clock.seek(start);
             own.clock.set_paused(paused);
-            own.start_sound(start, paused);
+            let shared = Arc::clone(&own.fed);
+            own.start_sound(&mut locked(&shared), start, paused);
+            own.tap = own.source.audio_tap();
+            own.feeder = own
+                .tap
+                .clone()
+                .and_then(|tap| Feeder::start(Arc::clone(&own.fed), tap));
             self.kind = Kind::Own(own);
         }))
     }
@@ -974,8 +1077,10 @@ impl Session {
             // the clock waits there until the sound of the target plays.
             Kind::Own(own) => {
                 own.clock.seek(to);
+                let shared = Arc::clone(&own.fed);
+                let mut fed = locked(&shared);
                 let done = own.source.seek(to, SeekMode::Exact);
-                own.start_sound(to, paused);
+                own.start_sound(&mut fed, to, paused);
                 done
             }
         };
@@ -1245,7 +1350,7 @@ impl Session {
                 } else {
                     "silence: no sound track plays".to_owned()
                 };
-                let kept = own.feed.stats();
+                let kept = locked(&own.fed).feed.stats();
                 format!(
                     "{} ({sound}; {}; holes {} frames, dropped {}, unconverted blocks {})",
                     own.audio_line,
@@ -1915,6 +2020,63 @@ mod tests {
         played_to(&mut session, held + 100);
     }
 
+    /// The first frame of every click in what a device was handed: sound after at least
+    /// 100 ms of silence.
+    #[cfg(takt_ffmpeg)]
+    fn clicks_in(heard: &[f32]) -> Vec<usize> {
+        let mut clicks = Vec::new();
+        let mut quiet = 4_800;
+        for (position, sample) in heard.iter().enumerate() {
+            if sample.abs() > 0.01 {
+                if quiet >= 4_800 {
+                    clicks.push(position);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        clicks
+    }
+
+    /// A minimized window gets no pass of the interface, and the person goes on listening:
+    /// the sound is fed without one. The ring holds half a second; here nothing asks the
+    /// session for 2.2 s, and the clicks of the seconds in between reach the device.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_sound_is_fed_while_nobody_asks_for_a_picture() {
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        played_to(&mut session, 300);
+        let before = session.now_millis();
+
+        std::thread::sleep(std::time::Duration::from_millis(2_200));
+
+        let Kind::Own(own) = &session.kind else {
+            panic!("the own pipeline plays");
+        };
+        let clicks = clicks_in(&own.audio.heard());
+        assert!(
+            clicks.len() >= 3,
+            "the clicks of 0, 1 and 2 s were to be heard, {} came",
+            clicks.len()
+        );
+        // A second of the file apart, on the device: no hole in between.
+        assert_eq!(clicks[2] - clicks[1], 48_000);
+        assert!(session.now_millis() >= before + 2_000, "the clock went on");
+        // And the session finds the film where the sound is.
+        played_to(&mut session, before + 2_300);
+    }
+
     /// The A/V offset of the own pipeline, measured without a device and without a screen:
     /// `tests/data/sync-flash-click.mkv` shows a white picture and plays a click at the start
     /// of every second (160x90 at 30 Hz, FLAC; `scripts/make-sync-clip.py` describes the
@@ -1975,25 +2137,17 @@ mod tests {
         let offset = own.clock.offset_nanos();
         let heard = own.audio.heard();
         let decoded = own.source.pipeline_stats();
-        let device = (own.feed.stats(), decoded.audio, decoded.audio_error.clone());
+        let device = (
+            locked(&own.fed).feed.stats(),
+            decoded.audio,
+            decoded.audio_error.clone(),
+        );
         let callback = own.audio.simulated_stats().unwrap();
         // Nothing was put in place by force and every packet was decoded.
         assert_eq!(device.0.gap_frames, 0, "{device:?}");
         assert_eq!((device.1.packets, device.1.errors), (282, 0), "{device:?}");
 
-        // The first frame of every click: sound after at least 100 ms of silence.
-        let mut clicks = Vec::new();
-        let mut quiet = 4_800;
-        for (position, sample) in heard.iter().enumerate() {
-            if sample.abs() > 0.01 {
-                if quiet >= 4_800 {
-                    clicks.push(position);
-                }
-                quiet = 0;
-            } else {
-                quiet += 1;
-            }
-        }
+        let clicks = clicks_in(&heard);
         // On a machine under load a picture that is late is left out, and sound whose place
         // has passed is dropped: what is measured is what came, and some of it must have.
         assert!(clicks.len() >= 2, "{} of 6 clicks", clicks.len());

@@ -959,6 +959,58 @@ mod with_ffmpeg {
         assert_eq!(played.pictures, PICTURES);
     }
 
+    /// A tap hands out the sound of the file on another thread, the same blocks the backend
+    /// would, and nothing once the file is closed (which does not wait for the tap).
+    #[test]
+    fn a_tap_hands_out_the_sound_on_another_thread() {
+        let file = film("backend-tap");
+        let wanted = reference(&file);
+        let mut options = backend_options();
+        options.sound = true;
+        let mut backend = SoftwareBackend::new(options);
+        assert!(backend.audio_tap().is_none(), "no file, no tap");
+        backend.open(file.to_str().unwrap()).unwrap();
+        let tap = backend.audio_tap().unwrap();
+        let fetch = {
+            let tap = tap.clone();
+            std::thread::spawn(move || {
+                let mut frames = 0;
+                let asked = Instant::now();
+                loop {
+                    match tap.next_audio() {
+                        Some(takt_decode::AudioEvent::Block(block)) => {
+                            frames += block.samples.len() / usize::from(block.channels);
+                            tap.recycle_audio(block);
+                        }
+                        Some(takt_decode::AudioEvent::End) => return Ok(frames),
+                        Some(takt_decode::AudioEvent::Failed(why)) => return Err(why),
+                        None => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                    if asked.elapsed() > Duration::from_secs(30) {
+                        return Err("no end of the sound in 30 s".to_owned());
+                    }
+                }
+            })
+        };
+        // The pictures on this thread, as a player shows them.
+        let clock = Late;
+        let asked = Instant::now();
+        while !backend.is_eof() {
+            assert!(asked.elapsed() < Duration::from_secs(30));
+            if backend.next_frame(&clock).unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let frames = fetch.join().unwrap().unwrap();
+        assert!(
+            frames.abs_diff(wanted.len() / 2) <= 2_048,
+            "{frames} frames of AAC for 1.5 s"
+        );
+        // Closed with the tap alive: the close returns, the tap is empty.
+        drop(backend);
+        assert!(tap.next_audio().is_none());
+    }
+
     /// The sound does not wait for the pictures: with no picture fetched, the decoder of the
     /// pictures is full after a few packets, and the thread reads on for the sound.
     #[test]
