@@ -66,10 +66,12 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|dir| dir.parent())
         .ok_or("no directory above this program")?;
     let helper = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let opening = Instant::now();
     let mut demuxer = Demuxer::open_path(
         &args.file,
         &takt_demux::Options::new(helper(takt_demux::HELPER_NAME)),
     )?;
+    let demuxer_up = opening.elapsed();
     let stream = demuxer
         .info()
         .streams
@@ -77,6 +79,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         .find(|stream| stream.kind == StreamKind::Video)
         .ok_or("the file has no picture")?
         .clone();
+    let opening = Instant::now();
     let mut decoder = Decoder::open(
         &stream,
         &Options {
@@ -86,6 +89,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             ..Options::new(helper(takt_decode::HELPER_NAME))
         },
     )?;
+    let decoder_up = opening.elapsed();
     let video = stream.video.clone().unwrap_or_default();
     println!(
         "{}: {} {}x{} {}, decoder {}",
@@ -96,6 +100,9 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         video.pixel_format,
         decoder.decoder_name()
     );
+    // From the start of each helper to its answer: the process, its libraries, the handshake and
+    // (demuxer) the head of the file or (decoder) the codec.
+    println!("helpers up: demuxer after {demuxer_up:?}, decoder after {decoder_up:?}");
 
     let started = Instant::now();
     let mut held: VecDeque<(Instant, Decoded)> = VecDeque::new();
