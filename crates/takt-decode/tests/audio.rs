@@ -147,8 +147,11 @@ mod with_ffmpeg {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    use takt_backend::VideoBackend;
     use takt_core::Timestamp;
-    use takt_decode::{AudioBlock, AudioNext, Sent, audio_proto};
+    use takt_decode::{
+        AudioBlock, AudioEvent, AudioNext, BackendOptions, Sent, SoftwareBackend, audio_proto,
+    };
     use takt_demux::{Demuxer, Event};
 
     const WAIT: Duration = Duration::from_secs(30);
@@ -631,6 +634,286 @@ mod with_ffmpeg {
             .fold(0.0_f32, f32::max);
         assert!(worst < 8e-3, "differs by {worst}");
         assert_eq!(run.decoder.close(), Some(0));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The software backend: the pump feeds the sound along with the pictures.
+
+    /// A clock for which every picture is due and none is dropped: the film runs through.
+    struct Late;
+
+    impl takt_clock::Clock for Late {
+        fn kind(&self) -> takt_clock::ClockKind {
+            takt_clock::ClockKind::Timeline
+        }
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(3_600_000)
+        }
+        fn until_nanos(&self, pts: Timestamp) -> i64 {
+            pts.rescale(Rational::NANOS).map_or(0, Timestamp::ticks) - 3_600_000_000_000
+        }
+        fn may_drop(&self) -> bool {
+            false
+        }
+    }
+
+    /// Pictures of the film every test here plays: `decode-h264.mp4`, 2 s at 25 Hz.
+    const PICTURES: usize = 50;
+
+    /// The film of these tests: the pictures of a clip of the repository, copied, with two
+    /// tracks of the tones made here (1.5 s): FLAC in stereo (German, with a title) and AAC
+    /// (English, the default of the file).
+    fn film(test: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("audio-clips")
+            .join(test);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("film.mkv");
+        let pictures = repository_clip("decode-h264.mp4");
+        let source = tones(2, 48_000);
+        let mut args: Vec<&std::ffi::OsStr> = vec!["-y".as_ref(), "-i".as_ref()];
+        args.push(pictures.as_os_str());
+        args.extend(["-f", "lavfi", "-i"].map(AsRef::<std::ffi::OsStr>::as_ref));
+        args.push(source.as_ref());
+        args.extend(
+            [
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-c:v",
+                "copy",
+                "-c:a:0",
+                "flac",
+                "-sample_fmt:a:0",
+                "s16",
+                "-c:a:1",
+                "aac",
+                "-b:a:1",
+                "96k",
+                "-metadata:s:a:0",
+                "language=deu",
+                "-metadata:s:a:0",
+                "title=Stereo",
+                "-metadata:s:a:1",
+                "language=eng",
+                "-disposition:a:0",
+                "0",
+                "-disposition:a:1",
+                "default",
+                "-bitexact",
+            ]
+            .map(AsRef::<std::ffi::OsStr>::as_ref),
+        );
+        args.push(file.as_os_str());
+        run_ffmpeg(&args);
+        file
+    }
+
+    fn backend_options() -> BackendOptions {
+        let helpers = Path::new(env!("CARGO_BIN_EXE_takt-audio-decode-helper"))
+            .parent()
+            .unwrap();
+        // The demux helper must be there.
+        let _ = demux_options();
+        BackendOptions::in_dir(helpers)
+    }
+
+    /// What a backend handed out until the end of the film and of its sound.
+    struct Played {
+        samples: Vec<f32>,
+        /// The time of the first block of sound.
+        sound_from: Option<Timestamp>,
+        pictures: usize,
+        /// The time of the first picture.
+        picture_from: Option<Timestamp>,
+        failed: Option<String>,
+    }
+
+    /// Plays to the end: every picture as soon as it is there, every block of sound. `sound`
+    /// says whether an end of the sound is waited for.
+    fn play(backend: &mut SoftwareBackend, sound: bool) -> Played {
+        let mut played = Played {
+            samples: Vec::new(),
+            sound_from: None,
+            pictures: 0,
+            picture_from: None,
+            failed: None,
+        };
+        let mut sound_over = !sound;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let mut idle = true;
+            if let Some(frame) = backend.next_frame(&Late).unwrap() {
+                played.pictures += 1;
+                played.picture_from.get_or_insert(frame.get().meta().pts);
+                idle = false;
+            }
+            match backend.next_audio() {
+                Some(AudioEvent::Block(block)) => {
+                    assert!(!sound_over, "sound after its end");
+                    if played.sound_from.is_none() {
+                        played.sound_from = block.pts;
+                    }
+                    played.samples.extend_from_slice(&block.samples);
+                    backend.recycle_audio(block);
+                    idle = false;
+                }
+                Some(AudioEvent::End) => sound_over = true,
+                Some(AudioEvent::Failed(why)) => {
+                    played.failed = Some(why);
+                    sound_over = true;
+                }
+                None => {}
+            }
+            if sound_over && backend.is_eof() {
+                return played;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the film did not end in {WAIT:?}"
+            );
+            if idle {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    /// The backend lists the tracks of a file, decodes none by itself, and hands out the sound
+    /// of the one picked on the timeline of the pictures, bit for bit what ffmpeg decodes.
+    #[test]
+    fn the_backend_lists_the_tracks_and_plays_the_one_picked() {
+        let file = film("backend");
+        let wanted = reference(&file);
+        let mut backend = SoftwareBackend::new(backend_options());
+        assert!(backend.audio_tracks().is_empty() && backend.default_audio().is_none());
+        assert!(backend.select_audio(None).is_err(), "no file is open");
+        backend.open(file.to_str().unwrap()).unwrap();
+        let tracks = backend.audio_tracks().to_vec();
+        assert_eq!(tracks.len(), 2);
+        let (flac, aac) = (&tracks[0], &tracks[1]);
+        assert_eq!(
+            (
+                flac.codec.as_str(),
+                flac.language.as_str(),
+                flac.title.as_str()
+            ),
+            ("flac", "deu", "Stereo")
+        );
+        assert_eq!((flac.sample_rate, flac.channels), (48_000, 2));
+        assert!(flac.decodable && !flac.default);
+        assert_eq!((aac.codec.as_str(), aac.language.as_str()), ("aac", "eng"));
+        assert!(aac.decodable && aac.default);
+        assert_eq!(backend.default_audio(), Some(aac.index));
+        // Nothing is decoded before a track is picked.
+        assert_eq!(backend.selected_audio(), None);
+        assert!(backend.next_audio().is_none());
+        assert!(
+            backend.select_audio(Some(0)).is_err(),
+            "the pictures are no track"
+        );
+        assert!(backend.select_audio(Some(99)).is_err());
+
+        backend.select_audio(Some(flac.index)).unwrap();
+        assert_eq!(backend.selected_audio(), Some(flac.index));
+        let played = play(&mut backend, true);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        same(&played.samples, &wanted, "the sound of the film");
+        assert_eq!(played.sound_from.unwrap().ticks(), 0, "from zero");
+        assert_eq!(played.picture_from.unwrap().ticks(), 0);
+        let stats = backend.pipeline_stats();
+        assert_eq!(stats.audio_decoder, "flac");
+        assert_eq!(stats.audio.frames, (wanted.len() / 2) as u64);
+        assert_eq!((stats.audio.errors, stats.audio_error), (0, None));
+        assert_eq!(stats.decode.errors, 0);
+    }
+
+    /// A jump lands in the sound where it lands in the pictures; another track and no track are
+    /// picked in the middle of a file.
+    #[test]
+    fn a_jump_of_the_backend_lands_in_sound_and_picture_at_the_same_place() {
+        let file = film("backend-jump");
+        let wanted = reference(&file);
+        let mut backend = SoftwareBackend::new(backend_options());
+        backend.open(file.to_str().unwrap()).unwrap();
+        let tracks = backend.audio_tracks().to_vec();
+        backend.select_audio(Some(tracks[0].index)).unwrap();
+        // Some of the film first, so that both decoders hold something old.
+        let deadline = Instant::now() + WAIT;
+        while backend.next_audio().is_none() {
+            let _ = backend.next_frame(&Late).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let to = Timestamp::from_millis(800);
+        backend.seek(to, takt_backend::SeekMode::Exact).unwrap();
+        let played = play(&mut backend, true);
+        assert_eq!(
+            played.picture_from.unwrap(),
+            to.rescale(played.picture_from.unwrap().base()).unwrap()
+        );
+        assert_eq!(
+            played.pictures,
+            PICTURES - 20,
+            "the pictures from 800 ms on"
+        );
+        // The same place in the sound: 800 ms is frame 38 400, told to the millisecond (Matroska).
+        let from = played.sound_from.unwrap();
+        assert_eq!(from, to.rescale(from.base()).unwrap());
+        let at = landed(&played.samples, &wanted, 2, 38_400, 48);
+        same(
+            &played.samples,
+            &wanted[at * 2..],
+            "the sound from 800 ms on",
+        );
+
+        // The other track, from the start: its decoder, its sound, as long as the first.
+        backend.select_audio(Some(tracks[1].index)).unwrap();
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
+        let played = play(&mut backend, true);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        assert_eq!(backend.pipeline_stats().audio_decoder, "aac");
+        assert_eq!(played.sound_from.unwrap().ticks(), 0);
+        let frames = played.samples.len() / 2;
+        assert!(
+            frames.abs_diff(wanted.len() / 2) <= 2_048,
+            "{frames} frames of AAC for 1.5 s"
+        );
+
+        // No track: the film plays, nothing is decoded.
+        backend.select_audio(None).unwrap();
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
+        let played = play(&mut backend, false);
+        assert_eq!(played.pictures, PICTURES);
+        assert!(played.samples.is_empty() && backend.next_audio().is_none());
+        assert_eq!(backend.pipeline_stats().audio_decoder, "");
+    }
+
+    /// An audio decoder that does not start ends the sound, with its reason, and not the film.
+    #[test]
+    fn sound_that_fails_does_not_end_the_film() {
+        let file = film("backend-fails");
+        let mut options = backend_options();
+        options.audio.helper = options.audio.helper.with_file_name("no-such-audio-helper");
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        let index = backend.default_audio().unwrap();
+        backend.select_audio(Some(index)).unwrap();
+        let played = play(&mut backend, true);
+        assert!(played.failed.is_some(), "the reason is said");
+        assert!(played.samples.is_empty());
+        assert_eq!(played.pictures, PICTURES, "the film played");
+        assert_eq!(backend.selected_audio(), None);
+        assert!(backend.pipeline_stats().audio_error.is_some());
+        assert!(backend.next_audio().is_none(), "said once");
     }
 
     /// Sound of packets from before a flush never comes out, and the decoder goes on after an

@@ -102,7 +102,7 @@ pub mod proto;
 
 pub use audio_client::{AUDIO_HELPER_NAME, AudioDecoder, AudioNext, AudioOptions};
 pub use audio_intake::{AudioBlock, AudioStats};
-pub use backend::{BackendOptions, PipelineStats, SoftwareBackend};
+pub use backend::{AudioEvent, AudioTrack, BackendOptions, PipelineStats, SoftwareBackend};
 pub use client::{DecodeError, Decoder, HELPER_NAME, Next, Options, Sent};
 pub use intake::{DecodeStats, Decoded};
 pub use proto::Layout;

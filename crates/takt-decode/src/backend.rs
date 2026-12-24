@@ -2,9 +2,22 @@
 //! The software path behind [`VideoBackend`]: a demuxer, a decoder and the thread between them.
 //!
 //! [`SoftwareBackend`] is the second backend of the player next to libmpv, and the reference the
-//! hardware path will be checked against. It plays the first video stream of a file; sound,
-//! subtitles and the choice of tracks are not its business yet (the clock it is asked with is
-//! the caller's).
+//! hardware path will be checked against. It plays the first video stream of a file; subtitles
+//! are not its business yet (the clock it is asked with is the caller's).
+//!
+//! # Sound
+//!
+//! The backend lists the audio streams of the file ([`SoftwareBackend::audio_tracks`]) and
+//! decodes none until the caller picks one ([`SoftwareBackend::select_audio`]): a caller that
+//! does not fetch the sound would stall the pictures behind it. The blocks come out of
+//! [`SoftwareBackend::next_audio`] on the same timeline as the pictures (from zero at the start
+//! of the file) and in the stream's own rate and channels; what plays them, and when, is the
+//! caller's. A jump lands in both at the same place: sound before the target is cut as the
+//! pictures before it are. An audio decoder that fails ends the sound and not the film.
+//!
+//! Packets are read as the pictures need them, the sound of the same stretch of the file comes
+//! along. A file whose sound lies far from its pictures (badly interleaved) plays with gaps in
+//! the sound; nothing is read ahead for it.
 //!
 //! # Threads
 //!
@@ -32,6 +45,9 @@ use takt_core::{ColorDescription, FrameMeta, PooledFrame, Rational, Timestamp};
 use takt_demux::{Demuxer, Event, Packet, StreamInfo, StreamKind};
 use takt_ipc::ring::pause;
 
+use crate::audio_client::{AudioDecoder, AudioNext, AudioOptions};
+use crate::audio_intake::{AudioBlock, AudioStats};
+use crate::audio_proto;
 use crate::client::{Decoder, Next, Options, Sent};
 use crate::intake::{DecodeStats, Decoded};
 use crate::proto::{self, WireFormat};
@@ -39,8 +55,18 @@ use crate::proto::{self, WireFormat};
 /// FFmpeg's disposition bit of a stream that is a cover picture, not the film.
 const DISPOSITION_ATTACHED_PIC: u32 = 0x400;
 
+/// FFmpeg's disposition bit of the stream a file names as its default.
+const DISPOSITION_DEFAULT: u32 = 0x1;
+
 /// Packets the thread moves in one pass before it looks for pictures again.
 const PACKETS_PER_PASS: usize = 16;
+
+/// Packets of sound that wait for room in the window of the audio decoder. When they are that
+/// many, nothing more is read from the file until the sound is fetched.
+const AUDIO_HELD: usize = 32;
+
+/// Blocks of sound decoded ahead and waiting to be fetched.
+const AUDIO_QUEUE: usize = 8;
 
 /// How a file is played by the software path.
 #[derive(Debug, Clone)]
@@ -49,6 +75,8 @@ pub struct BackendOptions {
     pub demux: takt_demux::Options,
     /// How its picture is decoded.
     pub decode: Options,
+    /// How its sound is decoded, once a track is picked.
+    pub audio: AudioOptions,
     /// Pictures decoded ahead of the clock and waiting to be shown, at least 1. The pool
     /// ([`Options::pool_frames`]) must hold these and the frames the caller keeps.
     pub queue: usize,
@@ -62,6 +90,7 @@ impl BackendOptions {
         Self {
             demux: takt_demux::Options::new(exe(takt_demux::HELPER_NAME)),
             decode: Options::new(exe(crate::HELPER_NAME)),
+            audio: AudioOptions::new(exe(crate::AUDIO_HELPER_NAME)),
             queue: 3,
         }
     }
@@ -94,6 +123,54 @@ pub struct PipelineStats {
     pub shown: Option<(takt_core::ColorDescription, takt_core::ColorDetail)>,
     /// How the file ended when it did not end at its end: the read error of the demuxer.
     pub read_error: Option<String>,
+    /// libavcodec's name of the audio decoder, empty while no sound is decoded.
+    pub audio_decoder: String,
+    /// The counters of the audio decoder of the track that plays.
+    pub audio: AudioStats,
+    /// Why the sound ended when it did not end at its end, or could not start.
+    pub audio_error: Option<String>,
+}
+
+/// An audio stream of the open file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    /// The number of the stream in the file: what [`SoftwareBackend::select_audio`] takes.
+    pub index: u32,
+    /// FFmpeg's name of the codec.
+    pub codec: String,
+    /// The language as the file names it (often ISO 639-2), empty when it does not.
+    pub language: String,
+    /// The title as the file names it, empty when it does not.
+    pub title: String,
+    /// Samples per second, 0 when the file does not say.
+    pub sample_rate: u32,
+    /// Channels, 0 when the file does not say.
+    pub channels: u32,
+    /// Which speakers, 0 when the file does not say.
+    pub channel_mask: u64,
+    /// The file names this stream as its default.
+    pub default: bool,
+    /// The codec is one the audio helper decodes.
+    pub decodable: bool,
+}
+
+/// What [`SoftwareBackend::next_audio`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioEvent {
+    /// The next block of the track, its time on the timeline of the pictures.
+    Block(AudioBlock),
+    /// No more sound until the next jump.
+    End,
+    /// The sound is over for a reason that is not the end of the file; the pictures go on.
+    Failed(String),
+}
+
+/// What the thread tells the backend about the sound. The number is the tag of the jump or the
+/// choice of track it belongs to.
+enum AudioMessage {
+    Block(u64, AudioBlock),
+    End(u64),
+    Failed(u64, String),
 }
 
 /// What the thread tells the backend.
@@ -114,7 +191,27 @@ enum Command {
         to: Timestamp,
         first: Option<Timestamp>,
         generation: u64,
+        audio_tag: u64,
     },
+    /// Decode the sound of this stream from here on, or of none; sound from here on carries
+    /// `tag`.
+    Audio {
+        stream: Option<Box<StreamInfo>>,
+        tag: u64,
+    },
+    /// A block of sound the caller is done with: its memory for the blocks to come.
+    Recycle(AudioBlock),
+}
+
+/// The audio decoder of the track that plays, and its packets.
+struct Sound {
+    decoder: AudioDecoder,
+    stream: u32,
+    time_base: Rational,
+    /// Packets the window of the decoder had no room for, oldest first.
+    held: VecDeque<Packet>,
+    /// The end of the file was passed on to the decoder.
+    drained: bool,
 }
 
 /// What both sides read without asking each other.
@@ -142,6 +239,13 @@ struct Pump {
     ended: bool,
     oversized: u64,
     read_error: Option<String>,
+    audio_options: AudioOptions,
+    sound: Option<Sound>,
+    audio_out: SyncSender<AudioMessage>,
+    audio_tag: u64,
+    /// A message about the sound the channel had no room for.
+    audio_pending: Option<AudioMessage>,
+    audio_error: Option<String>,
 }
 
 impl Pump {
@@ -172,65 +276,87 @@ impl Pump {
     /// otherwise whether anything moved.
     fn pass(&mut self) -> Result<Option<bool>, String> {
         let mut progress = false;
-        // The last of several jumps is the one that counts.
+        // The last of several jumps is the one that counts; a choice of track is acted on as it
+        // comes, the jump after all of them.
         let mut seek = None;
         loop {
             match self.commands.try_recv() {
-                Ok(command) => seek = Some(command),
+                Ok(Command::Seek {
+                    to,
+                    first,
+                    generation,
+                    audio_tag,
+                }) => seek = Some((to, first, generation, audio_tag)),
+                Ok(Command::Audio { stream, tag }) => {
+                    self.select(stream, tag);
+                    progress = true;
+                }
+                Ok(Command::Recycle(block)) => {
+                    if let Some(sound) = &mut self.sound {
+                        sound.decoder.recycle(block);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(None),
             }
         }
-        if let Some(Command::Seek {
-            to,
-            first,
-            generation,
-        }) = seek
-        {
-            self.seek(to, first, generation)?;
+        if let Some((to, first, generation, audio_tag)) = seek {
+            self.seek(to, first, generation, audio_tag)?;
             progress = true;
         }
 
         for _ in 0..PACKETS_PER_PASS {
-            if self.held.is_none() && !self.ended {
+            let mut moved = false;
+            let audio_room = self
+                .sound
+                .as_ref()
+                .is_none_or(|sound| sound.held.len() < AUDIO_HELD);
+            if self.held.is_none() && audio_room && !self.ended {
                 match self.demuxer.try_next().map_err(|e| e.to_string())? {
                     Some(Event::Packet(packet)) if packet.stream == self.stream => {
                         self.held = Some(packet);
                     }
                     Some(Event::Packet(packet)) => {
-                        self.demuxer.recycle(packet);
-                        progress = true;
-                        continue;
+                        match &mut self.sound {
+                            Some(sound) if sound.stream == packet.stream => {
+                                sound.held.push_back(packet);
+                            }
+                            _ => self.demuxer.recycle(packet),
+                        }
+                        moved = true;
                     }
                     Some(Event::End { error }) => {
                         self.ended = true;
                         self.read_error = error.map(|(code, text)| format!("{text} ({code})"));
                         self.decoder.drain().map_err(|e| e.to_string())?;
-                        progress = true;
+                        moved = true;
                     }
                     Some(Event::Dropped { stream, .. }) => {
                         if stream == self.stream {
                             self.oversized += 1;
                         }
-                        progress = true;
-                        continue;
+                        moved = true;
                     }
                     None => {}
                 }
             }
-            let Some(packet) = self.held.take() else {
+            if let Some(packet) = self.held.take() {
+                match self.decoder.send(&packet).map_err(|e| e.to_string())? {
+                    Sent::WindowFull => self.held = Some(packet),
+                    Sent::TooLarge => {
+                        self.oversized += 1;
+                        self.demuxer.recycle(packet);
+                        moved = true;
+                    }
+                    Sent::Taken => {
+                        self.demuxer.recycle(packet);
+                        moved = true;
+                    }
+                }
+            }
+            moved |= self.feed_sound();
+            if !moved {
                 break;
-            };
-            match self.decoder.send(&packet).map_err(|e| e.to_string())? {
-                Sent::WindowFull => {
-                    self.held = Some(packet);
-                    break;
-                }
-                Sent::TooLarge => {
-                    self.oversized += 1;
-                    self.demuxer.recycle(packet);
-                }
-                Sent::Taken => self.demuxer.recycle(packet),
             }
             progress = true;
         }
@@ -251,7 +377,110 @@ impl Pump {
                 Err(TrySendError::Disconnected(_)) => return Ok(None),
             }
         }
+
+        if self.audio_pending.is_none()
+            && let Some(sound) = &mut self.sound
+        {
+            match sound.decoder.try_next() {
+                Ok(AudioNext::Block(block)) => {
+                    self.audio_pending = Some(AudioMessage::Block(self.audio_tag, block));
+                }
+                Ok(AudioNext::End) => self.audio_pending = Some(AudioMessage::End(self.audio_tag)),
+                Ok(AudioNext::Idle) => {}
+                Err(err) => self.fail_sound(err.to_string()),
+            }
+        }
+        if let Some(message) = self.audio_pending.take() {
+            match self.audio_out.try_send(message) {
+                Ok(()) => progress = true,
+                Err(TrySendError::Full(message)) => self.audio_pending = Some(message),
+                Err(TrySendError::Disconnected(_)) => return Ok(None),
+            }
+        }
         Ok(Some(progress))
+    }
+
+    /// Hands the waiting packets of sound to the audio decoder, as many as its window takes.
+    /// Whether anything moved.
+    fn feed_sound(&mut self) -> bool {
+        let Some(sound) = &mut self.sound else {
+            return false;
+        };
+        let mut moved = false;
+        while let Some(packet) = sound.held.pop_front() {
+            match sound.decoder.send(&packet) {
+                Ok(Sent::WindowFull) => {
+                    sound.held.push_front(packet);
+                    break;
+                }
+                // A packet the helper does not take is a gap in the sound, counted by nobody
+                // but the decoder's own error count when it hears the hole.
+                Ok(Sent::TooLarge | Sent::Taken) => {
+                    self.demuxer.recycle(packet);
+                    moved = true;
+                }
+                Err(err) => {
+                    self.demuxer.recycle(packet);
+                    self.fail_sound(err.to_string());
+                    return true;
+                }
+            }
+        }
+        // The file is at its end and the last packet of sound is with the decoder: its end.
+        if self.ended
+            && let Some(sound) = &mut self.sound
+            && sound.held.is_empty()
+            && !sound.drained
+        {
+            sound.drained = true;
+            if let Err(err) = sound.decoder.drain() {
+                self.fail_sound(err.to_string());
+            }
+            moved = true;
+        }
+        moved
+    }
+
+    /// Ends the sound for a reason and says so; the pictures go on.
+    fn fail_sound(&mut self, why: String) {
+        self.drop_sound();
+        self.audio_error = Some(why.clone());
+        self.audio_pending = Some(AudioMessage::Failed(self.audio_tag, why));
+    }
+
+    /// Ends the audio decoder, if there is one, and gives its packets back.
+    fn drop_sound(&mut self) {
+        if let Some(sound) = self.sound.take() {
+            for packet in sound.held {
+                self.demuxer.recycle(packet);
+            }
+            // Its exit code says nothing the backend needs.
+            let _ = sound.decoder.close();
+        }
+    }
+
+    /// Changes the track whose sound is decoded. Opening a decoder takes as long as its helper
+    /// needs to start; the pictures on their way are not held up by it for longer than that.
+    fn select(&mut self, stream: Option<Box<StreamInfo>>, tag: u64) {
+        self.drop_sound();
+        self.audio_tag = tag;
+        self.audio_pending = None;
+        self.audio_error = None;
+        let Some(stream) = stream else {
+            return;
+        };
+        match AudioDecoder::open(&stream, &self.audio_options) {
+            Ok(decoder) => {
+                self.sound = Some(Sound {
+                    decoder,
+                    stream: stream.index,
+                    time_base: stream.time_base,
+                    held: VecDeque::new(),
+                    drained: false,
+                });
+            }
+            Err(err) => self.fail_sound(err.to_string()),
+        }
     }
 
     fn seek(
@@ -259,6 +488,7 @@ impl Pump {
         to: Timestamp,
         first: Option<Timestamp>,
         generation: u64,
+        audio_tag: u64,
     ) -> Result<(), String> {
         // Whatever was on its way belongs to the position before.
         self.pending = None;
@@ -266,6 +496,17 @@ impl Pump {
             self.demuxer.recycle(packet);
         }
         self.generation = generation;
+        // The same for the sound; that it failed stays to be said, under the new tag.
+        self.audio_pending = match self.audio_pending.take() {
+            Some(AudioMessage::Failed(_, why)) => Some(AudioMessage::Failed(audio_tag, why)),
+            _ => None,
+        };
+        self.audio_tag = audio_tag;
+        if let Some(sound) = &mut self.sound {
+            for packet in sound.held.drain(..) {
+                self.demuxer.recycle(packet);
+            }
+        }
         match self.demuxer.seek(to) {
             Ok(()) => {}
             // The container cannot go there: the demuxer reads on where it was, and so does the
@@ -279,6 +520,15 @@ impl Pump {
         self.decoder.skip_before(first);
         self.ended = false;
         self.read_error = None;
+        if let Some(sound) = &mut self.sound {
+            sound.drained = false;
+            // The same target for the sound, in the unit of its stream.
+            let first = first.and_then(|first| first.rescale(sound.time_base));
+            match sound.decoder.flush() {
+                Ok(()) => sound.decoder.skip_before(first),
+                Err(err) => self.fail_sound(err.to_string()),
+            }
+        }
         Ok(())
     }
 
@@ -295,6 +545,21 @@ impl Pump {
             .unwrap_or_else(PoisonError::into_inner);
         shared.decode = stats;
         shared.oversized = self.oversized;
+        match &self.sound {
+            Some(sound) => {
+                shared.audio = sound.decoder.stats();
+                if shared.audio_decoder != sound.decoder.decoder_name() {
+                    sound
+                        .decoder
+                        .decoder_name()
+                        .clone_into(&mut shared.audio_decoder);
+                }
+            }
+            None => shared.audio_decoder.clear(),
+        }
+        if shared.audio_error != self.audio_error {
+            shared.audio_error.clone_from(&self.audio_error);
+        }
         if shared.read_error != self.read_error {
             shared.read_error.clone_from(&self.read_error);
         }
@@ -328,6 +593,16 @@ struct Playing {
     untimed: u64,
     matrix: u8,
     shown: Option<(takt_core::ColorDescription, takt_core::ColorDetail)>,
+    /// The audio streams of the file, as the demuxer listed them.
+    audio_streams: Vec<StreamInfo>,
+    tracks: Vec<AudioTrack>,
+    /// The stream whose sound is decoded.
+    selected: Option<u32>,
+    audio: Receiver<AudioMessage>,
+    /// The tag sound must carry to be handed out: a new one with every jump and every choice.
+    audio_tag: u64,
+    /// The start of the file in the unit of the selected stream: the sound counts from zero too.
+    audio_start: Option<Timestamp>,
 }
 
 impl Playing {
@@ -399,6 +674,8 @@ impl Drop for Playing {
         self.commands = commands;
         let (_, messages) = std::sync::mpsc::sync_channel(1);
         self.messages = messages;
+        let (_, audio) = std::sync::mpsc::sync_channel(1);
+        self.audio = audio;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -462,6 +739,118 @@ impl SoftwareBackend {
         (out, self.options.decode.pool_frames)
     }
 
+    /// The audio streams of the open file, in the order of the file; empty while none is open.
+    #[must_use]
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        self.playing
+            .as_ref()
+            .map_or(&[], |playing| playing.tracks.as_slice())
+    }
+
+    /// The track a player starts with: the first one the file names as its default that can be
+    /// decoded, else the first that can be decoded.
+    #[must_use]
+    pub fn default_audio(&self) -> Option<u32> {
+        let tracks = self.audio_tracks();
+        tracks
+            .iter()
+            .find(|track| track.default && track.decodable)
+            .or_else(|| tracks.iter().find(|track| track.decodable))
+            .map(|track| track.index)
+    }
+
+    /// The stream whose sound is decoded.
+    #[must_use]
+    pub fn selected_audio(&self) -> Option<u32> {
+        self.playing.as_ref().and_then(|playing| playing.selected)
+    }
+
+    /// Decodes the sound of the stream `index` from here on, or of none. The sound that comes
+    /// next is the sound of where the file is being read, which is ahead of what is shown: after
+    /// a change in the middle of a file, jump to where the playback is.
+    ///
+    /// # Errors
+    /// [`takt_core::Error::Backend`] without an open file or after the pipeline failed,
+    /// [`takt_core::Error::Unsupported`] for a stream that is no audio stream of the file or of
+    /// a codec the helper does not decode. A decoder that does not start is reported by
+    /// [`next_audio`](Self::next_audio).
+    pub fn select_audio(&mut self, index: Option<u32>) -> takt_core::Result<()> {
+        let Some(playing) = &mut self.playing else {
+            return Err(takt_core::Error::Backend(
+                "sound: no file is open".to_owned(),
+            ));
+        };
+        if let Some(why) = &playing.failed {
+            return Err(takt_core::Error::Backend(why.clone()));
+        }
+        let stream = match index {
+            None => None,
+            Some(index) => {
+                let known = playing
+                    .tracks
+                    .iter()
+                    .any(|track| track.index == index && track.decodable);
+                let stream = playing
+                    .audio_streams
+                    .iter()
+                    .find(|stream| stream.index == index)
+                    .filter(|_| known)
+                    .ok_or(takt_core::Error::Unsupported(
+                        "no audio stream of the file that can be decoded",
+                    ))?;
+                Some(Box::new(stream.clone()))
+            }
+        };
+        playing.audio_start = stream.as_ref().and_then(|stream| {
+            Timestamp::new(playing.start_ticks, playing.time_base).rescale(stream.time_base)
+        });
+        playing.selected = index;
+        playing.audio_tag += 1;
+        playing
+            .commands
+            .send(Command::Audio {
+                stream,
+                tag: playing.audio_tag,
+            })
+            .map_err(|_| takt_core::Error::Backend("sound: the decoder thread ended".to_owned()))
+    }
+
+    /// The next block of the selected track if one is decoded, the end of its sound, or why it
+    /// is over. Does not wait. `None` when nothing is there (yet) or no track is selected.
+    pub fn next_audio(&mut self) -> Option<AudioEvent> {
+        let playing = self.playing.as_mut()?;
+        playing.selected?;
+        loop {
+            match playing.audio.try_recv().ok()? {
+                AudioMessage::Block(tag, mut block) if tag == playing.audio_tag => {
+                    // From zero at the start of the file, as the pictures.
+                    if let (Some(pts), Some(start)) = (block.pts, playing.audio_start) {
+                        block.pts = Some(pts.offset(start.ticks().saturating_neg()).unwrap_or(pts));
+                    }
+                    return Some(AudioEvent::Block(block));
+                }
+                AudioMessage::End(tag) if tag == playing.audio_tag => return Some(AudioEvent::End),
+                AudioMessage::Failed(tag, why) if tag == playing.audio_tag => {
+                    playing.selected = None;
+                    return Some(AudioEvent::Failed(why));
+                }
+                // From before the last jump or of the track before.
+                AudioMessage::Block(_, block) => {
+                    let _ = playing.commands.send(Command::Recycle(block));
+                }
+                AudioMessage::End(_) | AudioMessage::Failed(..) => {}
+            }
+        }
+    }
+
+    /// Gives the memory of a block back for the blocks to come.
+    pub fn recycle_audio(&mut self, block: AudioBlock) {
+        if let Some(playing) = &self.playing {
+            // Without a thread there is nobody to keep it for.
+            let _ = playing.commands.send(Command::Recycle(block));
+        }
+    }
+
     /// How early a picture may be handed out: half the display period when it is known, never
     /// more than half a frame duration (as `NullBackend`).
     fn due_tolerance_nanos(&self) -> i64 {
@@ -474,6 +863,28 @@ impl SoftwareBackend {
             .filter(|&period| period > 0)
             .map_or(half_frame, |period| (period / 2).min(half_frame))
     }
+}
+
+/// The audio streams of a file as the caller sees them.
+fn audio_tracks(streams: &[StreamInfo]) -> Vec<AudioTrack> {
+    streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Audio)
+        .map(|stream| {
+            let audio = stream.audio.as_ref();
+            AudioTrack {
+                index: stream.index,
+                codec: stream.codec.clone(),
+                language: stream.language.clone(),
+                title: stream.title.clone(),
+                sample_rate: audio.map_or(0, |audio| audio.sample_rate),
+                channels: audio.map_or(0, |audio| audio.channels),
+                channel_mask: audio.map_or(0, |audio| audio.channel_mask),
+                default: stream.disposition & DISPOSITION_DEFAULT != 0,
+                decodable: audio_proto::decoder_for(&stream.codec).is_some(),
+            }
+        })
+        .collect()
 }
 
 /// The video stream the software path plays: the first one that is a film and not a cover, of a
@@ -547,6 +958,14 @@ impl VideoBackend for SoftwareBackend {
         self.dropped = 0;
         let demuxer = Demuxer::open_path(source, &self.options.demux)?;
         let stream = pick_stream(&demuxer.info().streams)?.clone();
+        let audio_streams: Vec<StreamInfo> = demuxer
+            .info()
+            .streams
+            .iter()
+            .filter(|stream| stream.kind == StreamKind::Audio)
+            .cloned()
+            .collect();
+        let tracks = audio_tracks(&audio_streams);
         let decoder = Decoder::open(&stream, &self.options.decode)?;
         let file = demuxer.info();
         let (meta, color) = expected_meta(&stream, self.options.decode.layout).ok_or(
@@ -586,6 +1005,7 @@ impl VideoBackend for SoftwareBackend {
             .decoder = decoder.decoder_name().to_owned();
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (message_tx, message_rx) = std::sync::mpsc::sync_channel(self.options.queue.max(1));
+        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(AUDIO_QUEUE);
         let pump = Pump {
             demuxer,
             decoder,
@@ -599,6 +1019,12 @@ impl VideoBackend for SoftwareBackend {
             ended: false,
             oversized: 0,
             read_error: None,
+            audio_options: self.options.audio.clone(),
+            sound: None,
+            audio_out: audio_tx,
+            audio_tag: 0,
+            audio_pending: None,
+            audio_error: None,
         };
         let thread = std::thread::Builder::new()
             .name("takt-decode-pump".to_owned())
@@ -622,6 +1048,12 @@ impl VideoBackend for SoftwareBackend {
             untimed: 0,
             matrix: 2,
             shown: None,
+            audio_streams,
+            tracks,
+            selected: None,
+            audio: audio_rx,
+            audio_tag: 0,
+            audio_start: None,
         });
         Ok(info)
     }
@@ -651,12 +1083,14 @@ impl VideoBackend for SoftwareBackend {
         playing.ended = false;
         playing.first = true;
         playing.last_ticks = Some(first.ticks().saturating_sub(playing.frame_ticks));
+        playing.audio_tag += 1;
         playing
             .commands
             .send(Command::Seek {
                 to: target,
                 first: Some(first),
                 generation: playing.generation,
+                audio_tag: playing.audio_tag,
             })
             .map_err(|_| takt_core::Error::Backend("seek: the decoder thread ended".to_owned()))
     }
@@ -791,6 +1225,63 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn the_audio_streams_are_listed_with_what_the_file_says_of_them() {
+        let mut sound = stream(2, StreamKind::Audio, "ac3", DISPOSITION_DEFAULT);
+        sound.language = "deu".to_owned();
+        sound.title = "Kino".to_owned();
+        sound.audio = Some(takt_demux::AudioParams {
+            sample_rate: 48_000,
+            channels: 6,
+            channel_mask: 0x3f,
+            ..takt_demux::AudioParams::default()
+        });
+        let streams = [
+            stream(0, StreamKind::Video, "h264", 0),
+            stream(1, StreamKind::Audio, "truehd", DISPOSITION_DEFAULT),
+            sound,
+            stream(3, StreamKind::Audio, "aac", 0),
+            stream(4, StreamKind::Subtitle, "subrip", 0),
+        ];
+        let tracks = audio_tracks(&streams);
+        assert_eq!(
+            tracks.iter().map(|t| t.index).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        // A codec off the list is shown and cannot be picked.
+        assert!(!tracks[0].decodable && tracks[0].default);
+        assert_eq!((tracks[0].sample_rate, tracks[0].channels), (0, 0));
+        assert_eq!(
+            tracks[1],
+            AudioTrack {
+                index: 2,
+                codec: "ac3".to_owned(),
+                language: "deu".to_owned(),
+                title: "Kino".to_owned(),
+                sample_rate: 48_000,
+                channels: 6,
+                channel_mask: 0x3f,
+                default: true,
+                decodable: true,
+            }
+        );
+        assert!(tracks[2].decodable && !tracks[2].default);
+    }
+
+    #[test]
+    fn without_a_file_there_is_no_sound_to_pick() {
+        let mut backend = SoftwareBackend::new(BackendOptions::in_dir(Path::new("nowhere")));
+        assert!(backend.audio_tracks().is_empty());
+        assert_eq!(
+            (backend.default_audio(), backend.selected_audio()),
+            (None, None)
+        );
+        assert!(backend.select_audio(Some(1)).is_err());
+        assert!(backend.select_audio(None).is_err());
+        assert!(backend.next_audio().is_none());
+        assert_eq!(backend.pipeline_stats().audio, AudioStats::default());
     }
 
     #[test]

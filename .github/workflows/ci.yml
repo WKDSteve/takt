@@ -621,6 +621,7 @@ jobs:
           grep -q "test with_ffmpeg::every_codec_of_the_list_decodes_to_the_samples_ffmpeg_decodes ... ok" test.log
           grep -q "test with_ffmpeg::the_lead_in_and_the_padding_of_opus_are_thrown_away ... ok" test.log
           grep -q "test with_ffmpeg::a_jump_lands_on_the_target ... ok" test.log
+          grep -q "test with_ffmpeg::the_backend_lists_the_tracks_and_plays_the_one_picked ... ok" test.log
       # The cut of the player, with the programs ffmpeg and ffprobe of the same archive: the parts are compared with the
       # source picture by picture. Windows only: the player needs no further packages there.
       - name: Schnitt und Export des Players mit ffmpeg (Windows)
