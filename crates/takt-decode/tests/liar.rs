@@ -28,7 +28,7 @@ use takt_ipc::wire::put_u16;
 use takt_ipc::{IpcError, ProtocolError};
 
 /// The lies, by the name the stream's codec configuration carries to the helper.
-const MODES: [&str; 10] = [
+const MODES: [&str; 11] = [
     "honest",
     "wrong-length",
     "stride-below-row",
@@ -39,7 +39,11 @@ const MODES: [&str; 10] = [
     "frame-after-end",
     "control-chars",
     "no-record-tag-room",
+    "flood",
 ];
+
+/// Records of the flood: counts and nothing else, far more than one call may read.
+const FLOOD: u32 = 10_000;
 
 fn main() -> ExitCode {
     if std::env::args().any(|arg| arg.starts_with("--takt-ipc=")) {
@@ -51,7 +55,7 @@ fn main() -> ExitCode {
             lie()
         };
     }
-    let cases: [(&str, fn()); 12] = [
+    let cases: [(&str, fn()); 13] = [
         ("an_honest_stream_arrives", an_honest_stream_arrives as fn()),
         (
             "a_frame_of_the_wrong_length_ends_the_helper",
@@ -96,6 +100,10 @@ fn main() -> ExitCode {
         (
             "a_helper_that_never_opens_is_ended_at_the_deadline",
             a_helper_that_never_opens_is_ended_at_the_deadline,
+        ),
+        (
+            "a_flood_of_counts_does_not_keep_the_caller",
+            a_flood_of_counts_does_not_keep_the_caller,
         ),
     ];
     let filter = std::env::args().nth(1).filter(|arg| !arg.starts_with('-'));
@@ -232,6 +240,13 @@ fn lie() -> ExitCode {
                 ..head(serial, 1)
             };
             frame(&mut ring, &ctx, &lie, &planes);
+        }
+        "flood" => {
+            // Every record is well-formed and says nothing; the end follows.
+            for _ in 0..FLOOD {
+                write(&mut ring, &ctx, &[&status_record(serial, 1)]);
+            }
+            write(&mut ring, &ctx, &[&end_tail(serial, 1)]);
         }
         "count-ahead" => {
             // Two packets taken, one sent.
@@ -491,6 +506,38 @@ fn a_record_without_room_for_its_tail_ends_the_helper() {
 fn a_decoder_name_with_control_characters_ends_the_helper() {
     let err = open("control-chars").unwrap_err();
     assert_eq!(protocol(&err), &ProtocolError::Invalid("decoder name"));
+}
+
+/// Records that say nothing are no lie, but a helper must not keep the caller with them: one call
+/// reads a bounded number and returns, so a deadline of the caller holds.
+fn a_flood_of_counts_does_not_keep_the_caller() {
+    let mut decoder = open("flood").unwrap();
+    assert_eq!(decoder.send(&packet()).unwrap(), Sent::Taken);
+    // Time for the helper to write all of it: the ring holds the flood and the end behind it.
+    std::thread::sleep(Duration::from_secs(2));
+    let first = decoder.try_next().unwrap();
+    assert!(
+        matches!(first, Next::Idle),
+        "one call read through the whole flood"
+    );
+    let mut calls = 1_u32;
+    let deadline = Instant::now() + PATIENT;
+    loop {
+        match decoder.try_next().unwrap() {
+            Next::End => break,
+            Next::Idle => calls += 1,
+            Next::Frame(_) | Next::PoolExhausted => panic!("the flood holds no picture"),
+        }
+        assert!(Instant::now() < deadline, "the end never came");
+    }
+    assert!(calls >= FLOOD / 256, "{calls} calls for {FLOOD} records");
+    // With a deadline: back in time although nothing comes any more.
+    let begun = Instant::now();
+    assert!(matches!(
+        decoder.next(Duration::from_millis(100)),
+        Ok(Next::Idle)
+    ));
+    assert!(begun.elapsed() < Duration::from_secs(5));
 }
 
 fn a_helper_that_never_opens_is_ended_at_the_deadline() {

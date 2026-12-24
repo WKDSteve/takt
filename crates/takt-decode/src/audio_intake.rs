@@ -23,9 +23,11 @@
 //! # The target of a jump
 //!
 //! A decoder starts before the target of a jump (at a packet it can start with, earlier still for
-//! a codec that needs a run-up). [`AudioIntake::skip_before`] cuts that off to the sample: blocks
-//! that end before the target are counted and dropped, the block that holds it loses its frames
-//! in front of it.
+//! a codec that needs a run-up). [`AudioIntake::skip_before`] cuts that off: blocks that end before
+//! the target are counted and dropped, the block that holds it loses its frames in front of it.
+//! The cut is as exact as the time of the block, which is a whole number of ticks: to the sample
+//! where a tick is a sample (MP4), within a millisecond where the container counts in those
+//! (Matroska; 48 frames at 48 kHz).
 
 use takt_core::{Rational, Timestamp};
 use takt_ipc::ProtocolError;
@@ -112,6 +114,8 @@ pub struct AudioIntake {
     serial: u32,
     /// The packets taken as the end record of this serial counted them, once it has come.
     ended: Option<u64>,
+    /// Drains asked for in this serial whose end has not come yet.
+    drains: u32,
     sent: u64,
     consumed: u64,
     /// Frames before this many ticks are counted and not handed on.
@@ -130,6 +134,7 @@ impl AudioIntake {
             time_base,
             serial: 0,
             ended: None,
+            drains: 0,
             sent: 0,
             consumed: 0,
             skip_before: None,
@@ -164,12 +169,19 @@ impl AudioIntake {
         self.stats.packets += 1;
     }
 
+    /// Counts a drain as asked for: the helper answers each with one end record, and an end
+    /// nobody asked for is a lie (it would end the sound of a stream that goes on).
+    pub const fn drained(&mut self) {
+        self.drains = self.drains.saturating_add(1);
+    }
+
     /// Starts a new serial (a flush) and returns it: records of the old one are thrown away from
     /// here on, and the time starts anew. A limit of [`skip_before`](Self::skip_before) ends
-    /// with it.
+    /// with it, and so does the wait for the end of a drain from before.
     pub const fn flush(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.ended = None;
+        self.drains = 0;
         self.skip_before = None;
         self.run = None;
         self.serial
@@ -229,6 +241,10 @@ impl AudioIntake {
         match ending {
             AudioEnding::Status => Ok(AudioTaken::Nothing),
             AudioEnding::End => {
+                let Some(left) = self.drains.checked_sub(1) else {
+                    return Err(ProtocolError::Invalid("end without a drain"));
+                };
+                self.drains = left;
                 self.ended = Some(consumed);
                 Ok(AudioTaken::End)
             }
@@ -616,6 +632,7 @@ mod tests {
         assert_eq!(intake.accept(old.as_slice()), Ok(AudioTaken::Nothing));
         assert_eq!((intake.stats().stale, intake.in_flight()), (1, 2));
 
+        intake.drained();
         assert_eq!(
             intake.accept(end_tail(serial, 4).as_slice()),
             Ok(AudioTaken::End)
@@ -629,6 +646,36 @@ mod tests {
         // With another packet taken the decoder has started again.
         let again = record(&head(serial, 5, Some(0), 48), 0);
         assert_eq!(block(intake.accept(again.as_slice()).unwrap()).frames(), 48);
+    }
+
+    /// The end is the parent's to ask for: one end for each drain of this serial, none without.
+    #[test]
+    fn an_end_counts_only_after_a_drain_of_ones_own() {
+        let mut fresh = intake(4);
+        assert_eq!(
+            fresh.accept(end_tail(0, 1).as_slice()),
+            Err(ProtocolError::Invalid("end without a drain"))
+        );
+        let mut asked = intake(4);
+        asked.drained();
+        assert_eq!(asked.accept(end_tail(0, 1).as_slice()), Ok(AudioTaken::End));
+        assert_eq!(
+            asked.accept(end_tail(0, 1).as_slice()),
+            Err(ProtocolError::Invalid("end without a drain")),
+            "one drain, one end"
+        );
+        // A drain from before a flush is over with it: its end is stale, a new one is a lie.
+        let mut flushed = intake(4);
+        flushed.drained();
+        let serial = flushed.flush();
+        assert_eq!(
+            flushed.accept(end_tail(0, 1).as_slice()),
+            Ok(AudioTaken::Nothing)
+        );
+        assert_eq!(
+            flushed.accept(end_tail(serial, 1).as_slice()),
+            Err(ProtocolError::Invalid("end without a drain"))
+        );
     }
 
     #[test]

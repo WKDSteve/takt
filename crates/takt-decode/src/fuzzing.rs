@@ -261,6 +261,8 @@ fn audio_intake() -> AudioIntake {
     for _ in 0..SENT {
         intake.sent();
     }
+    // An end is asked for, so that end records are more than a lie to the harness.
+    intake.drained();
     intake
 }
 

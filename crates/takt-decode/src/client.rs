@@ -14,6 +14,11 @@ use takt_ipc::{IpcError, ProtocolError};
 use crate::intake::{DecodeStats, Decoded, Intake, Taken};
 use crate::proto::{self, Config, Configured, Layout, PACKET_TAIL, PacketHead};
 
+/// Records without a picture or an end (counts, errors, records from before a flush) one call of
+/// [`Decoder::try_next`] reads before it returns: a helper that writes nothing else must not keep
+/// the caller, and its deadline, in the call. Far more than an honest helper writes in a row.
+pub(crate) const MAX_QUIET_RECORDS: u32 = 256;
+
 /// File name of the helper program, without the `.exe` of Windows.
 pub const HELPER_NAME: &str = "takt-decode-helper";
 
@@ -389,6 +394,7 @@ impl Decoder {
     /// [`DecodeError::Helper`] when the helper is gone. Records it wrote before are handed out
     /// first.
     pub fn try_next(&mut self) -> Result<Next, DecodeError> {
+        let mut quiet = 0;
         loop {
             // A helper that lied once is not listened to again: what else is in the ring comes
             // from the same process.
@@ -420,7 +426,12 @@ impl Decoder {
             match taken {
                 Ok(Taken::Frame(decoded)) => return Ok(Next::Frame(decoded)),
                 Ok(Taken::End) => return Ok(Next::End),
-                Ok(Taken::Nothing) => {}
+                Ok(Taken::Nothing) => {
+                    quiet += 1;
+                    if quiet >= MAX_QUIET_RECORDS {
+                        return Ok(Next::Idle);
+                    }
+                }
                 Err(err) => return Err(self.fail(err)),
             }
         }
