@@ -116,10 +116,21 @@ fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
     };
     let mut options = BackendOptions::in_dir(&dir);
     options.decode.layout = Layout::SemiPlanar;
+    #[cfg(test)]
+    if let Some(held) =
+        std::num::NonZeroUsize::new(HELD_PICTURES.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        options.held_pictures = held.get();
+    }
     // The session fetches the sound (`Own::pump_sound`).
     options.sound = true;
     Ok(options)
 }
+
+/// Packets of pictures the own pipeline may keep in a test (`BackendOptions::held_pictures`);
+/// zero for what it keeps by itself.
+#[cfg(test)]
+static HELD_PICTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Length of the test picture.
 const TEST_MILLIS: i64 = 3_600_000;
@@ -1000,6 +1011,15 @@ impl Session {
     ///
     /// What the backend reports.
     pub fn next_frame(&mut self) -> takt_core::Result<Option<PooledFrame>> {
+        // Nobody asked for pictures for a while (the window was minimized) and the sound
+        // played on without them; the file has no keyframe near to go on from. A jump to
+        // where the clock is brings the picture back at once.
+        if let Kind::Own(own) = &self.kind
+            && own.source.waits_for_keyframe()
+        {
+            let now = self.now_millis();
+            self.seek_with(now, SeekMode::Exact);
+        }
         match &mut self.kind {
             Kind::Test(test) => test.source.next_frame(&test.clock),
             #[cfg(takt_libmpv)]
@@ -2075,6 +2095,90 @@ mod tests {
         assert!(session.now_millis() >= before + 2_000, "the clock went on");
         // And the session finds the film where the sound is.
         played_to(&mut session, before + 2_300);
+    }
+
+    /// Somebody listens for longer than the pipeline keeps pictures (here four packets, by
+    /// itself 512: eight seconds of a film at 60 Hz). The sound plays on, the pictures nobody
+    /// fetched are left out, and at the first pass after it the picture is where the clock
+    /// is: the session jumps there, the file has no keyframe to go on from. Then a jump and
+    /// nobody asks until the film is over: its sound was played, the clock is where the sound
+    /// was although nobody released it in time, and the film ends at the next passes.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_picture_is_back_and_the_film_ends_after_nobody_asked_for_long() {
+        struct Held;
+        impl Drop for Held {
+            fn drop(&mut self) {
+                HELD_PICTURES.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        HELD_PICTURES.store(4, std::sync::atomic::Ordering::Relaxed);
+        let _held = Held;
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        played_to(&mut session, 300);
+
+        // Nobody asks, until the pictures wait for a keyframe.
+        let asked = std::time::Instant::now();
+        loop {
+            let Kind::Own(own) = &session.kind else {
+                panic!("the own pipeline plays");
+            };
+            if own.source.waits_for_keyframe() {
+                break;
+            }
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(4),
+                "no picture was left out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(session.now_millis() >= 800, "the sound played on meanwhile");
+        // Back: the first picture is the one of now, not one from before.
+        let shown = frame(&mut session);
+        let at = shown.get().meta().pts.rescale(Rational::MILLIS).unwrap();
+        let now = session.now_millis();
+        assert!(
+            (at.ticks() - now).abs() <= 150,
+            "a picture of {} ms came at {now} ms",
+            at.ticks()
+        );
+        drop(shown);
+        played_to(&mut session, now + 300);
+
+        // A jump, and nobody asks until the film (six seconds) is over.
+        session.seek_to(3_800);
+        std::thread::sleep(std::time::Duration::from_millis(2_800));
+        let Kind::Own(own) = &session.kind else {
+            panic!("the own pipeline plays");
+        };
+        let clicks = clicks_in(&own.audio.heard());
+        let last = clicks.len() - 1;
+        assert!(last >= 1, "the clicks of 4 and 5 s were to be heard");
+        assert_eq!(clicks[last] - clicks[last - 1], 48_000);
+        // The start of the sound is told at the first pass, long after it was: the clock is
+        // where the sound is, not where it started.
+        let _ = session.next_frame().unwrap();
+        let now = session.now_millis();
+        assert!(now >= 3_800 + 2_200, "the clock is at {now} ms");
+        let asked = std::time::Instant::now();
+        while !session.is_eof() {
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(5),
+                "the film did not end"
+            );
+            let _ = session.next_frame().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
     }
 
     /// The A/V offset of the own pipeline, measured without a device and without a screen:

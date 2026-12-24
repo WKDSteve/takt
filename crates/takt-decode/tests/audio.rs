@@ -959,6 +959,102 @@ mod with_ffmpeg {
         assert_eq!(played.pictures, PICTURES);
     }
 
+    /// The sound of a film to its end, fetched through a tap, while nobody asks for a picture.
+    fn listened(backend: &SoftwareBackend) -> Vec<f32> {
+        let tap = backend.audio_tap().unwrap();
+        let mut samples = Vec::new();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match tap.next_audio() {
+                Some(AudioEvent::Block(block)) => {
+                    samples.extend_from_slice(&block.samples);
+                    tap.recycle_audio(block);
+                }
+                Some(AudioEvent::End) => return samples,
+                Some(AudioEvent::Failed(why)) => panic!("{why}"),
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{} samples came and no more: nobody fetches a picture",
+                        samples.len()
+                    );
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            }
+        }
+    }
+
+    /// Somebody only listens (the window is minimized, nothing asks for pictures): the sound
+    /// plays to its end although far more packets of pictures pass than the thread may keep.
+    /// It leaves out the pictures nobody fetched. Here four packets may wait and the film has
+    /// two keyframes: nothing can follow until the next one comes, the film ends without the
+    /// pictures left out, and a jump brings them back. (That the backend says it waits is
+    /// seen where the sound is fetched as it plays: the session tests of the player.)
+    #[test]
+    fn the_sound_plays_on_when_nobody_fetches_pictures() {
+        let file = film("backend-listen");
+        let wanted = reference(&file);
+        let mut options = backend_options();
+        options.sound = true;
+        options.held_pictures = 4;
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        assert!(!backend.waits_for_keyframe());
+        let samples = listened(&backend);
+        let frames = samples.len() / 2;
+        assert!(
+            frames.abs_diff(wanted.len() / 2) <= 2_048,
+            "{frames} frames of AAC for 1.5 s"
+        );
+        let unfetched = backend.pipeline_stats().unfetched;
+        assert!(unfetched > 0);
+        assert!(!backend.waits_for_keyframe(), "the file is at its end");
+
+        // Back at the window: the film ends, with the pictures that were not left out.
+        let rest = play(&mut backend, false);
+        assert_eq!(rest.failed, None);
+        assert_eq!(rest.pictures as u64 + unfetched, PICTURES as u64);
+        // A jump, and every picture from there is shown.
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
+        assert!(!backend.waits_for_keyframe());
+        assert_eq!(play(&mut backend, true).pictures, PICTURES);
+    }
+
+    /// The same with a film that has a keyframe every 30 pictures, more often than what may
+    /// wait: the pictures go on from the last keyframe the thread passed, without a jump.
+    #[test]
+    fn pictures_go_on_from_a_keyframe_after_nobody_fetched_them() {
+        // 180 pictures in six seconds, FLAC next to them.
+        let file = repository_clip("sync-flash-click.mkv");
+        let mut options = backend_options();
+        options.sound = true;
+        options.held_pictures = 40;
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        let samples = listened(&backend);
+        assert_eq!(samples.len() / 2, 288_000, "six seconds of sound");
+        assert!(
+            !backend.waits_for_keyframe(),
+            "a keyframe is among the 40 that wait"
+        );
+        let unfetched = backend.pipeline_stats().unfetched;
+        assert!(unfetched > 0);
+
+        // Back at the window: what was decoded before, then the pictures from a keyframe on,
+        // to the end; fewer than the film has, and no jump was needed.
+        let played = play(&mut backend, false);
+        assert_eq!(played.failed, None);
+        assert!(played.pictures > 0, "no picture after the wait");
+        assert_eq!(
+            played.pictures as u64 + backend.pipeline_stats().unfetched,
+            180,
+            "every picture was shown or left out"
+        );
+        assert_eq!(backend.pipeline_stats().unfetched, unfetched);
+    }
+
     /// A tap hands out the sound of the file on another thread, the same blocks the backend
     /// would, and nothing once the file is closed (which does not wait for the tap).
     #[test]

@@ -24,6 +24,16 @@
 //! of them and 32 MiB. Sound that lies farther away than that comes late, a gap for the caller
 //! to fill.
 //!
+//! A caller may fetch the sound and no pictures: its window is minimized, somebody only
+//! listens. The pictures then wait in the decoder and in the thread, and the sound must not
+//! wait with them. When as many packets of pictures wait as may and nobody has asked for a
+//! picture for half a second, the thread leaves pictures out
+//! ([`PipelineStats::unfetched`]): whole groups, so that the pictures can go on from the last
+//! keyframe it passed once somebody asks again. What was decoded before comes out first, late;
+//! a caller with a clock skips it. In a file whose keyframes are rarer than what may wait,
+//! nothing can go on by itself: [`SoftwareBackend::waits_for_keyframe`] says so, and a jump to
+//! where the caller is brings the pictures back.
+//!
 //! # Threads
 //!
 //! [`VideoBackend::next_frame`] must not block, and copying a picture out of the shared memory
@@ -39,10 +49,11 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use takt_backend::{BackendStats, MediaInfo, SeekMode, VideoBackend};
 use takt_clock::Clock;
@@ -76,6 +87,8 @@ const VIDEO_HELD: usize = 512;
 
 /// And their size in bytes together: a second of a film at 250 Mbit/s.
 const VIDEO_HELD_BYTES: usize = 32 << 20;
+/// How long nobody has asked for a picture before the thread leaves pictures out for the sound.
+const UNFETCHED_AFTER: Duration = Duration::from_millis(500);
 
 /// Blocks of sound decoded ahead and waiting to be fetched.
 const AUDIO_QUEUE: usize = 8;
@@ -93,6 +106,9 @@ pub struct BackendOptions {
     /// first packet of the file on. For a caller that fetches it
     /// ([`SoftwareBackend::next_audio`]); off unless asked for.
     pub sound: bool,
+    /// Packets of pictures the thread keeps while it reads on for the sound (see the module
+    /// text); 512 unless a test asks for fewer. Their size together stays below 32 MiB.
+    pub held_pictures: usize,
     /// Pictures decoded ahead of the clock and waiting to be shown, at least 1. The pool
     /// ([`Options::pool_frames`]) must hold these and the frames the caller keeps.
     pub queue: usize,
@@ -108,6 +124,7 @@ impl BackendOptions {
             decode: Options::new(exe(crate::HELPER_NAME)),
             audio: AudioOptions::new(exe(crate::AUDIO_HELPER_NAME)),
             sound: false,
+            held_pictures: VIDEO_HELD,
             queue: 3,
         }
     }
@@ -146,6 +163,9 @@ pub struct PipelineStats {
     pub audio: AudioStats,
     /// Why the sound ended when it did not end at its end, or could not start.
     pub audio_error: Option<String>,
+    /// Packets of pictures left out because nobody fetched pictures while the sound played on
+    /// (see the module text).
+    pub unfetched: u64,
 }
 
 /// An audio stream of the open file.
@@ -232,11 +252,37 @@ struct Sound {
 }
 
 /// What both sides read without asking each other.
-#[derive(Default)]
 struct Shared {
     decoded: AtomicU64,
     pool_out: AtomicUsize,
     stats: Mutex<PipelineStats>,
+    /// When a picture was last asked for, in nanoseconds since `since`.
+    asked: AtomicU64,
+    since: Instant,
+    /// The thread leaves out the packets of pictures until a keyframe comes.
+    skipping: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            decoded: AtomicU64::new(0),
+            pool_out: AtomicUsize::new(0),
+            stats: Mutex::new(PipelineStats::default()),
+            asked: AtomicU64::new(0),
+            since: Instant::now(),
+            skipping: AtomicBool::new(false),
+        }
+    }
+
+    /// Somebody is there for the pictures: asked for one, or jumped.
+    fn asked_now(&self) {
+        self.asked.store(self.now_nanos(), Ordering::Relaxed);
+    }
+
+    fn now_nanos(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
 }
 
 /// The thread's side: both helpers and the state of the hand-over.
@@ -253,6 +299,8 @@ struct Pump {
     held: VecDeque<Packet>,
     /// Their size in bytes together.
     held_bytes: usize,
+    /// How many of them at most ([`BackendOptions::held_pictures`]).
+    held_limit: usize,
     /// The end of the file was passed on to the decoder of the pictures.
     drained: bool,
     /// A message the channel had no room for.
@@ -260,6 +308,10 @@ struct Pump {
     /// The demuxer said that no more packets come.
     ended: bool,
     oversized: u64,
+    /// Packets of pictures left out because nobody fetched pictures.
+    unfetched: u64,
+    /// Packets of pictures are left out until a keyframe comes.
+    skipping: bool,
     read_error: Option<String>,
     audio_options: AudioOptions,
     sound: Option<Sound>,
@@ -341,9 +393,28 @@ impl Pump {
                     .as_ref()
                     .is_some_and(|sound| sound.held.is_empty() && !sound.drained);
             let room = self.held.is_empty()
-                || (hungry && self.held.len() < VIDEO_HELD && self.held_bytes < VIDEO_HELD_BYTES);
-            if room && audio_room && !self.ended {
+                || (hungry
+                    && self.held.len() < self.held_limit
+                    && self.held_bytes < VIDEO_HELD_BYTES);
+            if !room && hungry && audio_room && !self.ended && self.nobody_fetches() {
+                // Somebody only listens: the sound goes on, the pictures nobody fetched do not.
+                self.shed();
+                moved = true;
+            } else if room && audio_room && !self.ended {
                 match self.demuxer.try_next().map_err(|e| e.to_string())? {
+                    Some(Event::Packet(packet))
+                        if packet.stream == self.stream && self.skipping =>
+                    {
+                        if packet.key {
+                            self.set_skipping(false);
+                            self.held_bytes += packet.data.len();
+                            self.held.push_back(packet);
+                        } else {
+                            self.unfetched += 1;
+                            self.demuxer.recycle(packet);
+                        }
+                        moved = true;
+                    }
                     Some(Event::Packet(packet)) if packet.stream == self.stream => {
                         self.held_bytes += packet.data.len();
                         self.held.push_back(packet);
@@ -361,6 +432,8 @@ impl Pump {
                     }
                     Some(Event::End { error }) => {
                         self.ended = true;
+                        // No keyframe comes any more: the film ends without its last pictures.
+                        self.set_skipping(false);
                         self.read_error = error.map(|(code, text)| format!("{text} ({code})"));
                         moved = true;
                     }
@@ -498,6 +571,38 @@ impl Pump {
     }
 
     /// Changes the track whose sound is decoded. Opening a decoder takes as long as its helper
+    fn set_skipping(&mut self, skipping: bool) {
+        self.skipping = skipping;
+        self.shared.skipping.store(skipping, Ordering::Relaxed);
+    }
+
+    /// Whether nobody has asked for a picture for [`UNFETCHED_AFTER`]: the window is minimized
+    /// or covered, the interface makes no pass.
+    fn nobody_fetches(&self) -> bool {
+        let asked = self.shared.asked.load(Ordering::Relaxed);
+        let idle = self.shared.now_nanos().saturating_sub(asked);
+        u128::from(idle) >= UNFETCHED_AFTER.as_nanos()
+    }
+
+    /// Makes room in the packets of pictures that wait: whole groups of pictures go, the last
+    /// keyframe that waits and what follows it stays, so that the pictures can go on from it.
+    /// Without one (the group is longer than what may wait) all of them go, and so does what
+    /// comes until the next keyframe.
+    fn shed(&mut self) {
+        let keep_from = match self.held.iter().rposition(|packet| packet.key) {
+            Some(at) if at > 0 => at,
+            _ => {
+                self.set_skipping(true);
+                self.held.len()
+            }
+        };
+        for packet in self.held.drain(..keep_from) {
+            self.held_bytes = self.held_bytes.saturating_sub(packet.data.len());
+            self.unfetched += 1;
+            self.demuxer.recycle(packet);
+        }
+    }
+
     /// needs to start; the pictures on their way are not held up by it for longer than that.
     fn select(&mut self, stream: Option<Box<StreamInfo>>, tag: u64) {
         self.drop_sound();
@@ -530,6 +635,7 @@ impl Pump {
     ) -> Result<(), String> {
         // Whatever was on its way belongs to the position before.
         self.pending = None;
+        self.set_skipping(false);
         for packet in self.held.drain(..) {
             self.demuxer.recycle(packet);
         }
@@ -588,6 +694,7 @@ impl Pump {
             .unwrap_or_else(PoisonError::into_inner);
         shared.decode = stats;
         shared.oversized = self.oversized;
+        shared.unfetched = self.unfetched;
         match &self.sound {
             Some(sound) => {
                 shared.audio = sound.decoder.stats();
@@ -883,6 +990,18 @@ impl SoftwareBackend {
             .and_then(|playing| playing.sound().selected)
     }
 
+    /// Whether the pictures stand until a keyframe comes: nobody fetched them while the sound
+    /// played on, the thread left their packets out, and the file had no keyframe to go on
+    /// from since. Over at the end of the file: the film then ends without its last pictures. A caller back at its window jumps to where its clock is (a jump ends the
+    /// wait); in a file with keyframes the pictures go on by themselves and this stays
+    /// `false`.
+    #[must_use]
+    pub fn waits_for_keyframe(&self) -> bool {
+        self.playing
+            .as_ref()
+            .is_some_and(|playing| playing.shared.skipping.load(Ordering::Relaxed))
+    }
+
     /// The sound of the file that is open for a thread of its own (see [`AudioTap`]); `None`
     /// without a file.
     #[must_use]
@@ -1113,7 +1232,7 @@ impl VideoBackend for SoftwareBackend {
             .and_then(|nanos| Timestamp::from_nanos(nanos).rescale(stream.time_base))
             .map_or(1, |duration| duration.ticks().max(1));
 
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new());
         shared
             .stats
             .lock()
@@ -1139,10 +1258,13 @@ impl VideoBackend for SoftwareBackend {
             generation: 0,
             held: VecDeque::new(),
             held_bytes: 0,
+            held_limit: self.options.held_pictures.max(1),
             drained: false,
             pending: None,
             ended: false,
             oversized: 0,
+            unfetched: 0,
+            skipping: false,
             read_error: None,
             audio_options: self.options.audio.clone(),
             sound: None,
@@ -1214,6 +1336,8 @@ impl VideoBackend for SoftwareBackend {
             .rescale(Rational::MICROS)
             .ok_or(takt_core::Error::TimeOverflow)?;
         playing.generation += 1;
+        playing.shared.asked_now();
+        playing.shared.skipping.store(false, Ordering::Relaxed);
         playing.ready.clear();
         playing.ended = false;
         playing.first = true;
@@ -1239,6 +1363,7 @@ impl VideoBackend for SoftwareBackend {
         let Some(playing) = &mut self.playing else {
             return Ok(None);
         };
+        playing.shared.asked_now();
         playing.fill(1);
         let Some(pts) = playing.stamp(0) else {
             // Nothing is ready: say once why nothing will come.
