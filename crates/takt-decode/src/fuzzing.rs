@@ -8,17 +8,22 @@
 //! [`Intake`] the real decoder uses: the head of a frame, the copy of its planes into a frame of
 //! the pool, the counts of the window. The frames of the pipe and the ring itself are the business
 //! of `takt_demux::fuzzing`, which feeds the same `takt-ipc`; here a record also goes through a real
-//! ring once, because that is where the decoder copies the planes from.
+//! ring once, because that is where the decoder copies the planes from. The reading side of the
+//! audio decoder ([`AudioIntake`], [`audio_proto`]) goes through the same function, in entries of
+//! its own.
 //!
 //! A panic in here is a finding. Besides "does not panic" it checks what the parsers promise:
 //! nothing larger than the limits comes out, a picture lands in a frame of its own size, and the
-//! pool never holds more frames than it was made for.
+//! pool never holds more frames than it was made for; a block of sound has the channels, the rate
+//! and the length its record stated, and every sample of it is a number within bounds.
 
 use std::sync::Arc;
 
 use takt_core::{PixelFormat, Rational};
 use takt_ipc::{Region, ring};
 
+use crate::audio_intake::{AudioIntake, AudioTaken};
+use crate::audio_proto::{self, AudioConfig, AudioHead, Skip};
 use crate::intake::{Intake, Taken};
 use crate::proto::{
     self, Config, Configured, FrameHead, Layout, MAX_DIMENSION, MAX_ERROR_TEXT, MAX_EXTRADATA,
@@ -35,7 +40,9 @@ const SENT: u64 = 8;
 /// frames, 1 one record into semi-planar frames, 2 a row of records (each with a `u16` length in
 /// front) into one decoder, 3 the answer to a configuration, 4 what the helper reads (a
 /// configuration, a packet, a flush), 5 one record that lies in a ring, from the position the next
-/// byte says (so that it wraps anywhere), next to the same record as plain bytes.
+/// byte says (so that it wraps anywhere), next to the same record as plain bytes. Sound: 6 a row
+/// of records into one audio decoder, 7 what the audio helper reads (a configuration, a packet),
+/// 8 one audio record that lies in a ring, as entry 5.
 ///
 /// # Panics
 /// When a parser breaks one of its promises: that is what a fuzzer is looking for.
@@ -43,13 +50,16 @@ pub fn read_untrusted(data: &[u8]) {
     let Some((&entry, rest)) = data.split_first() else {
         return;
     };
-    match entry % 6 {
+    match entry % 9 {
         0 => drop(record(&mut intake(Layout::Planar), rest)),
         1 => drop(record(&mut intake(Layout::SemiPlanar), rest)),
         2 => records(rest),
         3 => answer(rest),
         4 => requests(rest),
-        _ => in_ring(rest),
+        5 => in_ring(rest),
+        6 => audio_records(rest),
+        7 => audio_requests(rest),
+        _ => audio_in_ring(rest),
     }
 }
 
@@ -246,6 +256,186 @@ fn requests(payload: &[u8]) {
     }
 }
 
+fn audio_intake() -> AudioIntake {
+    let mut intake = AudioIntake::new(Rational::lit(1, 48_000));
+    for _ in 0..SENT {
+        intake.sent();
+    }
+    intake
+}
+
+/// One record into `intake`; what came out of it.
+fn audio_record(intake: &mut AudioIntake, bytes: &[u8]) -> Option<AudioTaken> {
+    let before = intake.stats();
+    let taken = intake.accept(bytes).ok()?;
+    let after = intake.stats();
+    assert!(intake.in_flight() <= SENT);
+    if let AudioTaken::Block(block) = &taken {
+        let channels = usize::from(block.channels);
+        assert!((1..=audio_proto::MAX_CHANNELS).contains(&u32::from(block.channels)));
+        assert!((audio_proto::MIN_RATE..=audio_proto::MAX_RATE).contains(&block.rate));
+        assert!(
+            block.channel_mask == 0 || block.channel_mask.count_ones() == u32::from(block.channels)
+        );
+        let frames = block.frames();
+        assert!((1..=audio_proto::MAX_FRAMES as usize).contains(&frames));
+        assert_eq!(block.samples.len(), frames * channels);
+        // The sound came out of this record: a block cannot hold more than was read.
+        assert!(block.samples.len() * 4 + audio_proto::AUDIO_TAIL <= bytes.len());
+        assert!(
+            block
+                .samples
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= audio_proto::MAX_SAMPLE)
+        );
+        assert_eq!(after.blocks, before.blocks + 1);
+        assert_eq!(after.frames, before.frames + frames as u64);
+        // A timestamp can be compared and rescaled without a panic.
+        if let Some(pts) = block.pts {
+            let _ = pts.rescale(Rational::NANOS);
+            let _ = pts.cmp(&takt_core::Timestamp::from_millis(0));
+            let _ = pts.format_hms();
+        }
+    } else {
+        assert_eq!(after.blocks, before.blocks);
+        assert_eq!(after.frames, before.frames);
+    }
+    assert!(after.skipped_frames >= before.skipped_frames);
+    if let Some((code, text)) = intake.last_error() {
+        assert_ne!(*code, 0);
+        assert!(text.len() <= MAX_ERROR_TEXT);
+        assert!(!text.chars().any(char::is_control));
+    }
+    Some(taken)
+}
+
+/// Audio records one after the other into one decoder, as a ring delivers them: with a target of
+/// a jump to cut at, with flushes in between, with blocks given back or held.
+fn audio_records(mut data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    data = rest;
+    let mut intake = audio_intake();
+    if mode & 2 != 0 {
+        intake.skip_before(Some(i64::from(mode) * 16));
+    }
+    let mut held = Vec::new();
+    // A row of at most 64 records: the input is bounded, and so is the loop.
+    for _ in 0..64 {
+        let Some((len, rest)) = data.split_at_checked(2) else {
+            return;
+        };
+        let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
+        let Some((bytes, rest)) = rest.split_at_checked(len) else {
+            return;
+        };
+        data = rest;
+        if let Some(AudioTaken::Block(block)) = audio_record(&mut intake, bytes) {
+            if mode & 1 == 0 {
+                intake.recycle(block);
+            } else {
+                held.push(block);
+                if held.len() > 4 {
+                    held.clear();
+                }
+            }
+        }
+        if mode & 4 != 0 {
+            intake.flush();
+        }
+    }
+}
+
+/// What the audio helper reads: it checks its parent the same way.
+fn audio_requests(payload: &[u8]) {
+    if let Ok(config) = AudioConfig::parse(payload) {
+        assert!(config.extradata.len() <= MAX_EXTRADATA);
+        assert!(config.channels <= audio_proto::MAX_CHANNELS);
+        assert!(config.sample_rate <= audio_proto::MAX_RATE);
+        assert!(config.time_base.0 >= 1 && config.time_base.1 >= 1);
+        assert_eq!(AudioConfig::parse(&config.encode()), Ok(config));
+    }
+    if let Ok(packet) = audio_proto::parse_packet(payload) {
+        let WirePacket {
+            data,
+            new_extradata,
+            head,
+        } = packet.packet;
+        assert!(new_extradata.len() <= MAX_EXTRADATA);
+        assert!(packet.skip.start <= audio_proto::MAX_SKIP);
+        assert!(packet.skip.end <= audio_proto::MAX_SKIP);
+        assert_eq!(
+            data.len() + new_extradata.len() + proto::PACKET_TAIL + audio_proto::SKIP_TAIL,
+            payload.len()
+        );
+        let mut again = data.to_vec();
+        again.extend_from_slice(new_extradata);
+        again.extend_from_slice(&head.tail(new_extradata.len()));
+        again.extend_from_slice(&audio_proto::skip_tail(packet.skip));
+        assert_eq!(audio_proto::parse_packet(&again), Ok(packet));
+    }
+}
+
+/// One audio record copied out of a ring, and the same record as plain bytes: the same comes out.
+fn audio_in_ring(data: &[u8]) {
+    let Some((&at, bytes)) = data.split_first() else {
+        return;
+    };
+    let region = Arc::new(Region::heap(RING));
+    let Ok((mut writer, mut reader)) = ring::pair(&region, MAX_RECORD) else {
+        return;
+    };
+    // Moves the record on, up to the end of the ring.
+    let ahead = [0u8; MAX_RECORD];
+    let mut out = Vec::new();
+    for len in [MAX_RECORD, usize::from(at) * 16] {
+        assert_eq!(writer.try_write(&[&ahead[..len]]), Ok(true));
+        assert_eq!(reader.try_read(&mut out), Ok(true));
+    }
+    if writer.try_write(&[bytes]) != Ok(true) {
+        return; // larger than a record of this ring
+    }
+    let Ok(Some(record)) = reader.peek() else {
+        panic!("the record that was just written is not there");
+    };
+    let mut from_ring = audio_intake();
+    let mut from_bytes = audio_intake();
+    if at & 1 != 0 {
+        from_ring.skip_before(Some(i64::from(at)));
+        from_bytes.skip_before(Some(i64::from(at)));
+    }
+    assert_eq!(from_ring.accept(&record), from_bytes.accept(bytes));
+    assert_eq!(from_ring.last_error(), from_bytes.last_error());
+    assert_eq!(from_ring.stats(), from_bytes.stats());
+    record.finish();
+    assert_eq!(reader.pending(), Ok(0));
+}
+
+/// An audio record of `frames` stereo frames at 48 kHz whose samples count up; with a time when
+/// `pts` gives one.
+#[must_use]
+pub fn sample_audio(serial: u32, consumed: u64, pts: Option<i64>, frames: u16) -> Vec<u8> {
+    let head = AudioHead {
+        serial,
+        consumed,
+        pts,
+        frames: u32::from(frames),
+        rate: 48_000,
+        channels: 2,
+        channel_mask: 0b11,
+        corrupt: false,
+    };
+    let mut record = Vec::with_capacity(head.body_len() + audio_proto::AUDIO_TAIL);
+    for frame in 0..frames {
+        let sample = f32::from(frame) / 65_536.0;
+        record.extend_from_slice(&sample.to_le_bytes());
+        record.extend_from_slice(&(-sample).to_le_bytes());
+    }
+    record.extend_from_slice(&head.tail());
+    record
+}
+
 /// A frame record of a small picture whose samples count up.
 #[must_use]
 pub fn sample_frame(format: WireFormat, serial: u32, consumed: u64) -> Vec<u8> {
@@ -336,7 +526,42 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     let configured = Configured {
         decoder: "libdav1d".to_owned(),
     };
-    vec![
+
+    // Sound as a decoder writes it: a block with a time, one that follows it, a count, an error,
+    // more sound, the end. Once as it comes, once cut at the target of a jump 1 ms in, held.
+    let audio_row = |mode: u8| {
+        let mut row = vec![6u8, mode];
+        let mut push = |record: &[u8]| {
+            row.extend_from_slice(&u16::try_from(record.len()).unwrap_or(0).to_le_bytes());
+            row.extend_from_slice(record);
+        };
+        push(&sample_audio(0, 1, Some(0), 96));
+        push(&sample_audio(0, 1, None, 96));
+        push(&status_record(0, 2));
+        push(&error);
+        push(&sample_audio(0, 3, Some(192), 48));
+        push(&end_tail(0, 3));
+        row
+    };
+    let audio_config = AudioConfig {
+        codec: "aac".to_owned(),
+        extradata: vec![0x11, 0x90],
+        sample_rate: 48_000,
+        channels: 2,
+        channel_mask: 0b11,
+        bits_per_coded_sample: 0,
+        block_align: 0,
+        time_base: (1, 48_000),
+    };
+    let audio_packet = audio_proto::packet_payload(
+        b"compressed sound",
+        &head,
+        Skip {
+            start: 1024,
+            end: 0,
+        },
+    );
+    let mut all = vec![
         (
             "frame-planar",
             with(0, &sample_frame(WireFormat::Yuv420P8, 0, 1)),
@@ -377,7 +602,25 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             out
         }),
         ("packet-new-extradata", with(4, &changing)),
-    ]
+    ];
+    all.extend([
+        ("audio-row", audio_row(0)),
+        ("audio-row-jump", audio_row(3)),
+        ("audio-config", with(7, &audio_config.encode())),
+        ("audio-packet", with(7, &audio_packet)),
+        // Its head lies 16 bytes before the end of the ring: the samples wrap.
+        ("audio-ring", {
+            let mut out = vec![8, 254];
+            out.extend_from_slice(&sample_audio(0, 1, Some(-48), 300));
+            out
+        }),
+        ("audio-ring-jump", {
+            let mut out = vec![8, 253];
+            out.extend_from_slice(&sample_audio(0, 1, Some(200), 300));
+            out
+        }),
+    ]);
+    all
 }
 
 #[cfg(test)]
@@ -388,7 +631,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 16);
+        assert_eq!(seeds.len(), 22);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);
@@ -414,6 +657,68 @@ mod tests {
         let changing = parse_packet(&seeds[15].1[1..]).unwrap();
         assert_eq!(changing.new_extradata, [1, 100, 0, 10]);
         assert_eq!(parse_flush(&seeds[12].1[1..]), Ok(7));
+        assert!(AudioConfig::parse(&seeds[18].1[1..]).is_ok());
+        let packet = audio_proto::parse_packet(&seeds[19].1[1..]).unwrap();
+        assert_eq!((packet.skip.start, packet.packet.data.len()), (1024, 16));
+        for (name, bytes) in &seeds[20..] {
+            let mut intake = audio_intake();
+            assert!(
+                matches!(
+                    audio_record(&mut intake, &bytes[2..]),
+                    Some(AudioTaken::Block(_))
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    /// The records of a row seed, one after the other.
+    fn rows(row: &[u8]) -> Vec<&[u8]> {
+        let mut data = &row[2..];
+        let mut records = Vec::new();
+        while let Some((len, rest)) = data.split_at_checked(2) {
+            let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
+            let (bytes, rest) = rest.split_at(len);
+            records.push(bytes);
+            data = rest;
+        }
+        records
+    }
+
+    #[test]
+    fn the_row_of_audio_records_is_taken_whole_and_cut_at_a_jump() {
+        let seeds = seeds();
+        let mut intake = audio_intake();
+        let taken: Vec<_> = rows(&seeds[16].1)
+            .into_iter()
+            .map(|bytes| audio_record(&mut intake, bytes).unwrap())
+            .collect();
+        assert_eq!(taken.len(), 6);
+        let stats = intake.stats();
+        assert_eq!((stats.blocks, stats.frames, stats.errors), (3, 240, 1));
+        assert_eq!(taken[5], AudioTaken::End);
+        let AudioTaken::Block(second) = &taken[1] else {
+            panic!("no sound: {:?}", taken[1]);
+        };
+        assert_eq!(second.pts.unwrap().ticks(), 96, "it follows the first");
+
+        // The jump seed cuts at tick 48 (mode 3) and holds its blocks; the same row cut at
+        // tick 120, inside the second block.
+        assert_eq!(seeds[17].1[1], 3);
+        let mut intake = audio_intake();
+        intake.skip_before(Some(120));
+        let frames: Vec<_> = rows(&seeds[17].1)
+            .into_iter()
+            .filter_map(|bytes| match audio_record(&mut intake, bytes) {
+                Some(AudioTaken::Block(block)) => {
+                    Some((block.pts.unwrap().ticks(), block.frames()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames, [(120, 72), (192, 48)]);
+        assert_eq!(intake.stats().skipped_frames, 120);
+        read_untrusted(&seeds[17].1);
     }
 
     #[test]

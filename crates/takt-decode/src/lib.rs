@@ -82,6 +82,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio_intake;
+pub mod audio_proto;
 mod backend;
 mod client;
 #[doc(hidden)]
@@ -89,6 +91,7 @@ pub mod fuzzing;
 pub mod intake;
 pub mod proto;
 
+pub use audio_intake::{AudioBlock, AudioStats};
 pub use backend::{BackendOptions, PipelineStats, SoftwareBackend};
 pub use client::{DecodeError, Decoder, HELPER_NAME, Next, Options, Sent};
 pub use intake::{DecodeStats, Decoded};
