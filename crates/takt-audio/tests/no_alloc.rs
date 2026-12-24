@@ -97,3 +97,41 @@ fn the_conversion_to_integers_does_not_allocate() {
         "the ring ran dry in the last callbacks"
     );
 }
+
+#[test]
+fn mixing_and_resampling_do_not_allocate_after_new() {
+    use takt_audio::{Mixer, Resampler};
+
+    // 5.1 at 44.1 kHz to a stereo device at 48 kHz, and the way down, whose
+    // filter is longer.
+    let mixer = Mixer::new(6, 0, 2).unwrap();
+    let mut up = Resampler::new(2, 44_100, 48_000).unwrap();
+    let mut down = Resampler::new(2, 96_000, 44_100).unwrap();
+    let source = vec![0.25_f32; 1_024 * 6];
+    let mut mixed = vec![0.0_f32; 1_024 * 2];
+    let mut out = vec![0.0_f32; 700 * 2];
+    let mut produced = 0;
+    assert_no_alloc(|| {
+        for round in 0..20 {
+            let frames = mixer.mix(&source, &mut mixed);
+            for resampler in [&mut up, &mut down] {
+                let mut rest = &mixed[..frames * 2];
+                while !rest.is_empty() {
+                    let (consumed, made) = resampler.process(rest, &mut out);
+                    rest = &rest[consumed * 2..];
+                    produced += made;
+                }
+                // A seek in the middle, and the end of a track.
+                if round == 10 {
+                    resampler.reset();
+                }
+                if round == 19 {
+                    while !resampler.is_drained() {
+                        produced += resampler.drain(&mut out);
+                    }
+                }
+            }
+        }
+    });
+    assert!(produced > 20_000, "{produced} frames came out");
+}
