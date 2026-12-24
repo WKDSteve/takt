@@ -9,7 +9,9 @@
 //!
 //! The backend lists the audio streams of the file ([`SoftwareBackend::audio_tracks`]) and
 //! decodes none until the caller picks one ([`SoftwareBackend::select_audio`]): a caller that
-//! does not fetch the sound would stall the pictures behind it. The blocks come out of
+//! does not fetch the sound would stall the pictures behind it. A caller that plays sound asks
+//! for the default track with the file ([`BackendOptions::sound`]): a track picked after the
+//! open has lost the sound the thread read before, until the next jump. The blocks come out of
 //! [`SoftwareBackend::next_audio`] on the same timeline as the pictures (from zero at the start
 //! of the file) and in the stream's own rate and channels; what plays them, and when, is the
 //! caller's. A jump lands in both at the same place: sound before the target is cut as the
@@ -87,6 +89,10 @@ pub struct BackendOptions {
     pub decode: Options,
     /// How its sound is decoded, once a track is picked.
     pub audio: AudioOptions,
+    /// Decode the sound of the default track ([`SoftwareBackend::default_audio`]) from the
+    /// first packet of the file on. For a caller that fetches it
+    /// ([`SoftwareBackend::next_audio`]); off unless asked for.
+    pub sound: bool,
     /// Pictures decoded ahead of the clock and waiting to be shown, at least 1. The pool
     /// ([`Options::pool_frames`]) must hold these and the frames the caller keeps.
     pub queue: usize,
@@ -101,6 +107,7 @@ impl BackendOptions {
             demux: takt_demux::Options::new(exe(takt_demux::HELPER_NAME)),
             decode: Options::new(exe(crate::HELPER_NAME)),
             audio: AudioOptions::new(exe(crate::AUDIO_HELPER_NAME)),
+            sound: false,
             queue: 3,
         }
     }
@@ -787,12 +794,7 @@ impl SoftwareBackend {
     /// decoded, else the first that can be decoded.
     #[must_use]
     pub fn default_audio(&self) -> Option<u32> {
-        let tracks = self.audio_tracks();
-        tracks
-            .iter()
-            .find(|track| track.default && track.decodable)
-            .or_else(|| tracks.iter().find(|track| track.decodable))
-            .map(|track| track.index)
+        default_track(self.audio_tracks())
     }
 
     /// The stream whose sound is decoded.
@@ -899,6 +901,15 @@ impl SoftwareBackend {
             .filter(|&period| period > 0)
             .map_or(half_frame, |period| (period / 2).min(half_frame))
     }
+}
+
+/// The track a player starts with (see [`SoftwareBackend::default_audio`]).
+fn default_track(tracks: &[AudioTrack]) -> Option<u32> {
+    tracks
+        .iter()
+        .find(|track| track.default && track.decodable)
+        .or_else(|| tracks.iter().find(|track| track.decodable))
+        .map(|track| track.index)
 }
 
 /// The audio streams of a file as the caller sees them.
@@ -1042,7 +1053,13 @@ impl VideoBackend for SoftwareBackend {
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let (message_tx, message_rx) = std::sync::mpsc::sync_channel(self.options.queue.max(1));
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(AUDIO_QUEUE);
-        let pump = Pump {
+        // The track asked for with the file: its decoder is there before the first packet is
+        // read. One that does not start is told by `next_audio`.
+        let first_sound = default_track(&tracks)
+            .filter(|_| self.options.sound)
+            .and_then(|index| audio_streams.iter().find(|stream| stream.index == index))
+            .cloned();
+        let mut pump = Pump {
             demuxer,
             decoder,
             stream: stream.index,
@@ -1064,6 +1081,13 @@ impl VideoBackend for SoftwareBackend {
             audio_pending: None,
             audio_error: None,
         };
+        let selected = first_sound.as_ref().map(|stream| stream.index);
+        let audio_start = first_sound.as_ref().and_then(|sound| {
+            Timestamp::new(start_ticks, stream.time_base).rescale(sound.time_base)
+        });
+        if let Some(sound) = first_sound {
+            pump.select(Some(Box::new(sound)), 0);
+        }
         let thread = std::thread::Builder::new()
             .name("takt-decode-pump".to_owned())
             .spawn(move || pump.run())
@@ -1088,10 +1112,10 @@ impl VideoBackend for SoftwareBackend {
             shown: None,
             audio_streams,
             tracks,
-            selected: None,
+            selected,
             audio: audio_rx,
             audio_tag: 0,
-            audio_start: None,
+            audio_start,
         });
         Ok(info)
     }

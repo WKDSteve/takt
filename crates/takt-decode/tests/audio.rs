@@ -915,6 +915,50 @@ mod with_ffmpeg {
         assert_eq!(backend.pipeline_stats().audio_decoder, "");
     }
 
+    /// A track asked for with the file is there from the first packet on; one picked after
+    /// the open has lost what the thread read before (the caller jumps to get it).
+    #[test]
+    fn sound_asked_for_with_the_file_is_whole() {
+        let file = film("backend-with");
+        let wanted = reference(&file);
+        let mut options = backend_options();
+        options.sound = true;
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        // The default of the file: the AAC track, which starts with the file.
+        assert_eq!(backend.selected_audio(), backend.default_audio());
+        assert_eq!(
+            backend.audio_tracks()[1].index,
+            backend.selected_audio().unwrap()
+        );
+        // Time for the thread to read far into the file before anything is fetched.
+        std::thread::sleep(Duration::from_millis(300));
+        let played = play(&mut backend, true);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        assert_eq!(
+            played.sound_from.unwrap().ticks(),
+            0,
+            "from the start of the file"
+        );
+        let frames = played.samples.len() / 2;
+        assert!(
+            frames.abs_diff(wanted.len() / 2) <= 2_048,
+            "{frames} frames of AAC for 1.5 s"
+        );
+        assert_eq!(backend.pipeline_stats().audio_decoder, "aac");
+
+        // A helper that does not start: said by `next_audio`, the film plays.
+        let mut options = backend_options();
+        options.sound = true;
+        options.audio.helper = options.audio.helper.with_file_name("no-such-audio-helper");
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        let played = play(&mut backend, true);
+        assert!(played.failed.is_some());
+        assert_eq!(played.pictures, PICTURES);
+    }
+
     /// The sound does not wait for the pictures: with no picture fetched, the decoder of the
     /// pictures is full after a few packets, and the thread reads on for the sound.
     #[test]

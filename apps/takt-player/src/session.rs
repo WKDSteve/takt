@@ -116,6 +116,8 @@ fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
     };
     let mut options = BackendOptions::in_dir(&dir);
     options.decode.layout = Layout::SemiPlanar;
+    // The session fetches the sound (`Own::pump_sound`).
+    options.sound = true;
     Ok(options)
 }
 
@@ -554,12 +556,8 @@ impl Session {
                 feed,
                 limit_told: false,
             });
-            // The track the file names as its default, when the helper decodes it.
-            if let Some(track) = own.source.default_audio()
-                && let Err(e) = own.source.select_audio(Some(track))
-            {
-                eprintln!("takt-player: sound: {e}");
-            }
+            // The default track of the file plays: the backend was asked for it with
+            // the file (`own_options`), so its sound is there from the first packet on.
             own.start_sound(Timestamp::from_millis(0), false);
             self.kind = Kind::Own(own);
         }))
@@ -1760,6 +1758,129 @@ mod tests {
         assert!(
             session.now_millis() >= 1_300,
             "played to the end on the clock"
+        );
+    }
+
+    /// The A/V offset of the own pipeline, measured without a device and without a screen:
+    /// `tests/data/sync-flash-click.mkv` shows a white picture and plays a click at the start
+    /// of every second (160x90 at 30 Hz, FLAC; `scripts/make-sync-clip.py` describes the
+    /// pattern). The thread that stands in for the device keeps what it is handed, so the
+    /// device position of every click is known, and with it the media time the clock shows
+    /// when that frame of sound is at the output. The pictures are handed out against the
+    /// same clock.
+    ///
+    /// What a screen and a loudspeaker add is not in these numbers. The line it prints
+    /// (`--nocapture`) is what `docs/reviews/phase-1.md` quotes.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_click_is_at_the_output_when_the_clock_shows_its_time() {
+        const NANOS_PER_FRAME: f64 = 1e9 / 48_000.0;
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+
+        // Play to the end; for every flash (the first picture of a second), the time the
+        // clock showed when the picture was handed out.
+        let mut flashes = Vec::new();
+        let started = std::time::Instant::now();
+        while !session.is_eof() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+            if let Some(frame) = session.next_frame().unwrap() {
+                let shown = session
+                    .clock()
+                    .now()
+                    .rescale(Rational::NANOS)
+                    .unwrap()
+                    .ticks();
+                let pts = frame
+                    .get()
+                    .meta()
+                    .pts
+                    .rescale(Rational::NANOS)
+                    .unwrap()
+                    .ticks();
+                if pts % 1_000_000_000 == 0 {
+                    let luma = frame.get().plane(0).unwrap()[0];
+                    assert!(luma > 200, "the picture at {pts} ns is the flash ({luma})");
+                    flashes.push(shown - pts);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let Kind::Own(own) = &session.kind else {
+            panic!("the own pipeline plays");
+        };
+        let offset = own.clock.offset_nanos();
+        let heard = own.audio.heard();
+        let decoded = own.source.pipeline_stats();
+        let device = (own.feed.stats(), decoded.audio, decoded.audio_error.clone());
+        let callback = own.audio.simulated_stats().unwrap();
+        // Nothing was put in place by force and every packet was decoded.
+        assert_eq!(device.0.gap_frames, 0, "{device:?}");
+        assert_eq!((device.1.packets, device.1.errors), (282, 0), "{device:?}");
+
+        // The first frame of every click: sound after at least 100 ms of silence.
+        let mut clicks = Vec::new();
+        let mut quiet = 4_800;
+        for (position, sample) in heard.iter().enumerate() {
+            if sample.abs() > 0.01 {
+                if quiet >= 4_800 {
+                    clicks.push(position);
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        // On a machine under load a picture that is late is left out, and sound whose place
+        // has passed is dropped: what is measured is what came, and most of it must have.
+        assert!(clicks.len() >= 4, "{} of 6 clicks", clicks.len());
+        assert!(flashes.len() >= 3, "{} of 6 flashes", flashes.len());
+
+        // The media time of the clock at the device position of a click, less the second it
+        // belongs to: how late the sound is. The tone starts at zero, so its first frame is
+        // silent and the first one heard is the second.
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "a measurement for a report: positions of a few seconds, far below 2^52"
+        )]
+        let sound: Vec<i64> = clicks
+            .iter()
+            .map(|position| {
+                let at_output = ((*position as f64 - 1.0) * NANOS_PER_FRAME).round() as i64;
+                let media = at_output + offset;
+                let second = (media + 500_000_000).div_euclid(1_000_000_000);
+                media - second * 1_000_000_000
+            })
+            .collect();
+        let micros = |nanos: &[i64]| -> Vec<i64> { nanos.iter().map(|n| n / 1_000).collect() };
+        println!(
+            "takt-av-sync machine={} sound_late_us={:?} picture_handed_out_us={:?} underruns={}",
+            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_owned()),
+            micros(&sound),
+            micros(&flashes),
+            callback.xruns(),
+        );
+        // The sound: within a millisecond, the unit Matroska tells its times in.
+        for late in &sound {
+            assert!(late.abs() <= 1_000_000, "the sound is {late} ns late");
+        }
+        // The pictures: the one in the middle is handed out within the lead the backend
+        // takes before its time and a few passes of this loop after it.
+        flashes.sort_unstable();
+        let middle = flashes[flashes.len() / 2];
+        assert!(
+            (-25_000_000..=50_000_000).contains(&middle),
+            "the flashes were handed out {flashes:?} ns after their time"
         );
     }
 

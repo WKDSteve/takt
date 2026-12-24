@@ -22,6 +22,7 @@ Performance-Grenzen? Welche Angriffsfläche ist neu entstanden? Dazu kommt die G
     - [HDR10 gegen mpv (2026-12-23)](#hdr10-gegen-mpv-2026-12-23)
     - [Zero-Copy-Spike (2026-11-17)](#zero-copy-spike-2026-11-17)
     - [Compositing in takt-gpu (2026-11-17)](#compositing-in-takt-gpu-2026-11-17)
+    - [A/V-Versatz der eigenen Pipeline (2026-12-24)](#av-versatz-der-eigenen-pipeline-2026-12-24)
   - [Sicherheit und Angriffsflaeche](#sicherheit-und-angriffsflaeche)
     - [Stand Hilfsprozesse und Demuxer](#stand-hilfsprozesse-und-demuxer)
     - [Stand Software-Decoder](#stand-software-decoder)
@@ -364,6 +365,37 @@ CI-Runnern und Sitzungen anderer Repositories, die sich aus dieser Arbeit heraus
 
 Nicht gemessen: mit echtem Decoder (das Bild entsteht hier vor der Uhr), Vollbild und 4K-Bildschirm (der
 Bildschirm hat 1680x1050), Linux, macOS, andere Grafikkarten, mehr als 30 s je Lauf.
+
+### A/V-Versatz der eigenen Pipeline (2026-12-24)
+
+Gemessen ohne Lautsprecher und ohne Bildschirm, im Test
+`the_click_is_at_the_output_when_the_clock_shows_its_time` des Players (`cargo test -p takt-demux -p takt-decode
+-p takt-player the_click -- --nocapture`, die Zeile `takt-av-sync`). Der Clip
+`apps/takt-player/tests/data/sync-flash-click.mkv` (`python scripts/make-sync-clip.py --test-clip`) zeigt zu Beginn
+jeder Sekunde ein weißes Bild und spielt einen Klick, sechs Sekunden lang. Statt eines Geräts ruft ein Thread den
+echten Callback alle 10 ms und behält, was das Gerät bekäme. Damit steht fest, an welcher Geräteposition jeder Klick
+liegt und welche Medienzeit die Uhr dort zeigt.
+
+| Datum | Hardware | Läufe | Ton: Klick gegen Uhr | Bild: Blitz herausgegeben gegen Uhr |
+|---|---|---|---|---|
+| 2026-12-24 | STEVESPC (i5-12400F), Windows 11, FFmpeg 9.0 (BtbN, LGPL), Debug-Build, CPU daneben ausgelastet | 10 | 60 von 60 Klicks bei 0 µs (Auflösung ein Frame, 21 µs), kein Aussetzer | 54 von 60 Blitzen; Median 14,4 ms vor ihrer Zeit, früheste 16,6 ms davor, späteste 31,0 ms danach, 8 nach ihrer Zeit |
+
+* **Ton.** Der Klick steht genau dann am Ausgang, wenn die Uhr seine Zeit zeigt: Tor, Zeitachse des Rings und
+  Start der Uhr fügen keinen Versatz hinzu. Die sechs Klicks eines Laufs liegen gleich, es wandert nichts.
+* **Bild.** Das Backend gibt ein Bild bis zu einer halben Bilddauer vor seiner Zeit heraus (bei 30 Bildern je
+  Sekunde 16,7 ms; mit bekannter Anzeige höchstens eine halbe Bildwiederholung), damit es die nächste Wiederholung
+  trifft; das ist der Vorlauf und kein Versatz. Die acht späten Blitze und
+  die sechs fehlenden (als zu spät verworfen) kommen von der Schleife des Tests unter Last, die 1 ms schläft und
+  nicht an eine Anzeige gebunden ist.
+* **Nicht in der Zahl:** die Latenz, die ein echtes Gerät meldet (die Uhr zieht sie ab, `docs/THREADS-UND-UHREN.md`),
+  Wandler und Lautsprecher, der Weg vom herausgegebenen Bild bis zum Licht des Bildschirms, andere Raten als 48 kHz
+  (der Resampler gibt ohne Verzögerung aus, belegt im Test `a_sine_comes_out_as_the_same_sine_without_delay` von
+  `takt-audio`; durch den Player nicht gemessen) und ein Release-Build. Das Ohr und das Auge dazu sind ein Punkt der Abnahme (`docs/reviews/phase-0.md`,
+  „A/V-Sync von Hand“).
+
+Die Messung fand einen Fehler: Wählte der Player die Tonspur erst nach dem Öffnen, hatte der Decoder-Thread bis
+dahin schon Tonpakete gelesen und verworfen, und der Film begann mit bis zu 0,3 s Stille. Das Backend dekodiert die
+Standardspur jetzt ab dem ersten Paket, wenn der Aufrufer es mit der Datei verlangt (`BackendOptions::sound`).
 
 ---
 

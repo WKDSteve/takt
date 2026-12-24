@@ -141,6 +141,13 @@ pub struct AudioPath {
     kind: Option<Kind>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// What the simulated device of a file was handed, left channel, from
+    /// its first frame on: for the measurement of the A/V offset.
+    #[cfg(test)]
+    heard: Arc<std::sync::Mutex<Vec<f32>>>,
+    /// The counters of the callback of that simulated device.
+    #[cfg(test)]
+    simulated: Option<Arc<OutputStats>>,
 }
 
 fn new_clock(source: &Arc<SystemMonotonic>) -> AudioMasterClock {
@@ -184,6 +191,10 @@ pub fn start(source: &Arc<SystemMonotonic>) -> (AudioMasterClock, AudioPath) {
                     std::thread::spawn(move || feed(tx, &stop, &seen))
                 };
                 let path = AudioPath {
+                    #[cfg(test)]
+                    heard: Arc::default(),
+                    #[cfg(test)]
+                    simulated: None,
                     kind: Some(Kind::Device {
                         wanted,
                         output,
@@ -231,6 +242,10 @@ pub fn start_file(
         match Output::open_on(config, callback, wanted.as_deref()) {
             Ok(output) => {
                 let path = AudioPath {
+                    #[cfg(test)]
+                    heard: Arc::default(),
+                    #[cfg(test)]
+                    simulated: None,
                     kind: Some(Kind::Device {
                         wanted,
                         output,
@@ -254,8 +269,14 @@ pub fn start_file(
     let mut callback =
         OutputCallback::new(rx, writer, Arc::clone(source) as Arc<dyn MonotonicSource>);
     let gate = callback.gate();
+    #[cfg(test)]
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    #[cfg(test)]
+    let simulated = callback.stats();
     let thread = {
         let stop = Arc::clone(&stop);
+        #[cfg(test)]
+        let heard = Arc::clone(&heard);
         std::thread::spawn(move || {
             // What a device would be handed every 10 ms, at the pace of the wall clock.
             let mut buffer = [0.0_f32; FEED_FRAMES * 2];
@@ -263,6 +284,11 @@ pub fn start_file(
             let mut period = 0_u32;
             while !stop.load(Ordering::Relaxed) {
                 callback.fill(&mut buffer);
+                #[cfg(test)]
+                heard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(buffer.iter().step_by(2));
                 period = period.wrapping_add(1);
                 let due = started + Duration::from_millis(10) * period;
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -270,6 +296,10 @@ pub fn start_file(
         })
     };
     let path = AudioPath {
+        #[cfg(test)]
+        heard,
+        #[cfg(test)]
+        simulated: Some(simulated),
         kind: Some(Kind::Simulated { reason }),
         stop,
         thread: Some(thread),
@@ -332,6 +362,10 @@ fn simulated_with(
         })
     };
     let path = AudioPath {
+        #[cfg(test)]
+        heard: Arc::default(),
+        #[cfg(test)]
+        simulated: None,
         kind: Some(Kind::Simulated { reason }),
         stop,
         thread: Some(thread),
@@ -382,6 +416,21 @@ impl AudioPath {
             Some(Kind::Device { feeder, .. }) => Some(Arc::clone(feeder)),
             _ => None,
         }
+    }
+
+    /// What the simulated device of a file was handed so far, left channel.
+    #[cfg(test)]
+    pub fn heard(&self) -> Vec<f32> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The counters of the callback of the simulated device of a file.
+    #[cfg(test)]
+    pub fn simulated_stats(&self) -> Option<Arc<OutputStats>> {
+        self.simulated.clone()
     }
 
     /// Stops the path; for a device, what it measured.
