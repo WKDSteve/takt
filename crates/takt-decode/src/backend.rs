@@ -497,6 +497,9 @@ impl Pump {
         }
         self.generation = generation;
         // The same for the sound; that it failed stays to be said, under the new tag.
+        // A choice of track made after this jump was acted on before it (`pass`): its tag is the
+        // newer one and stays.
+        let audio_tag = self.audio_tag.max(audio_tag);
         self.audio_pending = match self.audio_pending.take() {
             Some(AudioMessage::Failed(_, why)) => Some(AudioMessage::Failed(audio_tag, why)),
             _ => None,

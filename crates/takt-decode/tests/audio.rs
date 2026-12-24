@@ -886,6 +886,24 @@ mod with_ffmpeg {
             "{frames} frames of AAC for 1.5 s"
         );
 
+        // A track picked right after a jump, before the thread has acted on the jump: both
+        // reach it together, and the sound of the track comes from the target of the jump.
+        backend
+            .seek(Timestamp::from_millis(800), takt_backend::SeekMode::Exact)
+            .unwrap();
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
+        backend.select_audio(Some(tracks[0].index)).unwrap();
+        let played = play(&mut backend, true);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        same(
+            &played.samples,
+            &wanted,
+            "the sound of a track picked after a jump",
+        );
+
         // No track: the film plays, nothing is decoded.
         backend.select_audio(None).unwrap();
         backend
