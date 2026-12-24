@@ -26,7 +26,7 @@ Hat die Zahl neben dem Regler der Lautstärke den Fokus, gehören ihr alle Zeich
 | `?` | show / hide this list of keys |
 | `F3` | show / hide the diagnostics |
 | `F4` | save the diagnostics (clipboard and a file) |
-| `F6` | switch between libmpv and the own pipeline (picture only, no sound yet) |
+| `F6` | switch between libmpv and the own pipeline (no subtitles yet) |
 | `Escape` | quit |
 
 | Maus | Wirkung |

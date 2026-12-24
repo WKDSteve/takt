@@ -11,8 +11,10 @@
 //!   position of mpv.
 //! * **A file through the own pipeline** (`takt_decode::SoftwareBackend`):
 //!   `takt-demux` and `takt-decode` in their helper processes deliver the
-//!   picture. The pipeline decodes no sound yet, so the sound path of the
-//!   player plays silence and drives the clock, as for the test picture.
+//!   picture and the sound of one track. The sound goes to the device of
+//!   the player through a [`Feed`], and the clock starts with it after an
+//!   open, a jump and a resume; a file without sound plays on the silent
+//!   sound path, as the test picture does.
 //!
 //! Which of the two plays files is the [`Pipeline`], and it can be changed
 //! while a file plays ([`Session::switch_pipeline`]): the file is opened
@@ -38,11 +40,12 @@ use takt_core::{
     TransferFunction,
 };
 
-use takt_decode::{BackendOptions, Layout, SoftwareBackend};
+use takt_decode::{AudioEvent, AudioTrack, BackendOptions, Layout, SoftwareBackend};
 
 use crate::audio::{self, AudioPath};
 #[cfg(takt_libmpv)]
 use crate::mpv::{Config, Early, MpvBackend, Sound, Sources, Track};
+use crate::sound::{Feed, Tick};
 
 /// What plays files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,13 +200,148 @@ struct File {
 /// A file played by the own pipeline, on the sound path of the player.
 struct Own {
     clock: SeekableClock<AudioMasterClock>,
-    // Kept for its life; dropping it stops the (silent) sound.
+    // Kept for its life; dropping it stops the sound.
     audio: AudioPath,
     audio_line: String,
     source: SoftwareBackend,
     info: takt_backend::MediaInfo,
+    /// Fills the ring of the device with the sound of the track that plays.
+    feed: Feed,
     /// [`Session::take_limit_note`] has said what there is to say.
     limit_told: bool,
+}
+
+impl Own {
+    /// Starts the sound of the track that plays at `at`, after an open, a
+    /// jump or a change of track: the clock is held there until the first
+    /// frame of the sound is on its way out (`pump_sound`). Paused, nothing
+    /// starts before the resume. Without a track the clock is left alone.
+    fn start_sound(&mut self, at: Timestamp, paused: bool) {
+        if self.source.selected_audio().is_none() {
+            self.feed.stop();
+            return;
+        }
+        self.feed.begin(at, std::time::Instant::now());
+        if paused {
+            self.feed.pause();
+        } else {
+            self.clock.hold(at);
+        }
+    }
+
+    /// Hands the feed the sound that is decoded, once a pass, and releases
+    /// the clock when a start of the sound has reached the device.
+    fn pump_sound(&mut self) {
+        while self.feed.wants() {
+            match self.source.next_audio() {
+                Some(AudioEvent::Block(block)) => {
+                    self.feed.push(&block);
+                    self.source.recycle_audio(block);
+                }
+                Some(AudioEvent::End) => self.feed.end(),
+                Some(AudioEvent::Failed(why)) => {
+                    eprintln!("takt-player: sound: {why}");
+                    self.feed.end();
+                }
+                None => break,
+            }
+        }
+        match self.feed.tick(std::time::Instant::now()) {
+            Tick::Started(at) => {
+                // The device position of the first frame, the latency taken off: the
+                // audio master clock is there when that frame is heard.
+                let at = i64::try_from(at)
+                    .ok()
+                    .and_then(|at| Timestamp::from_samples(at, audio::SAMPLE_RATE));
+                let at = at.unwrap_or_else(|| self.clock.inner().now());
+                self.clock.release_at(at);
+            }
+            Tick::Stalled => {
+                eprintln!("takt-player: sound: the device does not answer, playing without it");
+                let now = self.clock.inner().now();
+                self.clock.release_at(now);
+            }
+            Tick::Idle | Tick::Waiting => {}
+        }
+    }
+
+    /// Holds or releases the position, and the sound with it.
+    fn set_paused(&mut self, paused: bool) {
+        if paused == self.clock.is_paused() {
+            return;
+        }
+        if self.source.selected_audio().is_none() {
+            self.clock.set_paused(paused);
+        } else if paused {
+            self.clock.set_paused(true);
+            self.feed.pause();
+        } else {
+            // The clock starts with the sound again, from where it stands.
+            let at = self.clock.now();
+            self.clock.hold(at);
+            self.clock.set_paused(false);
+            let now = std::time::Instant::now();
+            if !self.feed.resume(at, now) {
+                // The feed has that sound no more: decode it again.
+                if let Err(e) = self.source.seek(at, SeekMode::Exact) {
+                    eprintln!("takt-player: resume: {e}");
+                }
+                self.feed.begin(at, now);
+            }
+        }
+    }
+
+    /// Plays the audio stream `index` of the file, or none, from where the
+    /// clock stands.
+    fn select_audio(&mut self, index: Option<u32>, paused: bool) -> Result<(), String> {
+        self.source.select_audio(index).map_err(|e| e.to_string())?;
+        // The thread is ahead of what is shown: back to where the clock is.
+        let at = self.clock.now();
+        self.source
+            .seek(at, SeekMode::Exact)
+            .map_err(|e| e.to_string())?;
+        if index.is_none() && self.clock.is_holding() {
+            // It waited for a sound that does not come any more.
+            let now = self.clock.inner().now();
+            self.clock.release_at(now);
+        }
+        self.start_sound(at, paused);
+        Ok(())
+    }
+
+    /// The track that plays, in a line.
+    fn sound_line(&self) -> String {
+        let playing = self.source.selected_audio();
+        self.source
+            .audio_tracks()
+            .iter()
+            .find(|track| Some(track.index) == playing)
+            .map_or_else(
+                || "audio: off".to_owned(),
+                |track| format!("audio: {}", own_track_label(track)),
+            )
+    }
+}
+
+/// An audio track of the own pipeline for a list: its number, language and
+/// title as far as the file names them, and what it is.
+fn own_track_label(track: &AudioTrack) -> String {
+    let mut label = format!("#{}", track.index);
+    for part in [&track.language, &track.title] {
+        if !part.is_empty() {
+            label.push(' ');
+            label.push_str(part);
+        }
+    }
+    let what = if track.decodable {
+        format!(
+            " ({}, {} Hz, {} ch)",
+            track.codec, track.sample_rate, track.channels
+        )
+    } else {
+        format!(" ({}, not supported)", track.codec)
+    };
+    label + &what
 }
 
 enum Kind {
@@ -299,11 +437,16 @@ impl Session {
         }
     }
 
-    /// Whether what plays has sound and subtitle tracks to choose from: a
-    /// file libmpv plays. The own pipeline plays the picture only.
+    /// Whether what plays has tracks to choose from: a file libmpv plays,
+    /// or one of the own pipeline with sound (it shows no subtitles yet).
     #[must_use]
-    pub const fn has_tracks(&self) -> bool {
-        !matches!(self.kind, Kind::Test(_) | Kind::Own(_))
+    pub fn has_tracks(&self) -> bool {
+        match &self.kind {
+            Kind::Test(_) => false,
+            Kind::Own(own) => !own.source.audio_tracks().is_empty(),
+            #[cfg(takt_libmpv)]
+            Kind::File(_) => true,
+        }
     }
 
     /// What plays files.
@@ -335,7 +478,7 @@ impl Session {
         }
         let line = match to {
             Pipeline::Mpv => "pipeline: libmpv",
-            Pipeline::Own => "pipeline: own (takt-demux, takt-decode): picture only, no sound yet",
+            Pipeline::Own => "pipeline: own (takt-demux, takt-decode): no subtitles yet",
         };
         if to == self.pipeline {
             return Ok(line.to_owned());
@@ -401,21 +544,24 @@ impl Session {
         };
         self.own_pending = None;
         Some(opened.map(|(source, info)| {
-            // The picture plays on the sound path of the player, which plays
-            // silence: the pipeline decodes no sound yet.
-            let (clock, audio) = if self.silent {
-                audio::simulated(&self.time, "no device asked for")
-            } else {
-                audio::start(&self.time)
-            };
-            self.kind = Kind::Own(Box::new(Own {
+            let (clock, audio, feed) = audio::start_file(&self.time, self.silent);
+            let mut own = Box::new(Own {
                 clock: SeekableClock::new(clock),
                 audio_line: audio.describe(),
                 audio,
                 source,
                 info,
+                feed,
                 limit_told: false,
-            }));
+            });
+            // The track the file names as its default, when the helper decodes it.
+            if let Some(track) = own.source.default_audio()
+                && let Err(e) = own.source.select_audio(Some(track))
+            {
+                eprintln!("takt-player: sound: {e}");
+            }
+            own.start_sound(Timestamp::from_millis(0), false);
+            self.kind = Kind::Own(own);
         }))
     }
 
@@ -706,7 +852,10 @@ impl Session {
                 }
                 Ok(frame)
             }
-            Kind::Own(own) => own.source.next_frame(&own.clock),
+            Kind::Own(own) => {
+                own.pump_sound();
+                own.source.next_frame(&own.clock)
+            }
         }
     }
 
@@ -754,6 +903,7 @@ impl Session {
         #[cfg(not(takt_libmpv))]
         let _ = mode;
         let to = Timestamp::from_millis(millis.clamp(0, self.seek_limit()));
+        let paused = self.paused;
         let done = match &mut self.kind {
             Kind::Test(test) => {
                 test.clock.seek(to);
@@ -763,10 +913,13 @@ impl Session {
             #[cfg(takt_libmpv)]
             Kind::File(file) => file.source.seek(to, mode),
             // The clock stands at the target, and the pipeline hands out
-            // no picture from before it.
+            // no picture and no sound from before it. With a sound track
+            // the clock waits there until the sound of the target plays.
             Kind::Own(own) => {
                 own.clock.seek(to);
-                own.source.seek(to, SeekMode::Exact)
+                let done = own.source.seek(to, SeekMode::Exact);
+                own.start_sound(to, paused);
+                done
             }
         };
         if let Err(e) = done {
@@ -809,7 +962,7 @@ impl Session {
                     eprintln!("takt-player: pause: {e}");
                 }
             }
-            Kind::Own(own) => own.clock.set_paused(paused),
+            Kind::Own(own) => own.set_paused(paused),
         }
     }
 
@@ -836,7 +989,30 @@ impl Session {
                 let _ = kind;
                 None
             }
-            Kind::Own(_) => Some(NO_TRACKS.to_owned()),
+            Kind::Own(own) => Some(match kind {
+                TrackKind::Subtitle => NO_TRACKS.to_owned(),
+                TrackKind::Audio => {
+                    // The tracks the helper decodes, then none, then the first again.
+                    let playing = own.source.selected_audio();
+                    let mut order = own
+                        .source
+                        .audio_tracks()
+                        .iter()
+                        .filter(|track| track.decodable)
+                        .map(|track| Some(track.index))
+                        .chain([None]);
+                    let first = order.clone().next().flatten();
+                    let next = order
+                        .by_ref()
+                        .skip_while(|index| *index != playing)
+                        .nth(1)
+                        .unwrap_or(first);
+                    match own.select_audio(next, self.paused) {
+                        Ok(()) => own.sound_line(),
+                        Err(e) => e,
+                    }
+                }
+            }),
             #[cfg(takt_libmpv)]
             Kind::File(file) => Some(
                 file.source
@@ -849,9 +1025,25 @@ impl Session {
     /// The tracks of `kind` to choose from; empty for the test picture.
     pub fn tracks(&mut self, kind: TrackKind) -> Vec<TrackChoice> {
         match &mut self.kind {
-            Kind::Test(_) | Kind::Own(_) => {
+            Kind::Test(_) => {
                 let _ = kind;
                 Vec::new()
+            }
+            Kind::Own(own) => {
+                if kind == TrackKind::Subtitle {
+                    return Vec::new();
+                }
+                let playing = own.source.selected_audio();
+                own.source
+                    .audio_tracks()
+                    .iter()
+                    .filter(|track| track.decodable)
+                    .map(|track| TrackChoice {
+                        id: i64::from(track.index),
+                        label: own_track_label(track),
+                        selected: Some(track.index) == playing,
+                    })
+                    .collect()
             }
             #[cfg(takt_libmpv)]
             Kind::File(file) => file
@@ -876,7 +1068,16 @@ impl Session {
                 let _ = (kind, id);
                 None
             }
-            Kind::Own(_) => Some(NO_TRACKS.to_owned()),
+            Kind::Own(own) => Some(match kind {
+                TrackKind::Subtitle => NO_TRACKS.to_owned(),
+                TrackKind::Audio => {
+                    let index = id.map(|id| u32::try_from(id).unwrap_or(u32::MAX));
+                    match own.select_audio(index, self.paused) {
+                        Ok(()) => own.sound_line(),
+                        Err(e) => e,
+                    }
+                }
+            }),
             #[cfg(takt_libmpv)]
             Kind::File(file) => Some(
                 file.source
@@ -976,10 +1177,24 @@ impl Session {
                 };
                 format!("{} ({follows})", file.source.sound_line())
             }
-            Kind::Own(own) => format!(
-                "{} (silence: the own pipeline decodes no sound yet)",
-                own.audio_line
-            ),
+            Kind::Own(own) => {
+                let sound = if own.source.selected_audio().is_some() {
+                    "the clock follows the sound of the file".to_owned()
+                } else if own.source.audio_tracks().is_empty() {
+                    "silence: the file has no sound track".to_owned()
+                } else {
+                    "silence: no sound track plays".to_owned()
+                };
+                let kept = own.feed.stats();
+                format!(
+                    "{} ({sound}; {}; holes {} frames, dropped {}, unconverted blocks {})",
+                    own.audio_line,
+                    own.sound_line(),
+                    kept.gap_frames,
+                    kept.dropped_frames,
+                    kept.unconverted_blocks
+                )
+            }
         }
     }
 
@@ -1127,7 +1342,7 @@ impl Session {
 }
 
 /// What the person should know about a file the own pipeline plays.
-const OWN_LIMIT: &str = "own pipeline: picture only, no sound and no subtitles yet";
+const OWN_LIMIT: &str = "own pipeline: no subtitles yet";
 
 /// Held by every test that plays through the own pipeline: one at a time. Each starts two helper
 /// processes with a decoder thread per core, and the tests of the `MpvBackend` next to them
@@ -1136,7 +1351,7 @@ const OWN_LIMIT: &str = "own pipeline: picture only, no sound and no subtitles y
 pub static OWN_PIPELINE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the own pipeline says to a wish for a track or for subtitles.
-const NO_TRACKS: &str = "own pipeline: picture only, no tracks to choose yet";
+const NO_TRACKS: &str = "own pipeline: no subtitles yet";
 
 #[cfg(takt_libmpv)]
 const fn track_of(kind: TrackKind) -> Track {
@@ -1314,7 +1529,10 @@ mod tests {
     fn the_pipeline_is_chosen_while_nothing_plays_and_says_what_it_is() {
         let mut session = session();
         let line = session.switch_pipeline(Pipeline::Own).unwrap();
-        assert!(line.contains("own") && line.contains("no sound"), "{line}");
+        assert!(
+            line.contains("own") && line.contains("no subtitles"),
+            "{line}"
+        );
         assert_eq!(session.pipeline(), Pipeline::Own);
         assert!(!session.opening(), "nothing plays, nothing is opened again");
         assert_eq!(session.current(), None);
@@ -1381,7 +1599,7 @@ mod tests {
         let held = session.now_millis();
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert_eq!(session.now_millis(), held, "the pause went along");
-        assert!(session.audio_line().contains("no sound yet"));
+        assert!(session.audio_line().contains("the file has no sound track"));
         assert_eq!(session.take_limit_note(), Some(OWN_LIMIT));
         assert_eq!(session.take_limit_note(), None, "said once");
         assert!(session.tracks(TrackKind::Audio).is_empty());
@@ -1447,6 +1665,102 @@ mod tests {
         assert!(!session.is_file());
         assert_eq!(session.backend_name(), "null");
         assert_eq!(session.current(), None);
+    }
+
+    /// Passes of 4 ms until the clock has reached `millis`; it never runs backwards on the way.
+    #[cfg(takt_ffmpeg)]
+    fn played_to(session: &mut Session, millis: i64) {
+        let asked = std::time::Instant::now();
+        let mut last = session.now_millis();
+        while last < millis {
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(5),
+                "the clock stands at {last} ms, waiting for {millis}"
+            );
+            let _ = session.next_frame().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            let now = session.now_millis();
+            assert!(now >= last, "the clock went back from {last} to {now}");
+            last = now;
+        }
+    }
+
+    /// A file with sound: its default track plays through the sound path of the player (here
+    /// the callback of a device on a thread, nobody hears it), and the clock starts with it
+    /// after the open, a jump, a resume and a change of track.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_sound_of_a_file_starts_the_clock_and_goes_along_with_pause_jump_and_tracks() {
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // H.264 with a track of AAC, 1.4 s.
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/side-extradata.mp4");
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        assert!(session.has_tracks());
+        let tracks = session.tracks(TrackKind::Audio);
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].selected && tracks[0].label.contains("(aac, 48000 Hz, 1 ch)"));
+        assert!(session.tracks(TrackKind::Subtitle).is_empty());
+        let line = session.audio_line();
+        assert!(
+            line.contains("the clock follows the sound of the file"),
+            "{line}"
+        );
+        assert_eq!(session.take_limit_note(), Some(OWN_LIMIT));
+
+        // The clock runs once the sound has started.
+        played_to(&mut session, 200);
+
+        // A pause holds it, a resume starts it with the sound again, from where it stood.
+        session.set_paused(true);
+        let held = session.now_millis();
+        for _ in 0..12 {
+            let _ = session.next_frame().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert_eq!(session.now_millis(), held);
+        session.set_paused(false);
+        assert_eq!(session.now_millis(), held, "it waits for the sound");
+        played_to(&mut session, held + 100);
+
+        // A jump: the clock stands at the target and goes on from there.
+        session.seek_to(700);
+        assert_eq!(session.now_millis(), 700);
+        played_to(&mut session, 800);
+
+        // Without a track the clock runs on by itself.
+        assert_eq!(
+            session.select_track(TrackKind::Audio, None),
+            Some("audio: off".to_owned())
+        );
+        assert!(!session.tracks(TrackKind::Audio)[0].selected);
+        let line = session.audio_line();
+        assert!(line.contains("no sound track plays"), "{line}");
+        let off = session.now_millis();
+        played_to(&mut session, off + 50);
+
+        // The next track after none is the first again, from where the clock is.
+        let line = session.cycle_track(TrackKind::Audio).unwrap();
+        assert!(line.starts_with("audio: #1"), "{line}");
+        assert!(session.tracks(TrackKind::Audio)[0].selected);
+        assert_eq!(
+            session.cycle_track(TrackKind::Subtitle),
+            Some(NO_TRACKS.to_owned())
+        );
+        let started = std::time::Instant::now();
+        while !session.is_eof() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            let _ = session.next_frame().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert!(
+            session.now_millis() >= 1_300,
+            "played to the end on the clock"
+        );
     }
 
     /// 10-bit material comes as P010, which the layer of `takt-gpu` takes.

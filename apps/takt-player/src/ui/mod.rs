@@ -1033,7 +1033,7 @@ impl eframe::App for PlayerApp {
                     if ui
                         .button(label)
                         .on_hover_text(
-                            "F6 switches between libmpv and the own pipeline (picture only, no sound yet)",
+                            "F6 switches between libmpv and the own pipeline (no subtitles yet)",
                         )
                         .clicked()
                     {

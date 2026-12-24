@@ -136,7 +136,7 @@ pub const BINDINGS: [(Key, &str, &str); 22] = [
     (
         Key::F6,
         "F6",
-        "switch between libmpv and the own pipeline (picture only, no sound yet)",
+        "switch between libmpv and the own pipeline (no subtitles yet)",
     ),
     (Key::Escape, "Escape", "quit"),
 ];

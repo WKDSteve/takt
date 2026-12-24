@@ -40,6 +40,7 @@ mod playlist;
 mod refresh;
 mod render;
 mod session;
+mod sound;
 mod startlog;
 mod theme;
 mod ui;

@@ -191,7 +191,7 @@ Der Linux-Fall ist der klassische „funktioniert bei mir": auf einem für Audio
 
 ## Der Ton der eigenen Pipeline
 
-Stand 2026-12-24: die Bausteine liegen in `takt-audio`, `takt-clock` und `takt-decode`; der Player benutzt sie noch nicht (die eigene Pipeline spielt bis dahin stumm).
+Stand 2026-12-24: die Bausteine liegen in `takt-audio`, `takt-clock` und `takt-decode`; der Player spielt damit den Ton einer Spur (`apps/takt-player/src/sound.rs`, unten „Im Player“).
 
 **Wer rechnet was.** Der Callback rechnet nichts Neues: er nimmt fertige Frames aus dem Ring. Gemischt und umgetastet wird davor, im Thread, der den Ring füllt (`takt_audio::convert`). Beide Werkzeuge werden einmal angelegt und allokieren danach nicht mehr (Test unter `AllocDisabler`).
 
@@ -212,6 +212,21 @@ Bild und Ton hängen danach an derselben Zählung von Frames, nicht daran, wann 
 „Vom Nutzer pausiert“ (`set_paused`, `is_paused`) und „wartet auf den Ton“ (`hold`, `is_holding`) sind zwei getrennte Zustände der Uhr; sie läuft nur, wenn keiner von beiden hält. Eine Pause während eines Sprungs bleibt über `release_at` hinaus bestehen, und „Weiter“ während eines Sprungs startet die Uhr nicht vor dem Ton.
 
 **Wie genau ein Sprung trifft.** Der Ton-Decoder schneidet weg, was vor dem Ziel liegt (`AudioDecoder::skip_before`), so genau, wie der Container die Zeit eines Blocks nennt: auf das Sample, wo ein Tick ein Sample ist (MP4), auf die Millisekunde in Matroska (bis zu 48 Frames bei 48 kHz).
+
+**Im Player.** Kein eigener Thread füllt den Ring: die Sitzung reicht je Bild die dekodierten Blöcke an `Feed` (`sound.rs`), das sie mischt, umtastet und an ihren Platz auf der Zeitachse legt. Frame 0 des Rings ist das Ziel des Starts; beginnt ein Block später, als der Ton davor endete, kommt Stille davor, beginnt er früher, verliert er seinen Anfang. Ein Loch in der Datei verschiebt so nichts, was danach kommt.
+
+| Fall | Was geschieht |
+|---|---|
+| Öffnen, Sprung, Spurwechsel | Tor zu, Ton ab dem Ziel schreiben, ab 50 ms Vorrat (spätestens nach 250 ms) Tor auf; die Uhr hält das Ziel und läuft an der gemeldeten Geräteposition los |
+| Pause | Tor zu; der Ring wird dabei geleert |
+| Weiter | `Feed` hält die letzten 1,5 s, die es schrieb, und schreibt sie ab der Pausenstelle neu: nichts wird zweimal dekodiert. Reicht das nicht, springt die Sitzung an die Stelle |
+| Ende der Spur | Tor zu, sobald der Ring leer gespielt ist: Stille danach zählt nicht als Aussetzer |
+| Gerät antwortet nicht | nach 500 ms gibt der Start auf, der Film läuft ohne Ton weiter |
+| Datei ohne Ton, Spur „aus“ | das Tor bleibt zu, die Uhr läuft ohne Halten |
+
+Der Ring fasst eine halbe Sekunde. Hängt die Oberfläche länger (Fenster wird gezogen, Rechner unter Last), läuft er leer und der Ton setzt aus; das Tor hält ihn danach an seinem Platz. Ohne Gerät (`TAKT_AUDIO=sim`, Tests) läuft derselbe Callback auf einem Thread in einen Puffer, den niemand hört: der Ton nimmt denselben Weg.
+
+Gelesen wird die Datei, wie die Bilder Pakete brauchen. Liegt der Ton einer Stelle in der Datei hinter ihren Bildern (viele MP4 halten eine halbe Sekunde eines Stroms beisammen), liest der Decoder-Thread für ihn voraus und hält die Bild-Pakete, an denen er vorbeikommt: höchstens 512 und 32 MiB.
 
 ---
 

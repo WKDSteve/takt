@@ -9,6 +9,13 @@
 //! device by a part of its name (a measuring run on a silent virtual device);
 //! a name that fits none is simulated too, never the default device.
 //!
+//! A file with sound of its own ([`start_file`]) has no such feeder: its ring
+//! is a timeline behind a gate (`takt_audio::Gate`), filled by the session
+//! through a [`Feed`] with what the file sounds like, and silent where the
+//! file is. The simulated path of a file runs the same callback on a thread,
+//! every 10 ms into a buffer nobody hears, so that the sound takes the same
+//! way with and without a device.
+//!
 //! The feeder asks for real-time priority, as the callback does: at normal
 //! priority it waited up to 165 ms for its time slice under load and the
 //! ring ran dry (`docs/reviews/phase-0.md`, "Xruns unter Nebenlast").
@@ -26,12 +33,17 @@ use takt_audio::{
 };
 use takt_clock::{AudioMasterClock, MonotonicSource, SystemMonotonic};
 
+use crate::sound::Feed;
+
 /// Frames per second of the clock and the device.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Extrapolation limit of the clock: twice the 10 ms callback period.
 const MAX_EXTRAPOLATION_NANOS: u64 = 20_000_000;
 /// Stock of the ring: 100 ms of stereo.
 const RING_FRAMES: usize = 4_800;
+/// Stock of the ring of a file's sound: half a second of stereo. The session
+/// fills it once a picture; this is how long it may be late.
+const FILE_RING_FRAMES: usize = 24_000;
 /// Frames per period of the simulated callback (10 ms).
 const PERIOD_FRAMES: u64 = 480;
 /// Frames the feeder pushes at most per fill, every 2 ms.
@@ -188,6 +200,81 @@ pub fn start(source: &Arc<SystemMonotonic>) -> (AudioMasterClock, AudioPath) {
         }
     };
     simulated_with(source, reason, stop)
+}
+
+/// The sound path of a file: the output device, or a thread in its place
+/// (`silent`, `TAKT_AUDIO=sim`, no device), and the [`Feed`] that fills its
+/// ring. Nothing plays until the feed is told to begin.
+pub fn start_file(
+    source: &Arc<SystemMonotonic>,
+    silent: bool,
+) -> (AudioMasterClock, AudioPath, Feed) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let reason = if silent {
+        "no device asked for".to_owned()
+    } else if std::env::var("TAKT_AUDIO").as_deref() == Ok("sim") {
+        "TAKT_AUDIO=sim".to_owned()
+    } else {
+        let clock = new_clock(source);
+        let writer = clock.writer().expect("the writer of a new clock is free");
+        let (tx, rx) = ring(2, FILE_RING_FRAMES);
+        let mut callback =
+            OutputCallback::new(rx, writer, Arc::clone(source) as Arc<dyn MonotonicSource>);
+        let gate = callback.gate();
+        let stats = callback.stats();
+        let gain = callback.gain();
+        let config = OutputConfig {
+            realtime: true,
+            ..OutputConfig::default()
+        };
+        let wanted = std::env::var("TAKT_AUDIO_DEVICE").ok();
+        match Output::open_on(config, callback, wanted.as_deref()) {
+            Ok(output) => {
+                let path = AudioPath {
+                    kind: Some(Kind::Device {
+                        wanted,
+                        output,
+                        stats,
+                        gain,
+                        // Nobody feeds silence: nothing is recorded in it.
+                        feeder: Arc::new(FeederStats::default()),
+                    }),
+                    stop,
+                    thread: None,
+                };
+                return (clock, path, Feed::new(tx, gate, SAMPLE_RATE));
+            }
+            Err(e) => e.to_string(),
+        }
+    };
+    // A clock of its own, as in `start`.
+    let clock = new_clock(source);
+    let writer = clock.writer().expect("the writer of a new clock is free");
+    let (tx, rx) = ring(2, FILE_RING_FRAMES);
+    let mut callback =
+        OutputCallback::new(rx, writer, Arc::clone(source) as Arc<dyn MonotonicSource>);
+    let gate = callback.gate();
+    let thread = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            // What a device would be handed every 10 ms, at the pace of the wall clock.
+            let mut buffer = [0.0_f32; FEED_FRAMES * 2];
+            let started = Instant::now();
+            let mut period = 0_u32;
+            while !stop.load(Ordering::Relaxed) {
+                callback.fill(&mut buffer);
+                period = period.wrapping_add(1);
+                let due = started + Duration::from_millis(10) * period;
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+        })
+    };
+    let path = AudioPath {
+        kind: Some(Kind::Simulated { reason }),
+        stop,
+        thread: Some(thread),
+    };
+    (clock, path, Feed::new(tx, gate, SAMPLE_RATE))
 }
 
 /// The feeder: asks for real-time priority, then keeps the ring full of
