@@ -123,7 +123,8 @@ impl Mixer {
     /// A mixer from `in_channels` channels laid out as `in_mask` says to
     /// `out_channels` channels. A mask that does not name exactly
     /// `in_channels` speakers (0 included) is replaced by the usual layout of
-    /// that many channels.
+    /// that many channels, and so is one that names only speakers the
+    /// downmix has no place for: nothing would be heard of it.
     ///
     /// # Errors
     ///
@@ -155,24 +156,35 @@ impl Mixer {
         } else {
             default_mask(in_channels)
         };
-        // The speakers of the source in the order of its channels: ascending
-        // bits, as both WAVE and FFmpeg's native layouts order them.
-        let speakers = (0..u64::BITS)
-            .map(|bit| 1_u64 << bit)
-            .filter(|bit| mask & bit != 0);
-        let mut left = [0.0_f32; MAX_CHANNELS];
-        let mut right = [0.0_f32; MAX_CHANNELS];
-        for (c, bit) in speakers.enumerate().take(in_channels) {
-            (left[c], right[c]) = if in_channels == 1 {
-                // A mono source plays at full level on both sides.
-                (1.0, 1.0)
-            } else {
-                stereo_weights(bit)
-            };
+        let weights = |mask: u64| {
+            // The speakers of the source in the order of its channels:
+            // ascending bits, as both WAVE and FFmpeg's native layouts order
+            // them.
+            let speakers = (0..u64::BITS)
+                .map(|bit| 1_u64 << bit)
+                .filter(|bit| mask & bit != 0);
+            let mut left = [0.0_f32; MAX_CHANNELS];
+            let mut right = [0.0_f32; MAX_CHANNELS];
+            for (c, bit) in speakers.enumerate().take(in_channels) {
+                (left[c], right[c]) = if in_channels == 1 {
+                    // A mono source plays at full level on both sides.
+                    (1.0, 1.0)
+                } else {
+                    stereo_weights(bit)
+                };
+            }
+            (left, right)
+        };
+        let sum = |row: &[f32; MAX_CHANNELS]| row.iter().sum::<f32>();
+        let (mut left, mut right) = weights(mask);
+        if sum(&left) + sum(&right) <= 0.0 {
+            // Only speakers without a place in the downmix (height channels,
+            // say): a mask like that would be complete silence. Sound in the
+            // usual layout is the better guess.
+            (left, right) = weights(default_mask(in_channels));
         }
         // One scale for both sides, so the image does not shift: a full-scale
         // signal on every channel stays within [-1, 1].
-        let sum = |row: &[f32; MAX_CHANNELS]| row.iter().sum::<f32>();
         let scale = 1.0 / sum(&left).max(sum(&right)).max(1.0);
         for c in 0..in_channels {
             if out_channels == 1 {
@@ -637,6 +649,22 @@ mod tests {
             let fallback = Mixer::new(6, mask, 2).unwrap();
             assert_eq!(fallback.matrix, with_mask.matrix, "mask {mask:#x}");
         }
+    }
+
+    /// Two channels that are both height speakers: every weight would be 0.
+    #[test]
+    fn a_mask_without_a_speaker_of_the_downmix_is_no_silence() {
+        const TOP_BACK: u64 = 0x6000_0000;
+        let usual = Mixer::new(2, STEREO, 1).unwrap();
+        let odd = Mixer::new(2, TOP_BACK, 1).unwrap();
+        assert_eq!(odd.matrix, usual.matrix);
+        let mut out = [9.0_f32; 1];
+        odd.mix(&[0.5, 0.5], &mut out);
+        assert!(close(out[0], 0.5, 1e-6), "{out:?}");
+        // Three such channels to stereo: the usual three, not nothing.
+        let three = Mixer::new(3, TOP_BACK | (1 << 28), 2).unwrap();
+        assert_eq!(three.matrix, Mixer::new(3, 0, 2).unwrap().matrix);
+        assert!(three.matrix.iter().any(|w| *w > 0.0));
     }
 
     #[test]

@@ -35,7 +35,13 @@ use crate::{Clock, ClockKind};
 pub struct SeekableClock<C> {
     inner: C,
     offset_nanos: i64,
-    paused_at: Option<Timestamp>,
+    /// The media position while it does not run, for either reason below.
+    frozen: Option<Timestamp>,
+    /// The user paused ([`SeekableClock::set_paused`]).
+    paused: bool,
+    /// Waiting for the sound: between [`SeekableClock::hold`] and
+    /// [`SeekableClock::release_at`].
+    holding: bool,
     /// After `release_at`: the held position and the position of the inner
     /// clock (in nanoseconds) from which the media position runs on.
     release: Option<(Timestamp, i64)>,
@@ -53,7 +59,9 @@ impl<C: Clock> SeekableClock<C> {
         Self {
             inner,
             offset_nanos: 0,
-            paused_at: None,
+            frozen: None,
+            paused: false,
+            holding: false,
             release: None,
         }
     }
@@ -67,23 +75,28 @@ impl<C: Clock> SeekableClock<C> {
     /// Makes `to` the media position of this moment; while paused, the
     /// position it holds and resumes from.
     pub fn seek(&mut self, to: Timestamp) {
-        if self.paused_at.is_some() {
+        if self.frozen.is_some() {
             // In the base of the inner clock, as `now` gives it otherwise.
             let base = self.inner.now().base();
-            self.paused_at = Some(to.rescale(base).unwrap_or(to));
+            self.frozen = Some(to.rescale(base).unwrap_or(to));
         } else {
             self.release = None;
             self.offset_nanos = nanos_of(to).saturating_sub(nanos_of(self.inner.now()));
         }
     }
 
-    /// Holds the media position at `at`, whatever it was: a pause at a
-    /// position of the caller's choice. The first step of a seek or a resume
-    /// with sound; [`release_at`](Self::release_at) is the second.
+    /// Holds the media position at `at`, whatever it was, until the sound is
+    /// ready. The first step of a seek or a resume with sound;
+    /// [`release_at`](Self::release_at) is the second.
+    ///
+    /// Waiting for the sound and a pause of the user are two states: a pause
+    /// set or lifted in between is kept ([`set_paused`](Self::set_paused)),
+    /// and the position runs only when neither holds it.
     pub fn hold(&mut self, at: Timestamp) {
         let base = self.inner.now().base();
         self.release = None;
-        self.paused_at = Some(at.rescale(base).unwrap_or(at));
+        self.frozen = Some(at.rescale(base).unwrap_or(at));
+        self.holding = true;
     }
 
     /// Lets a held media position run on from the moment the inner clock
@@ -91,9 +104,19 @@ impl<C: Clock> SeekableClock<C> {
     /// the device position of the first frame of the new sound). Until then
     /// the position stays held; if the inner clock is already past `at`, the
     /// media position is ahead by as much, as the sound is. Does nothing
-    /// while nothing is held.
+    /// without a [`hold`](Self::hold) before it. While the user has paused,
+    /// the wait for the sound ends and the pause stays: the position runs on
+    /// with `set_paused(false)`, or with a new `hold` and `release_at` when
+    /// the resume is to start with the sound.
     pub fn release_at(&mut self, at: Timestamp) {
-        if let Some(held) = self.paused_at.take() {
+        if !self.holding {
+            return;
+        }
+        self.holding = false;
+        if self.paused {
+            return;
+        }
+        if let Some(held) = self.frozen.take() {
             let at = nanos_of(at);
             self.offset_nanos = nanos_of(held).saturating_sub(at);
             self.release = Some((held, at));
@@ -108,23 +131,37 @@ impl<C: Clock> SeekableClock<C> {
             .map(|(held, _)| held)
     }
 
-    /// Holds the media position (`true`) or lets it run on from where it was
-    /// held (`false`).
+    /// The pause of the user: holds the media position (`true`) or lets it
+    /// run on from where it was held (`false`). While the clock waits for
+    /// the sound ([`hold`](Self::hold)), lifting the pause does not start it:
+    /// it starts with [`release_at`](Self::release_at).
     pub fn set_paused(&mut self, paused: bool) {
-        match (paused, self.paused_at) {
-            (true, None) => self.paused_at = Some(self.now()),
-            (false, Some(at)) => {
-                self.paused_at = None;
-                self.seek(at);
+        if paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            if self.frozen.is_none() {
+                self.frozen = Some(self.now());
             }
-            _ => {}
+        } else if !self.holding
+            && let Some(at) = self.frozen.take()
+        {
+            self.seek(at);
         }
     }
 
-    /// Whether the media position is held.
+    /// Whether the user has paused.
     #[must_use]
     pub const fn is_paused(&self) -> bool {
-        self.paused_at.is_some()
+        self.paused
+    }
+
+    /// Whether the clock waits for the sound: after [`hold`](Self::hold),
+    /// before [`release_at`](Self::release_at).
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.holding
     }
 
     /// The offset now in force, in nanoseconds.
@@ -140,7 +177,7 @@ impl<C: Clock> Clock for SeekableClock<C> {
     }
 
     fn now(&self) -> Timestamp {
-        if let Some(at) = self.paused_at {
+        if let Some(at) = self.frozen {
             return at;
         }
         let inner = self.inner.now();
@@ -154,7 +191,7 @@ impl<C: Clock> Clock for SeekableClock<C> {
     }
 
     fn until_nanos(&self, pts: Timestamp) -> i64 {
-        if let Some(at) = self.paused_at {
+        if let Some(at) = self.frozen {
             return nanos_of(pts).saturating_sub(nanos_of(at));
         }
         if let Some(held) = self.waiting(self.inner.now()) {
@@ -243,12 +280,12 @@ mod tests {
         let (mut clock, writer) = setup();
         writer.report(48_000, 0); // the device has played 1 s
         clock.hold(Timestamp::from_millis(60_000));
-        assert!(clock.is_paused());
+        assert!(clock.is_holding() && !clock.is_paused());
         writer.report(50_000, 0);
         assert_eq!(clock.now().ticks(), 60 * 48_000, "held");
         // The new sound starts at device frame 52 800: still 2 800 frames away.
         clock.release_at(Timestamp::from_samples(52_800, 48_000).unwrap());
-        assert!(!clock.is_paused());
+        assert!(!clock.is_holding());
         assert_eq!(clock.now().ticks(), 60 * 48_000, "waits for the sound");
         assert_eq!(
             clock.until_nanos(Timestamp::from_millis(60_020)),
@@ -303,6 +340,55 @@ mod tests {
         clock.set_paused(false);
         writer.report(48_960, 0);
         assert_eq!(clock.now().ticks(), 7 * 48_000 + 480);
+    }
+
+    /// The pause of the user and the wait for the sound are two states: a
+    /// pause set during a jump survives the release.
+    #[test]
+    fn a_pause_during_a_hold_survives_the_release() {
+        let (mut clock, writer) = setup();
+        writer.report(48_000, 0);
+        clock.hold(Timestamp::from_millis(10_000));
+        clock.set_paused(true);
+        clock.release_at(Timestamp::from_samples(48_480, 48_000).unwrap());
+        assert!(clock.is_paused() && !clock.is_holding());
+        // The device plays on, far past the release: the position stays.
+        writer.report(96_000, 0);
+        assert_eq!(clock.now().ticks(), 10 * 48_000, "still paused");
+        assert_eq!(
+            clock.until_nanos(Timestamp::from_millis(10_020)),
+            20_000_000
+        );
+        clock.set_paused(false);
+        assert_eq!(clock.now().ticks(), 10 * 48_000, "runs from the resume");
+        writer.report(96_480, 0);
+        assert_eq!(clock.now().ticks(), 10 * 48_000 + 480);
+    }
+
+    /// Lifting the pause during a jump does not start the clock: it starts
+    /// with the sound, or the picture would stay ahead for good.
+    #[test]
+    fn a_resume_during_a_hold_waits_for_the_sound() {
+        let (mut clock, writer) = setup();
+        writer.report(48_000, 0);
+        clock.set_paused(true);
+        clock.hold(Timestamp::from_millis(10_000));
+        clock.set_paused(false);
+        assert!(clock.is_holding() && !clock.is_paused());
+        // 100 ms pass before the sound is ready.
+        writer.report(52_800, 0);
+        assert_eq!(clock.now().ticks(), 10 * 48_000, "held until the sound");
+        clock.release_at(Timestamp::from_samples(52_800, 48_000).unwrap());
+        assert_eq!(clock.now().ticks(), 10 * 48_000);
+        writer.report(53_280, 0);
+        assert_eq!(clock.now().ticks(), 10 * 48_000 + 480, "tied to the sound");
+        // A pause that was there before the hold and stays is kept too.
+        clock.set_paused(true);
+        clock.hold(Timestamp::from_millis(20_000));
+        clock.release_at(Timestamp::from_samples(53_280, 48_000).unwrap());
+        writer.report(60_000, 0);
+        assert_eq!(clock.now().ticks(), 20 * 48_000);
+        assert!(clock.is_paused());
     }
 
     #[test]

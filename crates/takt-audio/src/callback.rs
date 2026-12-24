@@ -266,6 +266,18 @@ impl Gain {
     }
 }
 
+/// What the gate says about one callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// The ring is played.
+    Play,
+    /// The gate is closed: silence that is meant.
+    Closed,
+    /// The gate is open, but frames of the ring are still late and the ring
+    /// did not hold them all: silence, counted as an underrun.
+    Late,
+}
+
 /// The body of the audio callback.
 #[derive(Debug)]
 pub struct OutputCallback {
@@ -363,9 +375,9 @@ impl OutputCallback {
 
     /// The gate, once per callback, before the ring is read: whether the
     /// ring is to be played. Acts on a new command and drops late frames.
-    fn pass_gate(&mut self) -> bool {
+    fn pass_gate(&mut self) -> Pass {
         let Some(gate) = &self.gate else {
-            return true;
+            return Pass::Play;
         };
         let command = gate.command.load(Ordering::Acquire);
         if command != self.gate_seen {
@@ -382,7 +394,7 @@ impl OutputCallback {
             gate.seen.store(command, Ordering::Release);
         }
         if command & GATE_OPEN == 0 {
-            return false;
+            return Pass::Closed;
         }
         if self.owed > 0 {
             let late = self
@@ -393,35 +405,59 @@ impl OutputCallback {
                 .late_frames
                 .fetch_add(to_u64(late), Ordering::Relaxed);
         }
-        true
+        if self.owed > 0 {
+            // The ring held fewer frames than are late. What the feeder
+            // writes from this moment on is late too (the first of it by
+            // what is still owed), so nothing of the ring is played in this
+            // buffer: its silence is owed on top, and the next callback
+            // drops the frames whose place has passed.
+            return Pass::Late;
+        }
+        Pass::Play
     }
 
     fn fill_inner(&mut self, out: &mut [f32]) {
         let now = self.time.now_nanos();
+        let pass = self.pass_gate();
+        self.play(out, pass, now);
+    }
+
+    /// The part of [`fill`](Self::fill) after the gate.
+    fn play(&mut self, out: &mut [f32], pass: Pass, now: u64) {
         let channels = self.ring.channels();
-        let open = self.pass_gate();
-        let frames = if open { self.ring.pop(out) } else { 0 };
+        let frames = if pass == Pass::Play {
+            self.ring.pop(out)
+        } else {
+            0
+        };
         let wanted = out.len() / channels;
         let gain = self.gain.get();
-        if gain != 1.0 {
-            for x in &mut out[..frames * channels] {
-                *x *= gain;
-            }
+        // Within full scale whatever the ring holds: a sample-rate converter
+        // overshoots on a signal at full scale, and the integer formats are
+        // bounded by their conversion already.
+        for x in &mut out[..frames * channels] {
+            *x = (*x * gain).clamp(-1.0, 1.0);
         }
         out[frames * channels..].fill(0.0);
-        self.finish(now, frames, wanted, open);
+        self.finish(now, frames, wanted, pass != Pass::Closed);
     }
 
     fn fill_as_inner<S: DeviceSample>(&mut self, out: &mut [S]) {
         let now = self.time.now_nanos();
+        let pass = self.pass_gate();
+        self.play_as(out, pass, now);
+    }
+
+    /// The part of [`fill_as`](Self::fill_as) after the gate.
+    fn play_as<S: DeviceSample>(&mut self, out: &mut [S], pass: Pass, now: u64) {
         let channels = self.ring.channels();
         let wanted = out.len() / channels;
         // Whole frames per part; a frame wider than the stack buffer gets silence.
         let part = SCRATCH_SAMPLES / channels * channels;
         let mut frames = 0;
         let gain = self.gain.get();
-        let open = self.pass_gate();
-        if part > 0 && open {
+        let open = pass != Pass::Closed;
+        if part > 0 && pass == Pass::Play {
             let mut scratch = [0.0_f32; SCRATCH_SAMPLES];
             for chunk in out[..wanted * channels].chunks_mut(part) {
                 let got = self.ring.pop(&mut scratch[..chunk.len()]) * channels;
@@ -618,9 +654,15 @@ mod tests {
         assert_eq!(clock.anchored_position().unwrap().ticks(), 1_920);
     }
 
-    /// Frames `from..to` of a ramp: both samples of frame `n` are `n`.
+    /// The sample that marks frame `n` of a ramp: exact in `f32` and within
+    /// full scale, which the callback keeps to.
+    fn at(n: u16) -> f32 {
+        f32::from(n) / 65_536.0
+    }
+
+    /// Frames `from..to` of a ramp: both samples of frame `n` are `at(n)`.
     fn ramp(from: u16, to: u16) -> Vec<f32> {
-        (from..to).flat_map(|n| [f32::from(n); 2]).collect()
+        (from..to).flat_map(|n| [at(n); 2]).collect()
     }
 
     #[test]
@@ -650,12 +692,16 @@ mod tests {
             Some(960),
             "two buffers of silence before"
         );
-        assert_eq!(out[..4], [0.0, 0.0, 1.0, 1.0], "from the first frame");
-        assert_eq!(out[958..], [479.0, 479.0]);
+        assert_eq!(
+            out[..4],
+            [at(0), at(0), at(1), at(1)],
+            "from the first frame"
+        );
+        assert_eq!(out[958..], [at(479), at(479)]);
         assert!(gate.open(), "open again is fine");
         cb.fill(&mut out);
         assert_eq!(gate.started_at(), Some(960), "one start per open");
-        assert_eq!(out[..2], [480.0, 480.0]);
+        assert_eq!(out[..2], [at(480), at(480)]);
     }
 
     #[test]
@@ -668,7 +714,7 @@ mod tests {
         // 100 frames, then 380 of silence: ring frames 100..480 are late.
         cb.fill(&mut out);
         assert_eq!(gate.started_at(), Some(0));
-        assert_eq!(out[198..202], [99.0, 99.0, 0.0, 0.0]);
+        assert_eq!(out[198..202], [at(99), at(99), at(0), at(0)]);
         // The feeder catches up with frames 100..1000, in two parts; a whole
         // buffer of silence passes in between.
         tx.push(&ramp(100, 300));
@@ -678,12 +724,75 @@ mod tests {
         tx.push(&ramp(300, 1_500));
         cb.fill(&mut out);
         // Device position 960 gets ring frame 960: frames 300..960 dropped.
-        assert_eq!(out[..2], [960.0, 960.0]);
-        assert_eq!(out[958..], [1_439.0, 1_439.0]);
+        assert_eq!(out[..2], [at(960), at(960)]);
+        assert_eq!(out[958..], [at(1_439), at(1_439)]);
         let stats = cb.stats();
         assert_eq!(stats.late_frames(), 200 + 660);
         assert_eq!((stats.xruns(), stats.silent_frames()), (2, 860));
         assert_eq!(stats.frames(), 100 + 480);
+    }
+
+    /// The ring held fewer frames than were late, and the feeder writes
+    /// right after the gate dropped them, before the ring is read: those
+    /// frames are late too and must not be played in this buffer.
+    #[test]
+    fn frames_written_between_the_drop_and_the_read_are_not_played_out_of_place() {
+        let (mut tx, mut cb, _, _) = setup(4_800);
+        let gate = cb.gate();
+        tx.push(&ramp(0, 100));
+        assert!(gate.open());
+        let mut out = [9.0_f32; 480 * 2];
+        // 100 frames, then 380 of silence: ring frames 100..480 are late.
+        cb.fill(&mut out);
+        // The next callback, in its two halves: the gate finds an empty ring
+        // (380 still owed), then the feeder writes, then the ring is read.
+        let pass = cb.pass_gate();
+        assert_eq!(pass, Pass::Late);
+        tx.push(&ramp(100, 1_500));
+        cb.play(&mut out, pass, 0);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "device frame 480 must not get ring frame 100: {:?}",
+            &out[..2]
+        );
+        // The same for a device that takes integers.
+        let (mut tx2, mut cb2, _, _) = setup(4_800);
+        let gate2 = cb2.gate();
+        tx2.push(&ramp(0, 100));
+        assert!(gate2.open());
+        let mut deep = [7_i32; 480 * 2];
+        cb2.fill_as(&mut deep);
+        let pass = cb2.pass_gate();
+        tx2.push(&ramp(100, 1_500));
+        cb2.play_as(&mut deep, pass, 0);
+        assert!(deep.iter().all(|&s| s == 0));
+        // The buffer after it is in place: device frame 960 is ring frame 960.
+        cb.fill(&mut out);
+        assert_eq!(out[..2], [at(960), at(960)]);
+        let stats = cb.stats();
+        assert_eq!(stats.late_frames(), 860);
+        assert_eq!((stats.xruns(), stats.silent_frames()), (2, 860));
+    }
+
+    /// What the ring holds beyond full scale (the overshoot of a sample-rate
+    /// converter) is bounded for a device that takes `f32` too.
+    #[test]
+    fn an_f32_device_gets_nothing_beyond_full_scale() {
+        let (mut tx, mut cb, _, _) = setup(960);
+        tx.push(&[1.27, -1.5].repeat(480));
+        let mut out = [0.0_f32; 480 * 2];
+        cb.fill(&mut out);
+        assert!(out.as_chunks::<2>().0.iter().all(|f| *f == [1.0, -1.0]));
+        // The gain comes first: what it brings back into range is kept.
+        cb.gain().set(0.5);
+        tx.push(&[1.27, -1.5].repeat(480));
+        cb.fill(&mut out);
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|f| (f[0] - 0.635).abs() < 1e-6 && (f[1] + 0.75).abs() < 1e-6)
+        );
     }
 
     #[test]
@@ -710,7 +819,7 @@ mod tests {
         cb.fill_as(&mut [0_i32; 480 * 2]);
         assert_eq!(gate.started_at(), Some(3 * 480));
         cb.fill(&mut out);
-        assert_eq!(out[..2], [5_480.0, 5_480.0]);
+        assert_eq!(out[..2], [at(5_480), at(5_480)]);
         let stats = cb.stats();
         assert_eq!((stats.xruns(), stats.late_frames()), (0, 0));
         // An underrun before a close is forgotten with it.
@@ -723,8 +832,8 @@ mod tests {
         tx.push(&ramp(0, 480));
         assert!(gate.open());
         cb.fill(&mut out);
-        assert_eq!(out[..2], [0.0, 0.0]);
-        assert_eq!(out[958..], [479.0, 479.0]);
+        assert_eq!(out[..2], [at(0), at(0)]);
+        assert_eq!(out[958..], [at(479), at(479)]);
         assert_eq!(stats.late_frames(), 0);
     }
 
