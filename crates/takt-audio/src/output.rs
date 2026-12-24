@@ -41,6 +41,15 @@
 //! never stops the stream, which plays on at normal priority. A grant is not
 //! reported by `cpal` (and ALSA skips the request for some device types), so
 //! the best that can be said without a refusal is [`Priority::NoRefusal`].
+//!
+//! # A lost device
+//!
+//! A stream whose device is unplugged, whose host went away or whose
+//! configuration is no longer valid plays nothing more and does not come
+//! back: `cpal` says so in the error callback, the output keeps it and
+//! [`Output::lost`] tells it. The owner drops the output and opens a new one;
+//! nothing is rebuilt here. A change of the default device that `cpal`
+//! follows by itself (`DeviceChanged`) and an underrun are no loss.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -141,6 +150,29 @@ pub struct Output {
     format: cpal::SampleFormat,
     realtime: bool,
     refusal: Arc<Mutex<Option<String>>>,
+    lost: Arc<Mutex<Option<String>>>,
+}
+
+/// What the error callback of a stream is told: a refusal of the priority
+/// and the loss of the device are kept, the rest is only said. Called by
+/// `cpal` outside the data callback (a refusal comes before the first one),
+/// so it may lock.
+fn note(error: &cpal::Error, refusal: &Mutex<Option<String>>, lost: &Mutex<Option<String>>) {
+    match error.kind() {
+        cpal::ErrorKind::RealtimeDenied => {
+            *refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+        }
+        cpal::ErrorKind::DeviceNotAvailable
+        | cpal::ErrorKind::HostUnavailable
+        | cpal::ErrorKind::StreamInvalidated => {
+            eprintln!("takt-audio: {error}");
+            // The first reason is the one that counts.
+            lost.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(|| error.to_string());
+        }
+        _ => eprintln!("takt-audio: {error}"),
+    }
 }
 
 impl fmt::Debug for Output {
@@ -219,15 +251,9 @@ impl Output {
         let rate = config.sample_rate;
         let refusal = Arc::new(Mutex::new(None::<String>));
         let refused = Arc::clone(&refusal);
-        // Called by cpal outside the data callback (a refusal of the priority
-        // comes before the first one), so it may lock.
-        let on_error = move |e: cpal::Error| {
-            if e.kind() == cpal::ErrorKind::RealtimeDenied {
-                *refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
-            } else {
-                eprintln!("takt-audio: {e}");
-            }
-        };
+        let lost = Arc::new(Mutex::new(None::<String>));
+        let gone = Arc::clone(&lost);
+        let on_error = move |e: cpal::Error| note(&e, &refused, &gone);
         let stream = match format {
             cpal::SampleFormat::I32 => device.build_output_stream(
                 stream_config,
@@ -267,7 +293,18 @@ impl Output {
             format,
             realtime: config.realtime,
             refusal,
+            lost,
         })
+    }
+
+    /// Why the stream plays no more, once `cpal` said that its device is
+    /// gone (see the module text); `None` while it plays.
+    #[must_use]
+    pub fn lost(&self) -> Option<String> {
+        self.lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// What became of the request for real-time priority.
@@ -343,6 +380,50 @@ fn buffer_size(wanted: Option<u32>, range: &cpal::SupportedBufferSize) -> cpal::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_is_gone_is_kept_and_the_rest_is_not() {
+        let (refusal, lost) = (Mutex::new(None), Mutex::new(None));
+        let kept = |m: &Mutex<Option<String>>| m.lock().unwrap().clone();
+        // Glitches and a route cpal follows by itself: the stream plays on.
+        for kind in [
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::BackendError,
+        ] {
+            note(&cpal::Error::new(kind), &refusal, &lost);
+        }
+        assert_eq!((kept(&refusal), kept(&lost)), (None, None));
+        note(
+            &cpal::Error::with_message(cpal::ErrorKind::RealtimeDenied, "no rtprio"),
+            &refusal,
+            &lost,
+        );
+        assert!(kept(&refusal).unwrap().contains("no rtprio"));
+        assert_eq!(kept(&lost), None);
+        // Gone: the first reason stays.
+        note(
+            &cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "unplugged"),
+            &refusal,
+            &lost,
+        );
+        for kind in [
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::HostUnavailable,
+        ] {
+            note(&cpal::Error::new(kind), &refusal, &lost);
+        }
+        assert!(kept(&lost).unwrap().contains("unplugged"));
+        for kind in [
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::HostUnavailable,
+        ] {
+            let lost = Mutex::new(None);
+            note(&cpal::Error::new(kind), &refusal, &lost);
+            assert!(kept(&lost).is_some(), "{kind:?}");
+        }
+    }
 
     #[test]
     fn the_priority_says_only_what_is_known() {

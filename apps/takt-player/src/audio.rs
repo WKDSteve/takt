@@ -143,11 +143,24 @@ pub struct AudioPath {
     thread: Option<JoinHandle<()>>,
     /// What the simulated device of a file was handed, left channel, from
     /// its first frame on: for the measurement of the A/V offset.
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     heard: Arc<std::sync::Mutex<Vec<f32>>>,
     /// The counters of the callback of that simulated device.
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     simulated: Option<Arc<OutputStats>>,
+    /// What a test did to the simulated device of a file.
+    #[cfg(all(test, takt_ffmpeg))]
+    fault: Arc<Fault>,
+}
+
+/// The faults of a device, for the simulated one of a file.
+#[cfg(all(test, takt_ffmpeg))]
+#[derive(Default)]
+struct Fault {
+    /// The callback is called no more.
+    dead: AtomicBool,
+    /// And the device said why.
+    lost: std::sync::Mutex<Option<String>>,
 }
 
 fn new_clock(source: &Arc<SystemMonotonic>) -> AudioMasterClock {
@@ -191,10 +204,12 @@ pub fn start(source: &Arc<SystemMonotonic>) -> (AudioMasterClock, AudioPath) {
                     std::thread::spawn(move || feed(tx, &stop, &seen))
                 };
                 let path = AudioPath {
-                    #[cfg(test)]
+                    #[cfg(all(test, takt_ffmpeg))]
                     heard: Arc::default(),
-                    #[cfg(test)]
+                    #[cfg(all(test, takt_ffmpeg))]
                     simulated: None,
+                    #[cfg(all(test, takt_ffmpeg))]
+                    fault: Arc::default(),
                     kind: Some(Kind::Device {
                         wanted,
                         output,
@@ -214,15 +229,15 @@ pub fn start(source: &Arc<SystemMonotonic>) -> (AudioMasterClock, AudioPath) {
 }
 
 /// The sound path of a file: the output device, or a thread in its place
-/// (`silent`, `TAKT_AUDIO=sim`, no device), and the [`Feed`] that fills its
-/// ring. Nothing plays until the feed is told to begin.
+/// (`silent` with the reason, `TAKT_AUDIO=sim`, no device), and the [`Feed`]
+/// that fills its ring. Nothing plays until the feed is told to begin.
 pub fn start_file(
     source: &Arc<SystemMonotonic>,
-    silent: bool,
+    silent: Option<&str>,
 ) -> (AudioMasterClock, AudioPath, Feed) {
     let stop = Arc::new(AtomicBool::new(false));
-    let reason = if silent {
-        "no device asked for".to_owned()
+    let reason = if let Some(why) = silent {
+        why.to_owned()
     } else if std::env::var("TAKT_AUDIO").as_deref() == Ok("sim") {
         "TAKT_AUDIO=sim".to_owned()
     } else {
@@ -242,10 +257,12 @@ pub fn start_file(
         match Output::open_on(config, callback, wanted.as_deref()) {
             Ok(output) => {
                 let path = AudioPath {
-                    #[cfg(test)]
+                    #[cfg(all(test, takt_ffmpeg))]
                     heard: Arc::default(),
-                    #[cfg(test)]
+                    #[cfg(all(test, takt_ffmpeg))]
                     simulated: None,
+                    #[cfg(all(test, takt_ffmpeg))]
+                    fault: Arc::default(),
                     kind: Some(Kind::Device {
                         wanted,
                         output,
@@ -269,22 +286,31 @@ pub fn start_file(
     let mut callback =
         OutputCallback::new(rx, writer, Arc::clone(source) as Arc<dyn MonotonicSource>);
     let gate = callback.gate();
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     let simulated = callback.stats();
+    #[cfg(all(test, takt_ffmpeg))]
+    let fault = Arc::new(Fault::default());
     let thread = {
         let stop = Arc::clone(&stop);
-        #[cfg(test)]
+        #[cfg(all(test, takt_ffmpeg))]
         let heard = Arc::clone(&heard);
+        #[cfg(all(test, takt_ffmpeg))]
+        let fault = Arc::clone(&fault);
         std::thread::spawn(move || {
             // What a device would be handed every 10 ms, at the pace of the wall clock.
             let mut buffer = [0.0_f32; FEED_FRAMES * 2];
             let started = Instant::now();
             let mut period = 0_u32;
             while !stop.load(Ordering::Relaxed) {
+                #[cfg(all(test, takt_ffmpeg))]
+                if fault.dead.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 callback.fill(&mut buffer);
-                #[cfg(test)]
+                #[cfg(all(test, takt_ffmpeg))]
                 heard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -296,10 +322,12 @@ pub fn start_file(
         })
     };
     let path = AudioPath {
-        #[cfg(test)]
+        #[cfg(all(test, takt_ffmpeg))]
         heard,
-        #[cfg(test)]
+        #[cfg(all(test, takt_ffmpeg))]
         simulated: Some(simulated),
+        #[cfg(all(test, takt_ffmpeg))]
+        fault,
         kind: Some(Kind::Simulated { reason }),
         stop,
         thread: Some(thread),
@@ -362,10 +390,12 @@ fn simulated_with(
         })
     };
     let path = AudioPath {
-        #[cfg(test)]
+        #[cfg(all(test, takt_ffmpeg))]
         heard: Arc::default(),
-        #[cfg(test)]
+        #[cfg(all(test, takt_ffmpeg))]
         simulated: None,
+        #[cfg(all(test, takt_ffmpeg))]
+        fault: Arc::default(),
         kind: Some(Kind::Simulated { reason }),
         stop,
         thread: Some(thread),
@@ -418,8 +448,44 @@ impl AudioPath {
         }
     }
 
+    /// Why the device plays no more, once it said that it is gone
+    /// (`takt_audio::Output::lost`): the path is to be dropped and built
+    /// anew. `None` while it plays, and for a thread in its place.
+    pub fn lost(&self) -> Option<String> {
+        match &self.kind {
+            Some(Kind::Device { output, .. }) => output.lost(),
+            #[cfg(all(test, takt_ffmpeg))]
+            Some(Kind::Simulated { .. }) => self
+                .fault
+                .lost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            _ => None,
+        }
+    }
+
+    /// The simulated device of a file is gone and says `why`: its callback
+    /// is called no more.
+    #[cfg(all(test, takt_ffmpeg))]
+    pub fn lose(&self, why: &str) {
+        self.freeze();
+        *self
+            .fault
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why.to_owned());
+    }
+
+    /// The simulated device of a file hangs without a word: its callback is
+    /// called no more.
+    #[cfg(all(test, takt_ffmpeg))]
+    pub fn freeze(&self) {
+        self.fault.dead.store(true, Ordering::Relaxed);
+    }
+
     /// What the simulated device of a file was handed so far, left channel.
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     pub fn heard(&self) -> Vec<f32> {
         self.heard
             .lock()
@@ -428,7 +494,7 @@ impl AudioPath {
     }
 
     /// The counters of the callback of the simulated device of a file.
-    #[cfg(test)]
+    #[cfg(all(test, takt_ffmpeg))]
     pub fn simulated_stats(&self) -> Option<Arc<OutputStats>> {
         self.simulated.clone()
     }

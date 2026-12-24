@@ -27,7 +27,8 @@
 //! calls [`Feed::tick`] every few milliseconds and hands over blocks while
 //! [`Feed::wants`] says so. A device whose callback does not run would keep
 //! a start waiting forever; after [`GATE_WAIT`] the feed gives up
-//! ([`Tick::Stalled`]) and the film plays without sound.
+//! ([`Tick::Stalled`]): that device sets no clock either, so the caller
+//! replaces the sound path.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -74,8 +75,8 @@ pub enum Tick {
     /// The first frame of the start plays at this device position (frames
     /// handed to the device, the latency taken off): release the clock there.
     Started(u64),
-    /// The device did not answer in [`GATE_WAIT`]: there is no sound, release
-    /// the clock without it.
+    /// The device did not answer in [`GATE_WAIT`]: it plays nothing and sets no
+    /// clock. The caller builds a new sound path.
     Stalled,
 }
 

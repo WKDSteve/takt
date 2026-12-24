@@ -221,7 +221,9 @@ Bild und Ton hängen danach an derselben Zählung von Frames, nicht daran, wann 
 | Pause | Tor zu; der Ring wird dabei geleert |
 | Weiter | `Feed` hält die letzten 1,5 s, die es schrieb, und schreibt sie ab der Pausenstelle neu: nichts wird zweimal dekodiert. Reicht das nicht, springt die Sitzung an die Stelle |
 | Ende der Spur | Tor zu, sobald der Ring leer gespielt ist: Stille danach zählt nicht als Aussetzer |
-| Gerät antwortet nicht | nach 500 ms gibt der Start auf, der Film läuft ohne Ton weiter |
+| Gerät verloren (der Strom meldet es: abgezogen, Host weg, Strom ungültig) | die Sitzung baut den Tonpfad neu: das Gerät, das das System jetzt nennt, eine neue Uhr auf der Stelle, an der die alte stand, der Ton ab dort wie nach einem Sprung. Pause und Lautstärke bleiben |
+| Gerät antwortet nicht (kein Callback, kein Fehler) | die Uhr steht. Der nächste Start des Tons (Sprung, Weiter, Spurwechsel) gibt nach 500 ms auf, und die Sitzung baut den Tonpfad neu wie beim Verlust: kein späterer Start wartet noch einmal auf das tote Gerät |
+| Zweiter Verlust binnen 10 s | kein dritter Versuch am Gerät: ein Thread an seiner Stelle setzt die Uhr, der Film läuft stumm weiter bis zur nächsten Datei |
 | Datei ohne Ton, Spur „aus“ | das Tor bleibt zu, die Uhr läuft ohne Halten |
 
 Der Ring fasst eine halbe Sekunde. Hängt die Oberfläche länger (Fenster wird gezogen, Rechner unter Last), läuft er leer und der Ton setzt aus; das Tor hält ihn danach an seinem Platz. Ohne Gerät (`TAKT_AUDIO=sim`, Tests) läuft derselbe Callback auf einem Thread in einen Puffer, den niemand hört: der Ton nimmt denselben Weg.
