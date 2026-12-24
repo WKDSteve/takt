@@ -135,3 +135,49 @@ fn mixing_and_resampling_do_not_allocate_after_new() {
     });
     assert!(produced > 20_000, "{produced} frames came out");
 }
+
+#[test]
+fn the_gate_does_not_allocate_on_either_side() {
+    use std::sync::Arc;
+    use takt_audio::OutputCallback;
+    use takt_clock::{AudioMasterClock, ManualMonotonic, MonotonicSource};
+
+    let time = Arc::new(ManualMonotonic::new());
+    let clock = AudioMasterClock::new(
+        48_000,
+        Arc::clone(&time) as Arc<dyn MonotonicSource>,
+        20_000_000,
+    );
+    let (mut tx, rx) = ring(2, 4_800);
+    let mut callback = OutputCallback::new(
+        rx,
+        clock.writer().unwrap(),
+        Arc::clone(&time) as Arc<dyn MonotonicSource>,
+    );
+    // The gate is made here, before the callback runs.
+    let gate = callback.gate();
+    let stats = callback.stats();
+    let sound = [0.5_f32; 700 * 2];
+    let mut out = [0.0_f32; 480 * 2];
+    let mut narrow = [0_i16; 480 * 2];
+    let mut starts = 0;
+    assert_no_alloc(|| {
+        for round in 0..50 {
+            // Closed, flushed, filled, opened; then two callbacks with too
+            // little in the ring, so that late frames are dropped as well.
+            gate.close();
+            callback.fill(&mut out);
+            assert!(gate.is_flushed());
+            tx.push(&sound);
+            assert!(gate.open());
+            callback.fill(&mut out);
+            starts += usize::from(gate.started_at() == Some(round * 4 * 480 + 480));
+            callback.fill_as(&mut narrow);
+            tx.push(&sound);
+            callback.fill(&mut out);
+        }
+        let _ = (stats.late_frames(), gate.is_open());
+    });
+    assert_eq!(starts, 50, "every open reported its device position");
+    assert_eq!(stats.late_frames(), 50 * 260);
+}

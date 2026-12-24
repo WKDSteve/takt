@@ -6,7 +6,9 @@
 //! `f32` frames between the decoder side and the audio callback
 //! (`docs/THREADS-UND-UHREN.md`, invariant 5: the audio thread only talks
 //! through wait-free structures), and [`OutputCallback`], the body of the
-//! audio callback that plays from it and drives the audio master clock. The
+//! audio callback that plays from it and drives the audio master clock; with a
+//! [`Gate`] the ring is a timeline, and sound stops and starts at device
+//! positions the media clock can be tied to. The
 //! device itself is [`output`] behind the feature `cpal`. [`convert`] brings a
 //! decoded track to the channels and the rate of the device before it enters
 //! the ring.
@@ -23,7 +25,7 @@ pub mod output;
 pub mod ring;
 pub mod sample;
 
-pub use callback::{Gain, OutputCallback, OutputStats};
+pub use callback::{Gain, Gate, OutputCallback, OutputStats};
 pub use convert::{ConvertError, Mixer, Resampler};
 pub use histogram::{DurationHistogram, DurationSnapshot};
 #[cfg(feature = "cpal")]

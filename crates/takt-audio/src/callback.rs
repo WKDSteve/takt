@@ -33,6 +33,26 @@
 //! Until the first frame reached the output no position is reported (the
 //! clock stays at zero), and a latency that grows holds the position instead
 //! of stepping it back: the clock stays monotonic.
+//!
+//! # The ring as a timeline
+//!
+//! A callback that just plays what the ring holds drifts against the clock:
+//! every frame of silence it had to invent moves all later sound back by one
+//! frame, while the clock (and with it the picture) runs on. With a [`Gate`]
+//! ([`OutputCallback::gate`]) the ring is a timeline instead. The callback
+//! says at which device position the first frame of the ring played
+//! ([`Gate::started_at`]); from then on frame `n` of the ring belongs to
+//! device position `start + n`. After an underrun the frames whose position
+//! has passed are dropped unplayed ([`OutputStats::late_frames`]), so the
+//! sound that follows is in its place again.
+//!
+//! The gate is also how sound stops and starts at a known place. Closed, the
+//! callback hands out silence and leaves the ring alone; the close itself
+//! empties the ring once, so nothing of the old position is played later.
+//! The thread that feeds the ring waits for that ([`Gate::is_flushed`]),
+//! writes the sound of the new position and opens the gate. The device
+//! position the callback then reports is what ties the media clock to the
+//! sound (`SeekableClock::release_at` in `takt-clock`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -54,6 +74,7 @@ pub struct OutputStats {
     frames: AtomicU64,
     xruns: AtomicU64,
     silent_frames: AtomicU64,
+    late_frames: AtomicU64,
     /// Monotonic time of the last xrun plus one; 0 = never.
     last_xrun: AtomicU64,
     /// Device latency of the last callback in frames plus one; 0 = unknown.
@@ -107,10 +128,111 @@ impl OutputStats {
     pub fn silent_frames(&self) -> u64 {
         self.silent_frames.load(Ordering::Relaxed)
     }
+
+    /// Frames dropped unplayed because they came after their place on the
+    /// timeline had passed (only with a [`Gate`]): what an underrun costs in
+    /// sound, so that the sound after it is in sync again.
+    #[must_use]
+    pub fn late_frames(&self) -> u64 {
+        self.late_frames.load(Ordering::Relaxed)
+    }
 }
 
 fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Bit 0 of a gate command: open. The bits above count the closes.
+const GATE_OPEN: u64 = 1;
+
+/// Stops and starts the sound of an [`OutputCallback`] at known device
+/// positions (see the module text). One side is the callback, the other the
+/// thread that feeds the ring; every call here is a few atomic operations.
+///
+/// A gate starts closed and flushed: fill the ring, then [`open`](Self::open).
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// What the feeder wants: the number of closes so far and `GATE_OPEN`.
+    command: AtomicU64,
+    /// The last command the callback acted on.
+    seen: AtomicU64,
+    /// The device position of the first frame after the last open.
+    start: AtomicU64,
+}
+
+impl Gate {
+    /// Closes the gate: from its next run on the callback hands out silence,
+    /// and it drops what the ring holds at that moment. Frames written before
+    /// [`is_flushed`](Self::is_flushed) says so may be dropped with them.
+    pub fn close(&self) {
+        // The next close count, closed. A loop instead of `fetch_update`: an
+        // `open` may come in between.
+        let mut command = self.command.load(Ordering::Acquire);
+        loop {
+            let closed = ((command >> 1) + 1) << 1;
+            match self.command.compare_exchange_weak(
+                command,
+                closed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => command = now,
+            }
+        }
+    }
+
+    /// Whether the gate is closed and the callback has dropped the old sound:
+    /// what is written to the ring from now on is played after the next
+    /// [`open`](Self::open), from its first frame.
+    #[must_use]
+    pub fn is_flushed(&self) -> bool {
+        let command = self.command.load(Ordering::Acquire);
+        command & GATE_OPEN == 0 && self.seen.load(Ordering::Acquire) == command
+    }
+
+    /// Opens a closed and flushed gate: the callback plays the ring from its
+    /// next run on. Returns `false` and changes nothing while the gate is not
+    /// flushed yet (or was closed again in between); `true` also if it is
+    /// open already.
+    pub fn open(&self) -> bool {
+        let command = self.command.load(Ordering::Acquire);
+        if command & GATE_OPEN != 0 {
+            return true;
+        }
+        self.seen.load(Ordering::Acquire) == command
+            && self
+                .command
+                .compare_exchange(
+                    command,
+                    command | GATE_OPEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    /// Whether the gate is open (the callback may not have seen it yet).
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.command.load(Ordering::Acquire) & GATE_OPEN != 0
+    }
+
+    /// The device position (frames handed to the device since the stream
+    /// started) of the first frame the callback took from the ring after the
+    /// last [`open`](Self::open); `None` while the gate is closed or the
+    /// callback has not run since.
+    #[must_use]
+    pub fn started_at(&self) -> Option<u64> {
+        let command = self.command.load(Ordering::Acquire);
+        if command & GATE_OPEN == 0 || self.seen.load(Ordering::Acquire) != command {
+            return None;
+        }
+        // Written before `seen`; still the start of this open if no close
+        // came in between.
+        let start = self.start.load(Ordering::Acquire);
+        (self.command.load(Ordering::Acquire) == command).then_some(start)
+    }
 }
 
 /// The volume of an output: a factor for every sample, set from any thread
@@ -157,6 +279,12 @@ pub struct OutputCallback {
     /// The last position reported with a latency, so it never steps back.
     heard: u64,
     gain: Arc<Gain>,
+    gate: Option<Arc<Gate>>,
+    /// The last gate command acted on.
+    gate_seen: u64,
+    /// Frames of silence played in place of ring frames since the gate
+    /// opened: that many frames of the ring are late and get dropped.
+    owed: u64,
 }
 
 impl OutputCallback {
@@ -174,7 +302,18 @@ impl OutputCallback {
             latency: None,
             heard: 0,
             gain: Arc::new(Gain::default()),
+            gate: None,
+            gate_seen: 0,
+            owed: 0,
         }
+    }
+
+    /// Makes the ring a timeline (see the module text) and returns its gate.
+    /// The gate starts closed: the callback plays silence until it is opened.
+    /// To be called before the callback goes to the device; every call
+    /// returns the same gate.
+    pub fn gate(&mut self) -> Arc<Gate> {
+        Arc::clone(self.gate.get_or_insert_with(Arc::default))
     }
 
     /// The counters, to be read while the callback runs elsewhere.
@@ -222,10 +361,46 @@ impl OutputCallback {
         assert_no_alloc::assert_no_alloc(|| self.fill_as_inner(out));
     }
 
+    /// The gate, once per callback, before the ring is read: whether the
+    /// ring is to be played. Acts on a new command and drops late frames.
+    fn pass_gate(&mut self) -> bool {
+        let Some(gate) = &self.gate else {
+            return true;
+        };
+        let command = gate.command.load(Ordering::Acquire);
+        if command != self.gate_seen {
+            if command >> 1 != self.gate_seen >> 1 {
+                // Closed since: the sound of the old position goes.
+                self.ring.skip(usize::MAX);
+            }
+            if command & GATE_OPEN != 0 {
+                // The first frame of this buffer is the first of the ring.
+                gate.start.store(self.played, Ordering::Release);
+            }
+            self.owed = 0;
+            self.gate_seen = command;
+            gate.seen.store(command, Ordering::Release);
+        }
+        if command & GATE_OPEN == 0 {
+            return false;
+        }
+        if self.owed > 0 {
+            let late = self
+                .ring
+                .skip(usize::try_from(self.owed).unwrap_or(usize::MAX));
+            self.owed -= to_u64(late);
+            self.stats
+                .late_frames
+                .fetch_add(to_u64(late), Ordering::Relaxed);
+        }
+        true
+    }
+
     fn fill_inner(&mut self, out: &mut [f32]) {
         let now = self.time.now_nanos();
         let channels = self.ring.channels();
-        let frames = self.ring.pop(out);
+        let open = self.pass_gate();
+        let frames = if open { self.ring.pop(out) } else { 0 };
         let wanted = out.len() / channels;
         let gain = self.gain.get();
         if gain != 1.0 {
@@ -234,7 +409,7 @@ impl OutputCallback {
             }
         }
         out[frames * channels..].fill(0.0);
-        self.finish(now, frames, wanted);
+        self.finish(now, frames, wanted, open);
     }
 
     fn fill_as_inner<S: DeviceSample>(&mut self, out: &mut [S]) {
@@ -245,7 +420,8 @@ impl OutputCallback {
         let part = SCRATCH_SAMPLES / channels * channels;
         let mut frames = 0;
         let gain = self.gain.get();
-        if part > 0 {
+        let open = self.pass_gate();
+        if part > 0 && open {
             let mut scratch = [0.0_f32; SCRATCH_SAMPLES];
             for chunk in out[..wanted * channels].chunks_mut(part) {
                 let got = self.ring.pop(&mut scratch[..chunk.len()]) * channels;
@@ -259,12 +435,13 @@ impl OutputCallback {
             }
         }
         out[frames * channels..].fill(S::SILENCE);
-        self.finish(now, frames, wanted);
+        self.finish(now, frames, wanted, open);
     }
 
     /// The clock and the counters, once per callback: `frames` came from the
-    /// ring, `wanted` were handed to the device.
-    fn finish(&mut self, now: u64, frames: usize, wanted: usize) {
+    /// ring, `wanted` were handed to the device; behind a closed gate
+    /// (`open` false) the silence is meant and no xrun.
+    fn finish(&mut self, now: u64, frames: usize, wanted: usize, open: bool) {
         let before = self.played;
         self.played += to_u64(wanted);
         let stats = &*self.stats;
@@ -283,7 +460,10 @@ impl OutputCallback {
 
         stats.callbacks.fetch_add(1, Ordering::Relaxed);
         stats.frames.fetch_add(to_u64(frames), Ordering::Relaxed);
-        if frames < wanted {
+        if frames < wanted && open {
+            if self.gate.is_some() {
+                self.owed += to_u64(wanted - frames);
+            }
             stats.xruns.fetch_add(1, Ordering::Relaxed);
             stats
                 .last_xrun
@@ -436,6 +616,164 @@ mod tests {
         cb.fill(&mut out);
         // 6 buffers handed over before this one, 2880 frames, minus 960.
         assert_eq!(clock.anchored_position().unwrap().ticks(), 1_920);
+    }
+
+    /// Frames `from..to` of a ramp: both samples of frame `n` are `n`.
+    fn ramp(from: u16, to: u16) -> Vec<f32> {
+        (from..to).flat_map(|n| [f32::from(n); 2]).collect()
+    }
+
+    #[test]
+    fn a_closed_gate_plays_silence_keeps_the_ring_and_counts_no_xrun() {
+        let (mut tx, mut cb, clock, _) = setup(4_800);
+        let gate = cb.gate();
+        assert!(gate.is_flushed() && !gate.is_open(), "starts closed");
+        assert_eq!(gate.started_at(), None);
+        tx.push(&ramp(0, 960));
+        let mut out = [9.0_f32; 480 * 2];
+        cb.fill(&mut out);
+        cb.fill_as(&mut [7_i16; 480 * 2]);
+        assert!(out.iter().all(|&s| s == 0.0));
+        let stats = cb.stats();
+        assert_eq!(
+            (stats.xruns(), stats.silent_frames(), stats.frames()),
+            (0, 0, 0)
+        );
+        // The device plays on and the clock with it.
+        assert_eq!(clock.anchored_position().unwrap().ticks(), 960);
+
+        assert!(gate.open());
+        assert_eq!(gate.started_at(), None, "the callback has not run yet");
+        cb.fill(&mut out);
+        assert_eq!(
+            gate.started_at(),
+            Some(960),
+            "two buffers of silence before"
+        );
+        assert_eq!(out[..4], [0.0, 0.0, 1.0, 1.0], "from the first frame");
+        assert_eq!(out[958..], [479.0, 479.0]);
+        assert!(gate.open(), "open again is fine");
+        cb.fill(&mut out);
+        assert_eq!(gate.started_at(), Some(960), "one start per open");
+        assert_eq!(out[..2], [480.0, 480.0]);
+    }
+
+    #[test]
+    fn after_an_underrun_late_frames_are_dropped_and_the_rest_is_in_place() {
+        let (mut tx, mut cb, _, _) = setup(4_800);
+        let gate = cb.gate();
+        tx.push(&ramp(0, 100));
+        assert!(gate.open());
+        let mut out = [9.0_f32; 480 * 2];
+        // 100 frames, then 380 of silence: ring frames 100..480 are late.
+        cb.fill(&mut out);
+        assert_eq!(gate.started_at(), Some(0));
+        assert_eq!(out[198..202], [99.0, 99.0, 0.0, 0.0]);
+        // The feeder catches up with frames 100..1000, in two parts; a whole
+        // buffer of silence passes in between.
+        tx.push(&ramp(100, 300));
+        cb.fill(&mut out);
+        // 200 arrived, all late (380 were owed): silence again, 180 + 480 owed.
+        assert!(out.iter().all(|&s| s == 0.0));
+        tx.push(&ramp(300, 1_500));
+        cb.fill(&mut out);
+        // Device position 960 gets ring frame 960: frames 300..960 dropped.
+        assert_eq!(out[..2], [960.0, 960.0]);
+        assert_eq!(out[958..], [1_439.0, 1_439.0]);
+        let stats = cb.stats();
+        assert_eq!(stats.late_frames(), 200 + 660);
+        assert_eq!((stats.xruns(), stats.silent_frames()), (2, 860));
+        assert_eq!(stats.frames(), 100 + 480);
+    }
+
+    #[test]
+    fn a_close_drops_the_old_sound_and_the_next_open_starts_anew() {
+        let (mut tx, mut cb, _, _) = setup(4_800);
+        let gate = cb.gate();
+        tx.push(&ramp(0, 2_000));
+        assert!(gate.open());
+        let mut out = [9.0_f32; 480 * 2];
+        cb.fill(&mut out);
+        // A seek: close, wait for the callback, write the new sound, open.
+        gate.close();
+        assert!(!gate.is_flushed(), "the callback has not seen it");
+        assert!(!gate.open(), "not before the old sound is gone");
+        assert_eq!(gate.started_at(), None);
+        cb.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert!(gate.is_flushed());
+        assert_eq!(tx.free_frames(), 4_800, "the ring is empty");
+        tx.push(&ramp(5_000, 6_000));
+        cb.fill(&mut out);
+        assert_eq!(tx.free_frames(), 3_800, "closed: the new sound waits");
+        assert!(gate.open());
+        cb.fill_as(&mut [0_i32; 480 * 2]);
+        assert_eq!(gate.started_at(), Some(3 * 480));
+        cb.fill(&mut out);
+        assert_eq!(out[..2], [5_480.0, 5_480.0]);
+        let stats = cb.stats();
+        assert_eq!((stats.xruns(), stats.late_frames()), (0, 0));
+        // An underrun before a close is forgotten with it.
+        cb.fill(&mut out);
+        cb.fill(&mut out);
+        assert_eq!(stats.xruns(), 2);
+        gate.close();
+        gate.close();
+        cb.fill(&mut out);
+        tx.push(&ramp(0, 480));
+        assert!(gate.open());
+        cb.fill(&mut out);
+        assert_eq!(out[..2], [0.0, 0.0]);
+        assert_eq!(out[958..], [479.0, 479.0]);
+        assert_eq!(stats.late_frames(), 0);
+    }
+
+    #[test]
+    fn the_media_clock_released_at_the_start_puts_every_frame_at_its_time() {
+        use takt_clock::{Clock, SeekableClock};
+        use takt_core::Timestamp;
+
+        let time = Arc::new(ManualMonotonic::new());
+        let clock = AudioMasterClock::new(
+            48_000,
+            Arc::clone(&time) as Arc<dyn MonotonicSource>,
+            20_000_000,
+        );
+        let (mut tx, rx) = ring::ring(2, 4_800);
+        let mut cb = OutputCallback::new(
+            rx,
+            clock.writer().unwrap(),
+            Arc::clone(&time) as Arc<dyn MonotonicSource>,
+        );
+        let gate = cb.gate();
+        let mut media = SeekableClock::new(clock);
+        let mut out = [0.0_f32; 480 * 2];
+        // 20 ms of device latency; three buffers of silence, then a seek to
+        // 1 min whose sound is ring frame 0.
+        let fill = |cb: &mut OutputCallback, out: &mut [f32]| {
+            cb.set_latency(960);
+            cb.fill(out);
+        };
+        for _ in 0..3 {
+            fill(&mut cb, &mut out);
+        }
+        media.hold(Timestamp::from_millis(60_000));
+        tx.push(&ramp(0, 2_400));
+        assert!(gate.open());
+        fill(&mut cb, &mut out);
+        let start = gate.started_at().unwrap();
+        assert_eq!(start, 1_440);
+        media.release_at(Timestamp::from_samples(i64::try_from(start).unwrap(), 48_000).unwrap());
+        // The clock says device frame 480 is at the output: the new sound is
+        // still on its way, the picture waits at the target.
+        assert_eq!(media.now().ticks(), 60 * 48_000);
+        fill(&mut cb, &mut out);
+        fill(&mut cb, &mut out);
+        // Device frame 1 440, ring frame 0, is at the output now.
+        assert_eq!(media.now().ticks(), 60 * 48_000);
+        fill(&mut cb, &mut out);
+        // Ring frame 480 at the output: 10 ms into the new position.
+        assert_eq!(media.now().ticks(), 60 * 48_000 + 480);
     }
 
     #[test]

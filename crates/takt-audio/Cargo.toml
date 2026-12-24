@@ -22,5 +22,9 @@ takt-clock.workspace = true
 assert_no_alloc = { version = "1.1", default-features = false }
 cpal = { version = "0.18", optional = true }
 
+[dev-dependencies]
+# Timestamps for the tests that tie the callback to the media clock.
+takt-core.workspace = true
+
 [lints]
 workspace = true

@@ -250,6 +250,23 @@ impl Consumer {
         n
     }
 
+    /// Drops up to `frames` frames unread and returns how many that were:
+    /// what [`pop`](Self::pop) does, without the copy.
+    ///
+    /// **Callable from the audio thread.** Does not allocate, lock or wait.
+    pub fn skip(&mut self, frames: usize) -> usize {
+        let shared = &*self.shared;
+        let mut there = shared.len(self.cached_head, self.tail);
+        if there < frames {
+            self.cached_head = shared.head.0.load(Ordering::Acquire);
+            there = shared.len(self.cached_head, self.tail);
+        }
+        let n = frames.min(there);
+        self.tail = shared.advance(self.tail, n);
+        shared.tail.0.store(self.tail, Ordering::Release);
+        n
+    }
+
     /// Frames that can be read right now. The producer may add more at any
     /// moment.
     #[must_use]
@@ -286,6 +303,22 @@ mod tests {
     fn exact(n: usize) -> f32 {
         assert!(n < 1 << 24, "{n} is not exact in f32");
         n as f32
+    }
+
+    #[test]
+    fn skipped_frames_are_gone_and_free_their_room() {
+        let (mut tx, mut rx) = ring(2, 4);
+        tx.push(&[1.0, -1.0, 2.0, -2.0, 3.0, -3.0]);
+        assert_eq!(rx.skip(2), 2);
+        let mut out = [0.0; 2];
+        assert_eq!(rx.pop(&mut out), 1);
+        assert_eq!(out, [3.0, -3.0]);
+        assert_eq!(rx.skip(5), 0, "an empty ring has nothing to skip");
+        // Across the end of the ring, and more than there is.
+        assert_eq!(tx.push(&[4.0; 8]), 4, "the room is free again");
+        assert_eq!(rx.skip(usize::MAX), 4);
+        assert_eq!(rx.available_frames(), 0);
+        assert_eq!(tx.free_frames(), 4);
     }
 
     #[test]
