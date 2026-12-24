@@ -371,7 +371,8 @@ impl Own {
         self.clock.seek(at);
         self.clock.set_paused(paused);
         self.audio_line = audio.describe();
-        self.audio = audio;
+        // The old device may hang in its driver: closing it must not hold this thread.
+        std::mem::replace(&mut self.audio, audio).retire();
         let shared = Arc::clone(&self.fed);
         let mut fed = locked(&shared);
         fed.feed = feed;
@@ -1995,6 +1996,29 @@ mod tests {
             line.contains("the clock follows the sound of the file"),
             "{line}"
         );
+
+        // Unplugged again, and this time the driver hangs when it is closed: the pass that
+        // finds it out does not wait for that. (The second loss within ten seconds plays on
+        // without a device, which is the same path here.)
+        own_of(&mut session).audio.stick(3_000);
+        own_of(&mut session)
+            .audio
+            .lose("unplugged, and the driver hangs");
+        let asked = std::time::Instant::now();
+        let _ = session.next_frame().unwrap();
+        let took = asked.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(1_500),
+            "the pass waited {took:?} for the old device"
+        );
+        assert_ne!(
+            own_of(&mut session).rebuilt,
+            Some(first),
+            "a new path again"
+        );
+        let first = own_of(&mut session).rebuilt.expect("a new sound path");
+        let here = session.now_millis();
+        played_to(&mut session, here + 200);
 
         // It hangs without a word: nothing sets the clock, the film stands.
         own_of(&mut session).audio.freeze();

@@ -54,8 +54,8 @@ enum Kind {
     Device {
         // The wish of `TAKT_AUDIO_DEVICE`, `None` for the default device.
         wanted: Option<String>,
-        // Keeps the stream alive; not Send on every platform, so the path
-        // stays on the thread that started it.
+        // Keeps the stream alive. A stream may change threads (`cpal` 0.18
+        // asserts `Send` for every host): a lost one is closed on another.
         output: Output,
         stats: Arc<OutputStats>,
         gain: Arc<Gain>,
@@ -162,6 +162,8 @@ struct Fault {
     dead: AtomicBool,
     /// And the device said why.
     lost: std::sync::Mutex<Option<String>>,
+    /// Its driver hangs: closing it takes this many milliseconds.
+    stuck_millis: std::sync::atomic::AtomicU64,
 }
 
 fn new_clock(source: &Arc<SystemMonotonic>) -> AudioMasterClock {
@@ -320,6 +322,10 @@ pub fn start_file(
                 let due = started + Duration::from_millis(10) * period;
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
             }
+            #[cfg(all(test, takt_ffmpeg))]
+            std::thread::sleep(Duration::from_millis(
+                fault.stuck_millis.load(Ordering::Relaxed),
+            ));
         })
     };
     let path = AudioPath {
@@ -476,6 +482,28 @@ impl AudioPath {
             .lost
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why.to_owned());
+    }
+
+    /// Ends this path on a thread of its own (`takt-sound-retire`) and does
+    /// not wait for it: for a path whose device is lost or does not answer.
+    /// Closing a stream waits for the thread of the device (`cpal` joins it
+    /// under WASAPI), and a driver that hangs would hold whoever closes it,
+    /// here the interface. Dropping a path that plays stays as it is.
+    pub fn retire(self) {
+        let retired = std::thread::Builder::new()
+            .name("takt-sound-retire".to_owned())
+            .spawn(move || drop(self));
+        // Without a thread the path was ended here, with the closure.
+        if let Err(e) = retired {
+            eprintln!("takt-player: sound: no thread to close the old device on: {e}");
+        }
+    }
+
+    /// The driver of the simulated device of a file hangs: closing it takes
+    /// `millis`.
+    #[cfg(all(test, takt_ffmpeg))]
+    pub fn stick(&self, millis: u64) {
+        self.fault.stuck_millis.store(millis, Ordering::Relaxed);
     }
 
     /// The simulated device of a file hangs without a word: its callback is
