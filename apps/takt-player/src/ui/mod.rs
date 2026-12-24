@@ -36,13 +36,19 @@
 //! `i` and `o` mark the parts of the file that are kept, `e` shows them and exports ([`cut`]); while
 //! the timeline is dragged they mark the place it is dragged to.
 //!
+//! A minimized window gets no redraw, and eframe calls `update` from the redraw only. Somebody
+//! who listens to a playlist would hear its first entry and no more. So the player lives behind
+//! a lock ([`Tended`]) and a thread makes a pass without a picture when the interface has made
+//! none for half a second: see `PlayerApp::idle_pass`.
+//!
 //! The source learns the display period ([`RefreshMeter`], the median of the
 //! passes), so a frame is due at the refresh nearest its timestamp.
 
 mod cut;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +77,8 @@ const OVERLAY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The player in its window.
 struct PlayerApp {
+    /// When the interface made its last pass ([`Tended`]).
+    passed: Instant,
     state: PlayerState,
     /// What plays, with the one clock it plays on.
     session: Session,
@@ -117,7 +125,7 @@ struct PlayerApp {
     uploads: Option<takt_audio::DurationSnapshot>,
     /// The request of the render thread for real-time priority: the handle
     /// to give it back with, or why there is none.
-    priority: Result<audio_thread_priority::RtPriorityHandle, String>,
+    priority: Result<(), String>,
     /// `--imported`: the pictures go to the GPU through a shared texture, or
     /// why they do not.
     #[cfg(windows)]
@@ -127,6 +135,7 @@ struct PlayerApp {
 impl PlayerApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
+        priority: Result<(), String>,
         seconds: Option<u64>,
         overlay: bool,
         imported: bool,
@@ -148,11 +157,32 @@ impl PlayerApp {
         }
         crate::theme::install(&cc.egui_ctx);
         let session = Session::test(Arc::new(SystemMonotonic::new()));
+        let mut app = Self::bare(
+            session,
+            priority,
+            seconds,
+            overlay,
+            #[cfg(windows)]
+            importer,
+        );
+        app.take_paths(files, false);
+        app
+    }
+
+    /// The player around `session`, with nothing of a window in it and an empty playlist.
+    fn bare(
+        session: Session,
+        priority: Result<(), String>,
+        seconds: Option<u64>,
+        overlay: bool,
+        #[cfg(windows)] importer: Option<Result<render::import::Importer, String>>,
+    ) -> Self {
         let mut state = PlayerState::default();
         if overlay {
             state.apply(Command::ToggleOverlay);
         }
-        let mut app = Self {
+        Self {
+            passed: Instant::now(),
             state,
             session,
             scheduler: Scheduler::new(),
@@ -177,12 +207,43 @@ impl PlayerApp {
             playlist: Playlist::default(),
             drop_problems: Vec::new(),
             uploads: None,
-            priority: raise_priority(std::env::consts::OS),
+            priority,
             #[cfg(windows)]
             importer,
+        }
+    }
+
+    /// A pass without a window, for the time the interface makes none (a minimized window
+    /// gets no redraw, and eframe calls [`eframe::App::update`] from the redraw only): what
+    /// keeps a playlist going for somebody who listens. A file that was being opened
+    /// plays, the pictures that are due are fetched and go back unseen (so the pipeline
+    /// keeps its pace and the picture is there when the window is), and the end of an
+    /// entry goes on to the next one. Nothing is measured and nothing is drawn.
+    fn idle_pass(&mut self) {
+        self.take_opened();
+        if !self.session.is_file() && !self.session.opening() {
+            // The test picture needs nobody.
+            return;
+        }
+        let frame = match self.session.next_frame() {
+            Ok(frame) => frame,
+            Err(e) => {
+                let fault = format!("source: {e}");
+                if self.source_fault.is_news(&fault) {
+                    eprintln!("takt-player: {fault}");
+                    self.notice = Some(fault);
+                }
+                return;
+            }
         };
-        app.take_paths(files, false);
-        app
+        if self.state.playing()
+            && frame.is_none()
+            && self.session.is_eof()
+            && !self.session.opening()
+            && let Some(next) = self.playlist.next().map(Path::to_path_buf)
+        {
+            self.play(&next);
+        }
     }
 
     /// One pass of the render loop: the frame that is due now, judged by the
@@ -942,6 +1003,7 @@ fn volume_slider(ui: &mut egui::Ui, mut volume: f32) -> Option<f32> {
 
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.passed = Instant::now();
         self.cut
             .follow(self.session.current().filter(|_| self.session.is_file()));
         self.cut.poll();
@@ -1101,15 +1163,91 @@ fn histogram(ui: &mut egui::Ui, classes: &[u32; 16]) {
         });
 }
 
-impl Drop for PlayerApp {
-    /// The measurements of the run, when the window closes.
+/// How long the interface makes no pass before the thread of [`Tended`] makes one.
+const IDLE_AFTER: Duration = Duration::from_millis(500);
+/// How often that thread looks.
+const TEND_PERIOD: Duration = Duration::from_millis(100);
+
+/// The player and a thread (`takt-player-tend`) that keeps it going while the interface
+/// makes no pass: both hold one lock, so the thread never runs next to a pass. The player
+/// stays the business of the thread of the interface: it is made there and ends there (the
+/// thread that tends is ended first).
+struct Tended {
+    app: Arc<Mutex<PlayerApp>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The handle of the real-time priority of the thread of the interface, to give it
+    /// back with. It stays on that thread, so it is kept here and not in the player.
+    priority: Option<audio_thread_priority::RtPriorityHandle>,
+}
+
+fn locked(app: &Mutex<PlayerApp>) -> std::sync::MutexGuard<'_, PlayerApp> {
+    app.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Tended {
+    fn new(app: PlayerApp, priority: Option<audio_thread_priority::RtPriorityHandle>) -> Self {
+        let app = Arc::new(Mutex::new(app));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let app = Arc::clone(&app);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("takt-player-tend".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(TEND_PERIOD);
+                        // A pass of the interface holds the lock: then there is nothing to do.
+                        let app = match app.try_lock() {
+                            Ok(app) => Some(app),
+                            Err(std::sync::TryLockError::Poisoned(app)) => Some(app.into_inner()),
+                            Err(std::sync::TryLockError::WouldBlock) => None,
+                        };
+                        if let Some(mut app) = app
+                            && app.passed.elapsed() >= IDLE_AFTER
+                        {
+                            app.idle_pass();
+                        }
+                    }
+                })
+        };
+        if let Err(e) = &thread {
+            eprintln!("takt-player: nothing plays on while the window is minimized: {e}");
+        }
+        Self {
+            app,
+            stop,
+            thread: thread.ok(),
+            priority,
+        }
+    }
+}
+
+impl eframe::App for Tended {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        locked(&self.app).update(ctx, frame);
+    }
+}
+
+impl Drop for Tended {
     fn drop(&mut self) {
-        let priority = std::mem::replace(&mut self.priority, Err("given back".to_owned()));
-        let rt = u8::from(priority.is_ok());
-        if let Ok(handle) = priority {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(handle) = self.priority.take() {
             // The window is closing; a failed demotion changes nothing for it.
             let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
         }
+    }
+}
+
+impl Drop for PlayerApp {
+    /// The measurements of the run, when the window closes.
+    fn drop(&mut self) {
+        // The handle was given back before ([`Tended`]).
+        let rt = u8::from(self.priority.is_ok());
         println!("takt-player: render thread ui_rt={rt}");
         println!("takt-player: {}", self.summary());
         println!("takt-player: source {}", self.session.source_line());
@@ -1220,7 +1358,15 @@ pub fn run(
                 render::loss::lose_on_request(&state.device);
             }
             Ok(Box::new(render::loss::EndsOnLoss::new(
-                PlayerApp::new(cc, seconds, overlay, imported, &files),
+                {
+                    // Asked on this thread, the one that renders.
+                    let priority = raise_priority(std::env::consts::OS);
+                    let got = priority.as_ref().map(|_| ()).map_err(Clone::clone);
+                    Tended::new(
+                        PlayerApp::new(cc, got, seconds, overlay, imported, &files),
+                        priority.ok(),
+                    )
+                },
                 loss,
             )))
         }),
@@ -1230,6 +1376,65 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody listens to a playlist with the window minimized: no pass of the interface
+    /// comes (nothing here calls `update`), the entry that plays ends, and the next one
+    /// starts all the same and plays.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_next_entry_plays_while_the_interface_makes_no_pass() {
+        fn wait_for(what: &str, tended: &Tended, done: impl Fn(&PlayerApp) -> bool) {
+            let asked = Instant::now();
+            while !done(&locked(&tended.app)) {
+                assert!(asked.elapsed() < Duration::from_secs(12), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let _one_at_a_time = crate::session::OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let data = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data"));
+        let first = data.join("sync-flash-click.mkv");
+        let second = data.join("pattern-3s.mkv");
+
+        let mut session = Session::silent(Arc::new(SystemMonotonic::new()));
+        if session.pipeline() != Pipeline::Own {
+            session.switch_pipeline(Pipeline::Own).unwrap();
+        }
+        let mut app = PlayerApp::bare(
+            session,
+            Err("a test".to_owned()),
+            None,
+            false,
+            #[cfg(windows)]
+            None,
+        );
+        app.take_paths(&[first.clone(), second.clone()], false);
+        let tended = Tended::new(app, None);
+
+        // The first entry opens and plays without a pass of the interface.
+        wait_for("the first entry never played", &tended, |app| {
+            app.session.is_file() && !app.session.opening() && app.session.now_millis() > 100
+        });
+        assert!(
+            locked(&tended.app)
+                .session
+                .current()
+                .is_some_and(|path| path.ends_with("sync-flash-click.mkv"))
+        );
+        // Near its end (six seconds), as a key of the person would jump.
+        locked(&tended.app).seek_to(5_200);
+        wait_for("the next entry never played", &tended, |app| {
+            app.session
+                .current()
+                .is_some_and(|path| path.ends_with("pattern-3s.mkv"))
+                && !app.session.opening()
+                && app.session.now_millis() > 100
+        });
+        let app = locked(&tended.app);
+        assert_eq!(app.notice, None);
+        assert!(app.session.now_millis() < 3_000, "it plays from its start");
+    }
 
     #[test]
     fn the_render_thread_asks_for_real_time_priority_and_says_what_it_got() {
