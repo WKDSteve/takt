@@ -27,4 +27,4 @@ cargo +nightly fuzz run ai_reader -- -max_total_time=3600 -max_len=4096
 
 Ein Fund liegt danach unter `fuzz/artifacts/<Ziel>/`; `cargo +nightly fuzz run <Ziel> <Datei>` spielt ihn nach. Ergebnisse der Läufe stehen in `docs/reviews/phase-1.md`.
 
-Dieses Verzeichnis ist ein eigener Cargo-Workspace und kein Teil eines Builds, Tests oder Release; `libfuzzer-sys` ist deshalb keine Abhängigkeit des Workspace.
+Dieses Verzeichnis ist ein eigener Cargo-Workspace und kein Teil eines Builds, Tests oder Release; `libfuzzer-sys` ist deshalb keine Abhängigkeit des Workspace. Die CI übersetzt die Ziele nur (Job `fuzz`, mit Stable), sie lässt keins laufen. Ein neues Ziel braucht seinen Eintrag `[[bin]]` in `Cargo.toml`, sonst ist der Job rot.
