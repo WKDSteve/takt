@@ -115,6 +115,11 @@ pub struct BackendOptions {
     /// Pictures decoded ahead of the clock and waiting to be shown, at least 1. The pool
     /// ([`Options::pool_frames`]) must hold these and the frames the caller keeps.
     pub queue: usize,
+    /// Runs the thread that moves packets and pictures (`takt-decode-pump`): it is called once
+    /// on that thread with the work of the thread, and has to call it once. Where a caller
+    /// raises the priority of the thread before the work and gives it back after it. `None`
+    /// leaves the thread as the system starts it.
+    pub pump_around: Option<fn(&mut dyn FnMut())>,
 }
 
 impl BackendOptions {
@@ -129,6 +134,7 @@ impl BackendOptions {
             sound: false,
             held_pictures: VIDEO_HELD,
             queue: 3,
+            pump_around: None,
         }
     }
 
@@ -1317,9 +1323,21 @@ impl VideoBackend for SoftwareBackend {
         if let Some(sound) = first_sound {
             pump.select(Some(Box::new(sound)), 0);
         }
+        let pump_around = self.options.pump_around;
+        let mut pump = Some(pump);
         let thread = std::thread::Builder::new()
             .name("takt-decode-pump".to_owned())
-            .spawn(move || pump.run())
+            .spawn(move || {
+                let mut work = move || {
+                    if let Some(pump) = pump.take() {
+                        pump.run();
+                    }
+                };
+                match pump_around {
+                    Some(around) => around(&mut work),
+                    None => work(),
+                }
+            })
             .map_err(|e| takt_core::Error::Backend(format!("decoder thread: {e}")))?;
         self.playing = Some(Playing {
             info: info.clone(),

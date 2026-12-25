@@ -939,6 +939,38 @@ mod with_ffmpeg {
         }
     }
 
+    /// The caller's function runs the thread that moves packets and pictures: once, on that
+    /// thread, around all of its work. Where the player raises the priority of the thread and
+    /// gives it back.
+    #[test]
+    fn the_work_of_the_pump_thread_runs_inside_the_function_of_its_caller() {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn note(what: &str) {
+            let name = std::thread::current().name().unwrap_or("").to_owned();
+            SEEN.lock().unwrap().push(format!("{what} {name}"));
+        }
+        fn around(work: &mut dyn FnMut()) {
+            note("before");
+            work();
+            note("after");
+        }
+        let file = film("backend-around");
+        let mut options = backend_options();
+        options.pump_around = Some(around);
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        let played = play(&mut backend, false);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        // The thread works as long as the file is open.
+        assert_eq!(*SEEN.lock().unwrap(), ["before takt-decode-pump"]);
+        drop(backend);
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            ["before takt-decode-pump", "after takt-decode-pump"]
+        );
+    }
+
     /// A track asked for with the file is there from the first packet on; one picked after
     /// the open has lost what the thread read before (the caller jumps to get it).
     #[test]
