@@ -50,7 +50,12 @@ fn main() -> ExitCode {
         .and_then(|arg| arg.into_string().ok())
         .unwrap_or_default();
     if mode == "slow" {
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    if mode == "late-words" {
+        std::thread::sleep(Duration::from_secs(1));
+        eprintln!("said late");
+        return ExitCode::SUCCESS;
     }
     if mode == "stranger" {
         println!("hello, I am not a helper");
@@ -94,6 +99,17 @@ fn main() -> ExitCode {
         "exit" => {
             eprintln!("takt-ipc-probe: giving up\x1b[31m");
             ExitCode::from(7)
+        }
+        "exit-early" => {
+            // Its stderr goes on for a second after it is gone.
+            let started = std::env::current_exe().and_then(|me| {
+                std::process::Command::new(me)
+                    .arg("late-words")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+            });
+            ExitCode::from(if started.is_ok() { 7 } else { 5 })
         }
         "alloc" => {
             let mut big: Vec<u8> = Vec::new();

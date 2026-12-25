@@ -22,26 +22,26 @@ fn probe(mode: &str) -> HelperCommand {
     HelperCommand::new(env!("CARGO_BIN_EXE_takt-ipc-probe"), APP)
         .arg(mode)
         .ring_capacity(64 * 1024)
-        .limits(quick())
+        .limits(patient())
 }
 
-/// Limits short enough for a test and long enough for a loaded machine.
-fn quick() -> Limits {
-    Limits {
-        heartbeat: Duration::from_millis(500),
-        handshake: Duration::from_secs(20),
-        ..Limits::default()
-    }
-}
-
-/// Limits for a probe that blocks on a slow system call (starting a process, waiting for the hello of
-/// a helper of its own) and cannot beat meanwhile: under heavy load that takes far longer than the short
-/// heartbeat of [`quick`], and the parent would end it before it got to answer.
+/// Limits no loaded machine reaches, for every test whose subject is something else. A helper that is
+/// ended by its watchdog or at the end of the grace period would turn such a test red for nothing.
 fn patient() -> Limits {
     Limits {
         heartbeat: Duration::from_secs(60),
         handshake: Duration::from_secs(60),
+        exit_grace: Duration::from_secs(30),
         ..Limits::default()
+    }
+}
+
+/// [`patient`] with a short heartbeat, for the tests of the watchdog itself. A helper that has to
+/// survive it beats every few milliseconds, and still a loaded machine may keep it waiting for long.
+fn watched(heartbeat: Duration) -> Limits {
+    Limits {
+        heartbeat,
+        ..patient()
     }
 }
 
@@ -135,7 +135,11 @@ fn an_unknown_request_is_answered_with_a_fault() {
 
 #[test]
 fn a_helper_that_hangs_is_ended_by_the_watchdog() {
-    let (helper, _reader) = probe("hang").spawn_reading().unwrap();
+    let limit = Duration::from_millis(500);
+    let (helper, _reader) = probe("hang")
+        .limits(watched(limit))
+        .spawn_reading()
+        .unwrap();
     let pid = helper.pid();
     let started = Instant::now();
     assert_eq!(
@@ -143,15 +147,16 @@ fn a_helper_that_hangs_is_ended_by_the_watchdog() {
         IpcError::Timeout("heartbeat")
     );
     // Not before the limit, and the process is really gone.
-    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert!(started.elapsed() >= limit);
     assert!(gone_within(pid, Duration::from_secs(10)));
 }
 
 #[test]
 fn a_helper_that_is_slow_to_start_is_not_taken_for_hung() {
-    // A second and a half until its hello, against a heartbeat limit of half a second: the time a
-    // program needs to start counts against the handshake, not against the watchdog.
-    let (mut helper, _reader) = probe("slow").spawn_reading().unwrap();
+    // Four seconds until its hello, against a heartbeat limit of three: the time a program needs to
+    // start counts against the handshake, not against the watchdog.
+    let limits = watched(Duration::from_secs(3));
+    let (mut helper, _reader) = probe("slow").limits(limits).spawn_reading().unwrap();
     helper.send(REQUEST, 1, b"there?").unwrap();
     let reply = helper.recv(Duration::from_secs(20)).unwrap();
     assert_eq!(reply.payload, b"there?");
@@ -178,7 +183,7 @@ fn a_helper_that_never_answers_is_ended_at_the_deadline_of_the_call() {
 fn a_helper_that_floods_the_pipe_is_ended() {
     let limits = Limits {
         max_queued_frames: 16,
-        ..quick()
+        ..patient()
     };
     let (helper, _reader) = probe("flood").limits(limits).spawn_reading().unwrap();
     let pid = helper.pid();
@@ -217,7 +222,7 @@ fn a_helper_of_another_version_fails_the_handshake() {
     };
     let err = HelperCommand::new(env!("CARGO_BIN_EXE_takt-ipc-probe"), newer)
         .arg("echo")
-        .limits(quick())
+        .limits(patient())
         .spawn_reading()
         .unwrap_err();
     // Whichever side notices first: the parent reads the helper's hello, or the helper refuses the
@@ -236,7 +241,7 @@ fn a_helper_of_another_version_fails_the_handshake() {
 fn too_much_on_stderr_ends_the_helper() {
     let limits = Limits {
         max_stderr: 64 * 1024,
-        ..quick()
+        ..patient()
     };
     let (helper, _reader) = probe("stderr").limits(limits).spawn_reading().unwrap();
     assert_eq!(
@@ -255,6 +260,26 @@ fn a_helper_that_dies_leaves_its_code_and_its_last_words() {
     assert_eq!(code, Some(7));
     // Foreign text: the escape sequence it ended with is gone.
     assert_eq!(stderr, "takt-ipc-probe: giving up [31m");
+}
+
+/// On a busy machine the pipe of stderr is read long after the process is gone. Here a process that
+/// holds the pipe makes it so every time. Not under Windows: there it would hold stdout as well, and
+/// the end of the helper would only be seen when all is said. `scripts/load-test.py` shows it there.
+#[cfg(unix)]
+#[test]
+fn the_last_words_of_a_helper_are_waited_for() {
+    let limits = Limits {
+        child_processes: true,
+        ..patient()
+    };
+    let (mut helper, _reader) = probe("exit-early").limits(limits).spawn_reading().unwrap();
+    assert_eq!(
+        helper.recv(Duration::from_secs(20)).unwrap_err(),
+        IpcError::Exited {
+            code: Some(7),
+            stderr: "said late".to_owned()
+        }
+    );
 }
 
 #[test]
@@ -295,7 +320,7 @@ fn a_file_reaches_the_helper_as_a_handle() {
 fn the_memory_limit_refuses_a_large_allocation() {
     let limits = Limits {
         memory: Some(512 << 20),
-        ..quick()
+        ..patient()
     };
     let (mut helper, _reader) = probe("alloc").limits(limits).spawn_reading().unwrap();
     let reply = helper.recv(Duration::from_secs(20)).unwrap();
@@ -319,7 +344,7 @@ fn the_memory_limit_refuses_a_large_allocation() {}
 #[cfg(windows)]
 #[test]
 fn a_helper_cannot_start_a_process_of_its_own() {
-    let (mut helper, _reader) = probe("spawn").limits(patient()).spawn_reading().unwrap();
+    let (mut helper, _reader) = probe("spawn").spawn_reading().unwrap();
     let reply = helper.recv(Duration::from_secs(60)).unwrap();
     assert_eq!(reply.payload, [0]);
     let limits = Limits {
@@ -571,7 +596,7 @@ fn a_confined_helper_still_reads_the_file_it_was_handed() {
     let file = std::fs::File::open(&path).unwrap();
     let limits = Limits {
         sandbox: true,
-        ..quick()
+        ..patient()
     };
     let (mut helper, _reader) = probe("file")
         .file(file)
@@ -590,7 +615,7 @@ fn a_confined_helper_still_reads_the_file_it_was_handed() {
 fn a_confined_start_that_fails_is_an_error_and_starts_nothing() {
     let limits = Limits {
         sandbox: true,
-        ..quick()
+        ..patient()
     };
     let missing = std::env::temp_dir().join("takt-ipc-no-such-helper");
     let result = HelperCommand::new(missing, APP)
@@ -614,7 +639,7 @@ fn a_helper_says_that_nothing_holds_where_there_is_no_way_yet() {
 fn a_confined_helper_still_talks_and_leaves_when_told() {
     let limits = Limits {
         sandbox: true,
-        ..quick()
+        ..patient()
     };
     let (mut helper, mut reader) = probe("echo").limits(limits).spawn_reading().unwrap();
     assert!(helper.confinement().is_some());
