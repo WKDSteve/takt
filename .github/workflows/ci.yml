@@ -34,10 +34,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  # On main a run that started is finished, so that busy days still give green runs (and rolling builds); GitHub keeps
-  # one newer run waiting and drops the older waiting ones, and the newer run takes over what the finished ones had
-  # green (plan). Other refs cancel the run they replace; its jobs that were green before the cancel count too.
+  # Other refs: one group per ref, and a newer run cancels the one it replaces (its jobs that were green before the
+  # cancel count too, plan). main: every run is its own group, so no run waits for another one as a whole; what waits
+  # is decided per job below. One group for the whole run made a run on main wait for as long as the macOS jobs of the
+  # run before it had no runner (2026-12-24: Linux and Windows of two pushes never started).
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -73,6 +74,13 @@ jobs:
     name: test (${{ matrix.part }}/3)
     runs-on: ${{ fromJSON('{"1":"ubuntu-latest","2":"windows-latest","3":"macos-latest"}')[format('{0}', matrix.part)] }}
     timeout-minutes: 60
+    # Per job and part. Linux and Windows (parts 1, 2): a job on main that started is finished, a newer one waits
+    # for it, and of the waiting ones GitHub keeps the newest. macOS (part 3): the newer job replaces the older
+    # one, waiting or running, so the Mac is checked at the newest commit and never holds a later run back. A
+    # release still needs the Mac verdict of its own commit.
+    concurrency:
+      group: ci-${{ github.ref }}-test-${{ matrix.part }}
+      cancel-in-progress: ${{ matrix.part == 3 }}
     strategy:
       fail-fast: false
       matrix:
@@ -148,6 +156,10 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.results).text != 'reuse' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-text
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       # The shape of this workflow (appkit ci-kit/check, from the pinned kit): every action on a commit, the kit on one,
@@ -180,6 +192,10 @@ jobs:
     # A run takes 2 to 8 minutes; a hang of libmpv ends the job after 20, not after 45. With the FFmpeg below (the
     # archive the ffmpeg job pins for Linux) a run takes longer.
     timeout-minutes: 30
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-libmpv-linux
+      cancel-in-progress: false
     env:
       FFMPEG_TAG: autobuild-2026-10-31-12-59
       FFMPEG_ARCHIVE: ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-lgpl-shared-9.0.tar.xz
@@ -297,6 +313,10 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.results)['libmpv-windows'] != 'reuse' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-libmpv-windows
+      cancel-in-progress: false
     env:
       MPV_TAG: "20261111"
       MPV_ARCHIVE: mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
@@ -478,6 +498,13 @@ jobs:
     name: ffmpeg (${{ matrix.part }}/3)
     runs-on: ${{ fromJSON('{"1":"ubuntu-latest","2":"windows-latest","3":"macos-latest"}')[format('{0}', matrix.part)] }}
     timeout-minutes: 60
+    # Per job and part. Linux and Windows (parts 1, 2): a job on main that started is finished, a newer one waits
+    # for it, and of the waiting ones GitHub keeps the newest. macOS (part 3): the newer job replaces the older
+    # one, waiting or running, so the Mac is checked at the newest commit and never holds a later run back. A
+    # release still needs the Mac verdict of its own commit.
+    concurrency:
+      group: ci-${{ github.ref }}-ffmpeg-${{ matrix.part }}
+      cancel-in-progress: ${{ matrix.part == 3 }}
     strategy:
       fail-fast: false
       matrix:
@@ -642,6 +669,10 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.results).licenses != 'reuse' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-licenses
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2, resolved 2026-11-12
@@ -655,6 +686,10 @@ jobs:
     name: zone1 (${{ matrix.part }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-zone1-${{ matrix.part }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -680,6 +715,10 @@ jobs:
     if: ${{ fromJSON(needs.plan.outputs.results).msrv != 'reuse' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
+    concurrency:
+      group: ci-${{ github.ref }}-msrv
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: dtolnay/rust-toolchain@7dcc700092a1a8b9c17ba0e140b4e34e93000946 # 1.90.0, resolved 2026-11-12
