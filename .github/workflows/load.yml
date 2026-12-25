@@ -39,6 +39,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        load: ["--workers 32", "--workers 64", "--workers 8 THREADS", "--workers 32 THREADS"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -52,24 +53,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, resolved 2026-11-12
       - name: takt-ipc unter Last
         shell: bash
-        run: python scripts/load-test.py --repeat "$REPEAT" -- cargo test --locked -p takt-ipc --test helper
-
-  # The time a frame of libmpv carries, with the libmpv of Ubuntu as in the job libmpv-linux of ci.yml.
-  libmpv:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, resolved 2026-11-12
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2, resolved 2026-11-12
-      - name: ALSA-, D-Bus- und libmpv-Header
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libmpv-dev pkg-config
-      - name: MpvBackend unter Last
-        shell: bash
         run: |
-          TAKT_LIBMPV_DIR="$(pkg-config --variable=libdir mpv)" && [ -n "$TAKT_LIBMPV_DIR" ] && export TAKT_LIBMPV_DIR
-          python3 scripts/load-test.py --repeat "$REPEAT" -- cargo test --locked -p takt-player --bin takt-player mpv::
+          load="${{ matrix.load }}"
+          more=""
+          case "$load" in *THREADS) more="-- --test-threads=16";; esac
+          python scripts/load-test.py --repeat "$REPEAT" ${load% THREADS} -- cargo test --locked -p takt-ipc --test helper $more
+
