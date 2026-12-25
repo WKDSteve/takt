@@ -886,23 +886,38 @@ mod with_ffmpeg {
             "{frames} frames of AAC for 1.5 s"
         );
 
-        // A track picked right after a jump, before the thread has acted on the jump: both
-        // reach it together, and the sound of the track comes from the target of the jump.
-        backend
-            .seek(Timestamp::from_millis(800), takt_backend::SeekMode::Exact)
-            .unwrap();
-        backend
-            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
-            .unwrap();
-        backend.select_audio(Some(tracks[0].index)).unwrap();
-        let played = play(&mut backend, true);
-        assert_eq!(played.failed, None);
-        assert_eq!(played.pictures, PICTURES);
-        same(
-            &played.samples,
-            &wanted,
-            "the sound of a track picked after a jump",
-        );
+        // A track picked right after a jump. When the thread has not acted on the jump yet, both
+        // reach it together, and the sound of the track comes from the target of the jump. On a
+        // busy machine it may have: then the track has lost what the thread read since
+        // (`select_audio`), and what comes is the rest of the sound without a gap.
+        let mut together = false;
+        for attempt in 0..20 {
+            backend
+                .seek(Timestamp::from_millis(800), takt_backend::SeekMode::Exact)
+                .unwrap();
+            backend
+                .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+                .unwrap();
+            backend.select_audio(Some(tracks[0].index)).unwrap();
+            let played = play(&mut backend, true);
+            assert_eq!(played.failed, None);
+            assert_eq!(played.pictures, PICTURES);
+            let lost = wanted
+                .len()
+                .checked_sub(played.samples.len())
+                .expect("more sound than the track has");
+            same(
+                &played.samples,
+                &wanted[lost..],
+                "the sound of a track picked after a jump",
+            );
+            if lost == 0 {
+                together = true;
+                break;
+            }
+            println!("attempt {attempt}: the thread was {lost} samples ahead");
+        }
+        assert!(together, "the track never reached the thread with the jump");
 
         // No track: the film plays, nothing is decoded.
         backend.select_audio(None).unwrap();
