@@ -56,7 +56,7 @@ pub enum Pipeline {
     /// without libmpv no file plays through it.
     Mpv,
     /// The own pipeline (`takt-demux`, `takt-decode`): the picture, decoded
-    /// in software by helper processes. No sound and no subtitles yet.
+    /// in software by helper processes. No subtitles yet.
     Own,
 }
 
