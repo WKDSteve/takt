@@ -11,7 +11,8 @@
 //!   target is written, the gate opened. [`Feed::tick`] then says at which
 //!   device position the first frame plays; the media clock is released
 //!   there (`SeekableClock::release_at`), so the picture and the sound start
-//!   together.
+//!   together. A caller whose first picture is still being decoded keeps the
+//!   gate closed until it is there ([`Feed::wait_for_picture`]).
 //! - **The place of a block**: frame 0 of the ring is the target of the
 //!   start. A block that begins later than the sound before it ended gets
 //!   silence in front, one that begins earlier loses its beginning. So a
@@ -43,6 +44,9 @@ use takt_decode::AudioBlock;
 const PREROLL_FRAMES: u64 = 2_400;
 /// How long a start waits for that much sound before it opens with less.
 const PREROLL_WAIT: Duration = Duration::from_millis(250);
+/// How long a start waits for the first picture before the sound plays
+/// without it: a decoder that takes longer than this is too slow for the film.
+pub const PICTURE_WAIT: Duration = Duration::from_secs(1);
 /// How long a start waits for the callback of the device.
 pub const GATE_WAIT: Duration = Duration::from_millis(500);
 /// Frames of written sound the feed keeps for a resume: 1.5 s at 48 kHz.
@@ -147,6 +151,8 @@ pub struct Feed {
     /// Frames written to the ring since frame 0.
     written: u64,
     ended: bool,
+    /// The start waits for the first picture ([`Feed::wait_for_picture`]).
+    pictureless: bool,
     stats: FeedStats,
     // Scratch for one step of the conversion.
     mixed: Vec<f32>,
@@ -192,6 +198,7 @@ impl Feed {
             history: VecDeque::with_capacity(HISTORY_FRAMES * channels),
             written: 0,
             ended: false,
+            pictureless: false,
             stats: FeedStats::default(),
             mixed: vec![0.0; STEP_FRAMES * channels],
             out: vec![0.0; STEP_FRAMES * channels],
@@ -207,6 +214,7 @@ impl Feed {
         self.written = 0;
         self.late = 0;
         self.ended = false;
+        self.pictureless = false;
         self.first = true;
         self.rebuilds = 0;
         self.origin = nanos_of(at);
@@ -216,6 +224,18 @@ impl Feed {
             convert.resampler.reset();
         }
         self.state = State::Flushing(now);
+    }
+
+    /// Keeps the start that [`begin`](Self::begin) set off from playing until
+    /// [`picture_ready`](Self::picture_ready), at most [`PICTURE_WAIT`] from
+    /// the first sound on. The sound is written meanwhile.
+    pub fn wait_for_picture(&mut self) {
+        self.pictureless = true;
+    }
+
+    /// The first picture is there: the sound may start.
+    pub fn picture_ready(&mut self) {
+        self.pictureless = false;
     }
 
     /// Ends the sound: the gate closes, nothing plays until the next
@@ -473,10 +493,12 @@ impl Feed {
             }
             State::Filling(since) => {
                 self.write();
+                let waited = now.saturating_duration_since(since);
                 let enough = self.written >= PREROLL_FRAMES
                     || (self.ended && self.staged.is_empty())
-                    || now.saturating_duration_since(since) >= PREROLL_WAIT;
-                if enough && self.gate.open() {
+                    || waited >= PREROLL_WAIT;
+                let pictured = !self.pictureless || waited >= PICTURE_WAIT;
+                if enough && pictured && self.gate.open() {
                     self.state = State::Opening(now);
                 }
                 Tick::Waiting
@@ -685,6 +707,46 @@ mod tests {
         }
         assert_eq!(rig.left(at - 1), 0.0, "silence before the start");
         assert_eq!(rig.feed.stats(), FeedStats::default());
+    }
+
+    #[test]
+    fn a_start_waits_for_the_first_picture_but_not_for_ever() {
+        let mut rig = Rig::new();
+        rig.feed.begin(Timestamp::from_millis(0), rig.now);
+        rig.feed.wait_for_picture();
+        rig.feed.push(&block(0, 4_800, Some(0)));
+        // Half a second: far longer than a start without a picture to wait for takes.
+        for _ in 0..50 {
+            assert_eq!(rig.step(), Tick::Waiting);
+        }
+        assert!(rig.heard.iter().all(|&sample| sample == 0.0));
+        rig.feed.picture_ready();
+        let at = rig.started();
+        for _ in 0..20 {
+            rig.step();
+        }
+        // Nothing of the sound was lost in the wait.
+        assert_eq!(rig.left(at), mark(0));
+        assert_eq!(rig.left(at + 4_799), mark(4_799));
+
+        // A picture that does not come: the sound plays without it.
+        let mut rig = Rig::new();
+        rig.feed.begin(Timestamp::from_millis(0), rig.now);
+        rig.feed.wait_for_picture();
+        rig.feed.push(&block(0, 4_800, Some(0)));
+        let asked = rig.now;
+        while !matches!(rig.step(), Tick::Started(_)) {
+            assert!(rig.now - asked < PICTURE_WAIT + Duration::from_millis(100));
+        }
+        assert!(rig.now - asked >= PICTURE_WAIT);
+
+        // The next start knows nothing of that wait.
+        rig.feed.wait_for_picture();
+        rig.feed.begin(Timestamp::from_millis(0), rig.now);
+        rig.feed.push(&block(0, 4_800, Some(0)));
+        let asked = rig.now;
+        rig.started();
+        assert!(rig.now - asked < Duration::from_millis(200));
     }
 
     #[test]

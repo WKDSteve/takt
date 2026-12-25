@@ -274,6 +274,8 @@ struct Shared {
     since: Instant,
     /// The thread leaves out the packets of pictures until a keyframe comes.
     skipping: AtomicBool,
+    /// One more than the last jump whose first picture is decoded, or of which none comes.
+    pictured: AtomicU64,
 }
 
 impl Shared {
@@ -285,7 +287,14 @@ impl Shared {
             asked: AtomicU64::new(0),
             since: Instant::now(),
             skipping: AtomicBool::new(false),
+            pictured: AtomicU64::new(0),
         }
+    }
+
+    /// The first picture of the jump `generation` is there, or none will come.
+    fn picture_known(&self, generation: u64) {
+        self.pictured
+            .store(generation.saturating_add(1), Ordering::Release);
     }
 
     /// Somebody is there for the pictures: asked for one, or jumped.
@@ -349,6 +358,7 @@ impl Pump {
                 // The backend is gone.
                 Ok(None) => return,
                 Err(why) => {
+                    self.shared.picture_known(u64::MAX);
                     // A full channel holds pictures of a pipeline that is gone anyway.
                     let _ = self.out.send(Message::Failed(why));
                     return;
@@ -502,13 +512,17 @@ impl Pump {
         if self.pending.is_none() {
             match self.decoder.try_next().map_err(|e| e.to_string())? {
                 Next::Frame(decoded) => {
+                    self.shared.picture_known(self.generation);
                     self.pending = Some(Message::Frame(self.generation, decoded));
                 }
                 Next::End if self.restarts > 0 => {
                     self.restarts -= 1;
                     progress = true;
                 }
-                Next::End => self.pending = Some(Message::End(self.generation)),
+                Next::End => {
+                    self.shared.picture_known(self.generation);
+                    self.pending = Some(Message::End(self.generation));
+                }
                 Next::Idle | Next::PoolExhausted => {}
             }
         }
@@ -860,6 +874,31 @@ impl AudioTap {
     }
 }
 
+/// Says when the first picture after the open or the last jump is decoded, from any thread
+/// ([`SoftwareBackend::picture_watch`]).
+#[derive(Clone)]
+pub struct PictureWatch {
+    shared: Arc<Shared>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for PictureWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PictureWatch")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PictureWatch {
+    /// Whether that picture is decoded, or it is known that none comes (the file is at its
+    /// end, the pipeline has failed). Stays `true` from then on.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.shared.pictured.load(Ordering::Acquire) > self.generation
+    }
+}
+
 impl Playing {
     fn sound(&self) -> std::sync::MutexGuard<'_, AudioOut> {
         self.sound.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1040,6 +1079,17 @@ impl SoftwareBackend {
         self.playing
             .as_ref()
             .is_some_and(|playing| playing.shared.skipping.load(Ordering::Relaxed))
+    }
+
+    /// The first picture from where the file was opened or last jumped to; `None` without a
+    /// file. Decoding it takes longer than decoding the sound beside it, so a caller that
+    /// starts its clock with the sound alone is past the first pictures when they come.
+    #[must_use]
+    pub fn picture_watch(&self) -> Option<PictureWatch> {
+        self.playing.as_ref().map(|playing| PictureWatch {
+            shared: Arc::clone(&playing.shared),
+            generation: playing.generation,
+        })
     }
 
     /// The sound of the file that is open for a thread of its own (see [`AudioTap`]); `None`

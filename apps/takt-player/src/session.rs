@@ -40,7 +40,9 @@ use takt_core::{
     TransferFunction,
 };
 
-use takt_decode::{AudioEvent, AudioTap, AudioTrack, BackendOptions, Layout, SoftwareBackend};
+use takt_decode::{
+    AudioEvent, AudioTap, AudioTrack, BackendOptions, Layout, PictureWatch, SoftwareBackend,
+};
 
 use crate::audio::{self, AudioPath};
 #[cfg(takt_libmpv)]
@@ -169,6 +171,10 @@ fn pump_is_raised(asked: Option<&str>) -> bool {
 /// when its work has ended. Only Windows grants it (`crate::ui::raise_priority` says why);
 /// elsewhere the work runs as it is.
 fn raised_pump(work: &mut dyn FnMut()) {
+    #[cfg(test)]
+    std::thread::sleep(std::time::Duration::from_millis(
+        PUMP_DELAY_MILLIS.load(std::sync::atomic::Ordering::Relaxed),
+    ));
     let raised = crate::ui::raise_priority(std::env::consts::OS);
     work();
     if let Ok(handle) = raised {
@@ -181,6 +187,10 @@ fn raised_pump(work: &mut dyn FnMut()) {
 /// zero for what it keeps by itself.
 #[cfg(test)]
 static HELD_PICTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How much later the pump of the own pipeline starts in a test: pictures that take long.
+#[cfg(test)]
+static PUMP_DELAY_MILLIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Length of the test picture.
 const TEST_MILLIS: i64 = 3_600_000;
@@ -297,6 +307,8 @@ struct Fed {
     feed: Feed,
     /// A start has reached the device, or gave up: not acted on yet.
     told: Option<Tick>,
+    /// The first picture the start of the sound waits for.
+    picture: Option<PictureWatch>,
 }
 
 impl Fed {
@@ -317,6 +329,10 @@ impl Fed {
                 }
                 None => break,
             }
+        }
+        if self.picture.as_ref().is_some_and(PictureWatch::is_ready) {
+            self.picture = None;
+            self.feed.picture_ready();
         }
         match self.feed.tick(std::time::Instant::now()) {
             told @ (Tick::Started(_) | Tick::Stalled) => self.told = Some(told),
@@ -379,16 +395,26 @@ impl Drop for Feeder {
 impl Own {
     /// Starts the sound of the track that plays at `at`, after an open, a
     /// jump or a change of track: the clock is held there until the first
-    /// frame of the sound is on its way out (`pump_sound`). Paused, nothing
-    /// starts before the resume. Without a track the clock is left alone.
+    /// frame of the sound is on its way out (`pump_sound`), and the sound
+    /// waits for the first picture: a decoder takes a third of a second for
+    /// the first one of a 4K film, and a clock that runs meanwhile is past
+    /// the pictures that follow. Paused, nothing starts before the resume.
+    /// Without a track the clock is held until the first picture is handed
+    /// out (`next_frame`).
     /// The caller holds the lock of the feed since before the jump.
     fn start_sound(&mut self, fed: &mut Fed, at: Timestamp, paused: bool) {
         fed.told = None;
+        fed.picture = None;
         if self.source.selected_audio().is_none() {
             fed.feed.stop();
+            self.clock.hold(at);
             return;
         }
         fed.feed.begin(at, std::time::Instant::now());
+        fed.picture = self.source.picture_watch();
+        if fed.picture.is_some() {
+            fed.feed.wait_for_picture();
+        }
         if paused {
             fed.feed.pause();
         } else {
@@ -466,6 +492,17 @@ impl Own {
             Some(Tick::Stalled) => self.rebuild_sound("the device does not answer"),
             Some(Tick::Idle | Tick::Waiting) | None => {}
         }
+    }
+
+    /// The picture that is due. The first one after an open or a jump starts
+    /// the clock where no sound does (`start_sound`).
+    fn next_frame(&mut self) -> takt_core::Result<Option<PooledFrame>> {
+        let frame = self.source.next_frame(&self.clock)?;
+        if frame.is_some() && self.clock.is_holding() && self.source.selected_audio().is_none() {
+            let now = self.clock.inner().now();
+            self.clock.release_at(now);
+        }
+        Ok(frame)
     }
 
     /// Holds or releases the position, and the sound with it.
@@ -772,7 +809,11 @@ impl Session {
                 audio,
                 source,
                 info,
-                fed: Arc::new(Mutex::new(Fed { feed, told: None })),
+                fed: Arc::new(Mutex::new(Fed {
+                    feed,
+                    told: None,
+                    picture: None,
+                })),
                 tap: None,
                 feeder: None,
                 time: Arc::clone(&self.time),
@@ -1098,7 +1139,7 @@ impl Session {
             }
             Kind::Own(own) => {
                 own.pump_sound();
-                own.source.next_frame(&own.clock)
+                own.next_frame()
             }
         }
     }
@@ -1934,6 +1975,61 @@ mod tests {
         assert!(!session.is_file());
         assert_eq!(session.backend_name(), "null");
         assert_eq!(session.current(), None);
+    }
+
+    /// A decoder takes a while for the first picture. A clock that runs meanwhile is past the
+    /// pictures that follow, and they are dropped at every start and after every jump.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_clock_starts_with_the_first_picture_and_not_before_it() {
+        const DELAY: u64 = 400;
+        struct Delayed;
+        impl Drop for Delayed {
+            fn drop(&mut self) {
+                PUMP_DELAY_MILLIS.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PUMP_DELAY_MILLIS.store(DELAY, std::sync::atomic::Ordering::Relaxed);
+        let _delayed = Delayed;
+
+        // Without a sound track the picture starts the clock.
+        let silent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/decode-hevc.mp4");
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(silent)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        let asked = std::time::Instant::now();
+        let first = frame(&mut session);
+        let (waited, clock) = (asked.elapsed(), session.now_millis());
+        assert_eq!(first.get().meta().pts, Timestamp::from_millis(0));
+        assert!(
+            waited.as_millis() > 200,
+            "the picture came late: {waited:?}"
+        );
+        assert!(clock < 200, "the clock ran to {clock} ms without a picture");
+        drop(first);
+        played_to(&mut session, 200);
+
+        // With one the sound waits for the picture, and both start then.
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        let waits = |session: &Session| {
+            let Kind::Own(own) = &session.kind else {
+                panic!("the own pipeline plays");
+            };
+            locked(&own.fed).picture.is_some()
+        };
+        assert!(waits(&session), "the sound does not wait for the picture");
+        assert_eq!(session.now_millis(), 0);
+        played_to(&mut session, 200);
+        assert!(!waits(&session));
     }
 
     /// Passes of 4 ms until the clock has reached `millis`. It does not run backwards on the

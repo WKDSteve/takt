@@ -939,6 +939,46 @@ mod with_ffmpeg {
         }
     }
 
+    /// The first picture after the open and after a jump is told to whoever waits for it,
+    /// without anybody fetching it; a watch from before a jump stays answered.
+    #[test]
+    fn the_first_picture_is_told_without_being_fetched() {
+        fn told(watch: &takt_decode::PictureWatch) {
+            let asked = Instant::now();
+            while !watch.is_ready() {
+                assert!(asked.elapsed() < WAIT, "no picture was told");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // The pump starts late: the picture cannot be there before.
+        fn late(work: &mut dyn FnMut()) {
+            std::thread::sleep(Duration::from_millis(300));
+            work();
+        }
+        let file = film("backend-watch");
+        let mut options = backend_options();
+        options.pump_around = Some(late);
+        let mut backend = SoftwareBackend::new(options);
+        assert!(backend.picture_watch().is_none(), "no file is open");
+        backend.open(file.to_str().unwrap()).unwrap();
+        let opened = backend.picture_watch().unwrap();
+        assert!(!opened.is_ready());
+        told(&opened);
+        backend
+            .seek(Timestamp::from_millis(500), takt_backend::SeekMode::Exact)
+            .unwrap();
+        told(&backend.picture_watch().unwrap());
+        assert!(opened.is_ready());
+        // Past the end no picture comes, and that is told as well.
+        backend
+            .seek(
+                Timestamp::from_millis(60_000),
+                takt_backend::SeekMode::Exact,
+            )
+            .unwrap();
+        told(&backend.picture_watch().unwrap());
+    }
+
     /// The caller's function runs the thread that moves packets and pictures: once, on that
     /// thread, around all of its work. Where the player raises the priority of the thread and
     /// gives it back.
