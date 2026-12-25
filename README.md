@@ -78,7 +78,7 @@ Takt verwendet eine Lizenz-Topologie statt einer einzelnen Lizenz:
 
 GPLv3 ist in Zone 2 die *ermöglichende*, nicht die einschränkende Wahl: sie schaltet VST3, x264/x265 und Qt frei, ohne Verträge oder Registrierung.
 
-Jede Datei trägt eine `SPDX-License-Identifier`-Kopfzeile, jedes Crate ein eigenes `license`-Feld. Die vollständigen Lizenztexte liegen unter [LICENSES/](LICENSES/).
+Jede Datei trägt eine `SPDX-License-Identifier`-Kopfzeile, jedes Crate ein eigenes `license`-Feld. Ausgenommen sind unveränderte Kopien aus appkit unter `scripts/` (MIT); für den Prüfer auf Steuerzeichen steht das in [scripts/check-control-chars.LICENSE.txt](scripts/check-control-chars.LICENSE.txt). Die vollständigen Lizenztexte liegen unter [LICENSES/](LICENSES/).
 
 ## Mitwirken
 
