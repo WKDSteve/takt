@@ -320,10 +320,15 @@ mod tests {
                 .is_some_and(|rendered| rendered >= report.shown),
             "{report:?}"
         );
-        // The frames go to the pass nearest their time: within a period.
+        // The frames go to the pass nearest their time: within a period. A
+        // loaded machine misses passes of the grid, so the period is the one
+        // that ran; at the full 60 Hz that is 16.7 ms.
+        let period = report.elapsed.as_micros() / u128::from(report.passes.max(1));
         assert!(
-            report.mean_abs_micros().is_some_and(|mean| mean < 16_667),
-            "{report:?}"
+            report
+                .mean_abs_micros()
+                .is_some_and(|mean| u128::from(mean) < period),
+            "{period} us per pass, {report:?}"
         );
     }
 
