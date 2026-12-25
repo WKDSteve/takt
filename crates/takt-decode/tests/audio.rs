@@ -943,7 +943,7 @@ mod with_ffmpeg {
     }
 
     /// All three helpers of a film with sound say what holds them, and where this workspace has
-    /// a whole way (Windows: the restricted token, low integrity, the job) all of it holds while
+    /// a whole way (Windows: the restricted token, low integrity, the job; macOS: the profile) all of it holds while
     /// the film still plays: FFmpeg loads nothing late that the token would refuse.
     #[test]
     fn the_helpers_of_a_film_with_sound_are_confined() {
@@ -960,7 +960,7 @@ mod with_ffmpeg {
             .zip(backend.pipeline_stats().confined)
         {
             let held = held.unwrap_or_else(|| panic!("the {name} was not asked"));
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 assert!(held.is_whole(), "the {name}: {held}");
             }
         }

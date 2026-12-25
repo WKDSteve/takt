@@ -79,9 +79,9 @@ fn the_null_service_makes_a_marker_every_ten_seconds() {
     assert_eq!(service.description().name, "null");
     let status = service.status();
     assert_eq!(status.state, State::Idle);
-    // The sandbox was asked for, so the service said what holds; under Windows that is all of it.
+    // The sandbox was asked for, so the service said what holds; under Windows and macOS that is all of it.
     let held = status.confinement.expect("a report of what holds");
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         assert!(held.is_whole(), "{held}");
     }
     assert!(status.needs.is_none());

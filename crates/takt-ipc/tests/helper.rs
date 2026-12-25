@@ -573,7 +573,9 @@ fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
 // thread gave up the token it borrowed for its start (with it, the file would open). A process
 // cannot be started although the job would let it (`child_processes`): the program does not
 // open. The socket library does not start.
-#[cfg(windows)]
+//
+// macOS: the sandbox profile refuses each of them.
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
     let (report, confinement, was_made) = escapes(true);
@@ -626,7 +628,7 @@ fn a_confined_start_that_fails_is_an_error_and_starts_nothing() {
 
 // Where this crate has no way yet, a helper that is asked says that nothing holds: the request
 // is never answered by silence.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
 fn a_helper_says_that_nothing_holds_where_there_is_no_way_yet() {
     let (report, confinement, _was_made) = escapes(true);

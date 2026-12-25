@@ -9,6 +9,8 @@ pub(crate) mod shm;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(windows)]
@@ -28,6 +30,10 @@ pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
     {
         Ok(linux::confine())
     }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(macos::confine())
+    }
     #[cfg(windows)]
     {
         use crate::message::Confinement;
@@ -42,7 +48,7 @@ pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
         }
         Ok(layers)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Ok(crate::message::Confinement::NONE)
     }

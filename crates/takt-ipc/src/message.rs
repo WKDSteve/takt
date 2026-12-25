@@ -145,8 +145,11 @@ impl Confinement {
     /// Windows: the job of the process keeps it from the clipboard, the desktop, the handles of
     /// other processes' windows, the global atoms and the settings of the system.
     pub const JOB_UI: Self = Self(1 << 5);
+    /// macOS: the sandbox profile for pure computation. No path can be opened, created, removed
+    /// or executed, no socket made, no process started, no service of the system looked up.
+    pub const SANDBOX_PROFILE: Self = Self(1 << 6);
     /// Every layer this build knows a name for.
-    const KNOWN: u32 = 0b11_1111;
+    const KNOWN: u32 = 0b111_1111;
 
     /// These layers and those of `other`.
     #[must_use]
@@ -161,7 +164,7 @@ impl Confinement {
     }
 
     /// Whether everything holds that this crate knows how to ask for on this system. Never true
-    /// where it has no way yet (macOS).
+    /// where it has no way (a Unix that is neither Linux nor macOS).
     #[must_use]
     pub const fn is_whole(self) -> bool {
         if cfg!(target_os = "linux") {
@@ -170,6 +173,8 @@ impl Confinement {
             self.has(Self::RESTRICTED_TOKEN)
                 && self.has(Self::LOW_INTEGRITY)
                 && self.has(Self::JOB_UI)
+        } else if cfg!(target_os = "macos") {
+            self.has(Self::SANDBOX_PROFILE)
         } else {
             false
         }
@@ -216,6 +221,7 @@ impl std::fmt::Display for Confinement {
             (Self::RESTRICTED_TOKEN, "restricted_token"),
             (Self::LOW_INTEGRITY, "low_integrity"),
             (Self::JOB_UI, "job_ui"),
+            (Self::SANDBOX_PROFILE, "sandbox_profile"),
         ];
         let mut first = true;
         for (layer, name) in names {
@@ -329,9 +335,13 @@ mod tests {
         );
         assert_eq!(windows.is_whole(), cfg!(windows));
         assert!(!Confinement::RESTRICTED_TOKEN.is_whole());
+        let macos = Confinement::SANDBOX_PROFILE;
+        assert_eq!(Confinement::parse(&macos.encode()), Ok(macos));
+        assert_eq!(macos.to_string(), "sandbox_profile");
+        assert_eq!(macos.is_whole(), cfg!(target_os = "macos"));
         // A layer this build has no name for is not taken for one that holds.
         assert_eq!(
-            Confinement::parse(&[0b0100_0000, 0, 0, 0]),
+            Confinement::parse(&[0b1000_0000, 0, 0, 0]),
             Err(ProtocolError::Invalid("confinement"))
         );
         assert_eq!(
