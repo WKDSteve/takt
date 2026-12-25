@@ -68,7 +68,8 @@ pub struct Limits {
     pub heartbeat: Duration,
     /// How long the helper has for its first frame.
     pub handshake: Duration,
-    /// How long the helper has to exit after it was told to or closed its pipes.
+    /// How long the helper has to exit after it was told to or closed its pipes, and how long its
+    /// last words on stderr may take after that.
     pub exit_grace: Duration,
 }
 
@@ -598,11 +599,12 @@ impl Guard {
             return;
         }
         let code = self.reap(self.exit_grace);
-        // Its last words may still be on their way through the other pipe.
+        // Its last words may still be on their way through the other pipe. That ends with the process,
+        // so the grace is only used up on a busy machine, or when a process it started holds the pipe.
         let state = lock(&self.stderr);
         let (state, _) = self
             .stderr_wake
-            .wait_timeout_while(state, Duration::from_millis(200), |state| !state.done)
+            .wait_timeout_while(state, self.exit_grace, |state| !state.done)
             .unwrap_or_else(PoisonError::into_inner);
         let stderr = tame(String::from_utf8_lossy(&state.tail).trim(), STDERR_TAIL);
         drop(state);
