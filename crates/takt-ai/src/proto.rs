@@ -845,6 +845,14 @@ mod tests {
             Description::parse(&bad),
             Err(ProtocolError::Invalid("name of the service"))
         );
+        // A name longer than the bound is refused, not cut: the bytes are what a service sent.
+        for (len, fits) in [(MAX_NAME, true), (MAX_NAME + 1, false)] {
+            let mut long = bytes[..12].to_vec();
+            let name = "n".repeat(len);
+            long.extend_from_slice(&u16::try_from(name.len()).unwrap_or(0).to_le_bytes());
+            long.extend_from_slice(name.as_bytes());
+            assert_eq!(Description::parse(&long).is_ok(), fits, "{len}");
+        }
         let empty = Description {
             name: String::new(),
             ..description

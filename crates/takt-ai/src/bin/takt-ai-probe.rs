@@ -19,6 +19,7 @@
 //! | `stray` | writes a result before any job |
 //! | `otherjob` | answers a job with a result of the job after it |
 //! | `outside` | answers a job with a marker an hour after its span |
+//! | `late` | does its first job properly, and answers the next with a record of the first |
 //! | `quitter` | gives a job up that nobody cancelled, the way a careless [`Service`] would |
 //! | `chatty` | answers a job with 5000 markers and as many reports of progress |
 //! | `selfcancel` | ends a job as cancelled that nobody cancelled |
@@ -199,6 +200,20 @@ fn liar(mode: &str) -> ExitCode {
                 write(&ctx, &mut writer, &end);
             }
             "otherjob" => result(job.wrapping_add(1), 0, &mut writer, &ctx),
+            "late" => {
+                // The first job has number 1; from the second on, a record of the one before.
+                let stale = job.wrapping_sub(1);
+                if stale != 0 {
+                    result(stale, 0, &mut writer, &ctx);
+                }
+                result(job, 0, &mut writer, &ctx);
+                let honest = End {
+                    outcome: Outcome::Done,
+                    count: 1,
+                };
+                proto::end_record(job, &honest, &mut end);
+                write(&ctx, &mut writer, &end);
+            }
             "outside" => result(job, 3600, &mut writer, &ctx),
             "selfcancel" => {
                 let lie = End {

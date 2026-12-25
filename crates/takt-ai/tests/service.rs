@@ -366,6 +366,29 @@ fn lies_end_the_service() {
 }
 
 #[test]
+fn a_late_record_of_the_job_before_never_reaches_the_next_job() {
+    // A record carries the number of its job. One of a job that is over is told by that number,
+    // also while the next job runs: nothing of it is handed out, and the service is ended.
+    let mut service = start("late");
+    service
+        .submit(JobKind::Markers, wide())
+        .expect("a job is taken");
+    let Some(Finished::Done(first)) = service.wait(PATIENCE).expect("the first job ends") else {
+        panic!("the first job did not end as done");
+    };
+    assert_eq!(first.len(), 1);
+    service
+        .submit(JobKind::Markers, wide())
+        .expect("the next job is taken");
+    let reason = until_gone(&mut service);
+    assert_eq!(
+        reason,
+        IpcError::Protocol(ProtocolError::Invalid("record of no running job"))
+    );
+    assert_gone(&mut service, &reason);
+}
+
+#[test]
 fn a_result_nobody_asked_for_ends_the_service() {
     let mut service = start("stray");
     let reason = until_gone(&mut service);
