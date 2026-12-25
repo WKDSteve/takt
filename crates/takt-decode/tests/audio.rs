@@ -818,6 +818,11 @@ mod with_ffmpeg {
 
         backend.select_audio(Some(flac.index)).unwrap();
         assert_eq!(backend.selected_audio(), Some(flac.index));
+        // The thread has read ahead since the open, and a track picked afterwards has lost that
+        // (`select_audio`): the jump brings both back to the start.
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
         let played = play(&mut backend, true);
         assert_eq!(played.failed, None);
         assert_eq!(played.pictures, PICTURES);
