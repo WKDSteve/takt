@@ -577,12 +577,14 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    Token und gibt es ab, bevor er ein fremdes Byte liest. Das Netz sperrt dort keine eigene Schicht: ein Socket
    scheitert, weil die Socket-Bibliothek unter dem Token nicht startet (gemessen, keine Zusage des Systems).
    Unter macOS läuft er weiter mit den Rechten des Benutzers (`takt/takt-ipc-os-sandbox`).
-2. **macOS**: kein Speicherlimit, kein Verbot eigener Prozesse; `takt-ipc` und der
+2. **macOS**: keine Sandbox, kein Speicherlimit, kein Verbot eigener Prozesse, seit 2026-12-25 begründet offen
+   (`docs/PROCESSES.md`: kein Mac zum Nachsehen von Hand, `RLIMIT_AS` wird dort nicht durchgesetzt, der Weg wäre
+   `sandbox_init` mit dem Profil für reines Rechnen; `takt/macos-hilfsprozesse-einsperren-sandbox-init-profil-fuer`). `takt-ipc` und der
    Demuxer ohne FFmpeg sind dort getestet. Der Lauf mit FFmpeg ist seit 2026-12-09 in der CI (Job `ffmpeg`, Teil 3,
    arm64): FFmpeg n9.0.2 und dav1d 1.5.5 aus dem Quelltext an gepinnten Commits (`scripts/build-ffmpeg-macos.sh`),
    `cargo test -p takt-demux -p takt-decode` mit den Bindings gegen die echte Bibliothek, und die Offsets beider
    Hilfsprozesse gegen die Header (`scripts/check-layout-offsets.py`). Ein Zielgerät gibt es weiterhin nicht
-   (kein Handlauf, nur CI); Limits gehören zu `takt/takt-ipc-os-sandbox`.
+   (kein Handlauf, nur CI).
 3. **Unter Unix erbte ein Hilfsprozess**, was im Hauptprozess ohne close-on-exec offen ist (erledigt am
    2026-12-25, `takt/takt-ipc-os-sandbox`): std öffnet alles mit dem Flag, eine C-Bibliothek im Hauptprozess
    (libmpv) muss das nicht tun. Jetzt setzt das Kind vor `exec` das Flag auf alles ab Deskriptor 3
