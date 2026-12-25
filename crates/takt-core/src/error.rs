@@ -39,6 +39,10 @@ pub enum Error {
     /// Ein Backend hat einen Aufruf abgelehnt (dekodieren, rendern,
     /// positionieren). Der Text nennt den Aufruf und den Grund.
     Backend(String),
+    /// A result of an AI service broke one of its bounds (`crate::ai`): a span that ends before
+    /// it starts, a text that is too long or carries a control character, a mask of the wrong
+    /// size. The text names the bound.
+    InvalidAiResult(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -55,6 +59,7 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "nicht unterstuetzt: {what}"),
             Self::SourceUnavailable(why) => write!(f, "Quelle nicht verfuegbar: {why}"),
             Self::Backend(why) => write!(f, "Backend: {why}"),
+            Self::InvalidAiResult(why) => write!(f, "ungueltiges KI-Ergebnis: {why}"),
         }
     }
 }
