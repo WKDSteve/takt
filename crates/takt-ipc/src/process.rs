@@ -436,9 +436,18 @@ fn start(
     files: Vec<File>,
     limits: &Limits,
 ) -> Result<Started, IpcError> {
-    use crate::ffi::windows::{assign, job, pipe, set_inheritable, start_suspended};
+    use crate::ffi::windows::{assign, job, pipe, set_inheritable, start_suspended, tokens};
     use std::os::windows::io::AsRawHandle;
 
+    // A helper that is to be confined runs with a token that opens nothing by a name, and its
+    // first thread borrows one that does until the helper has loaded its libraries
+    // (`crate::child` gives it up). Without the tokens nothing is started: never unconfined in
+    // silence. Both handles close when this function returns, on every path.
+    let tokens = if limits.sandbox {
+        Some(tokens().map_err(|e| IpcError::spawn("confinement: the tokens of the helper", &e))?)
+    } else {
+        None
+    };
     let pipes = || -> std::io::Result<_> { Ok((pipe()?, pipe()?, pipe()?)) };
     let ((stdin_theirs, stdin), (stdout, stdout_theirs), (stderr, stderr_theirs)) =
         pipes().map_err(|e| IpcError::spawn("the pipes of the helper", &e))?;
@@ -480,7 +489,7 @@ fn start(
                 &args,
                 theirs.map(AsRawHandle::as_raw_handle),
                 &more,
-                None,
+                tokens.as_ref().map(|tokens| &tokens.locked),
             )
         });
         crate::ffi::windows::restore_error_mode(error_mode);
@@ -506,6 +515,11 @@ fn start(
         Ok::<_, std::io::Error>(job)
     })();
     let job = limited.map_err(|e| IpcError::spawn("limits of the process", &e))?;
+    if let Some(tokens) = &tokens {
+        suspended
+            .lend(&tokens.lent)
+            .map_err(|e| IpcError::spawn("confinement: the token the helper borrows", &e))?;
+    }
     let process = suspended
         .resume()
         .map_err(|e| IpcError::spawn("the first thread of the helper", &e))?;

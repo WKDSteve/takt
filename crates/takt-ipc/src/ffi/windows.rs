@@ -14,12 +14,16 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, GetTokenInformation,
-    SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser, WinNullSid,
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
+    GetLengthSid, GetTokenInformation, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE,
+    WinLowLabelSid, WinNullSid,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
@@ -34,10 +38,11 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    OpenProcessToken, OpenThreadToken, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, SetThreadToken, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: the handles a new process inherits, and no other.
@@ -207,6 +212,19 @@ impl Suspended {
         self.process.as_ref()
     }
 
+    /// Lends `token` to the first thread of the process: until the thread gives it up, it acts
+    /// as that token says and not as the token of its process does. The thread gets no handle
+    /// to it, and the one of this process may be closed after the call.
+    pub(crate) fn lend(&self, token: &Token) -> io::Result<()> {
+        let thread: HANDLE = self.thread.as_raw_handle();
+        // SAFETY: `thread` is the handle of the first thread from its start, which may set the
+        // token of the thread and lives across the call; `token` is a live impersonation token.
+        if unsafe { SetThreadToken(&raw const thread, token.raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Lets the process run.
     pub(crate) fn resume(mut self) -> io::Result<Process> {
         // SAFETY: the handle of the first thread of the process, from its start.
@@ -286,14 +304,111 @@ fn token_information(token: &Token, class: TOKEN_INFORMATION_CLASS) -> io::Resul
     Ok(buffer)
 }
 
-/// The token of this process, to make restricted ones from.
-fn own_token() -> io::Result<Token> {
+/// The token of this process, opened for `access`.
+fn own_token(access: u32) -> io::Result<Token> {
     let mut raw = ptr::null_mut();
     // SAFETY: the pseudo handle of this process is always valid; `raw` is valid for a write.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &raw mut raw) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Token::own(raw))
+}
+
+/// A SID the system knows by a number, in a buffer large enough for any SID
+/// (`SECURITY_MAX_SID_SIZE` is 68 bytes) and aligned for one.
+fn well_known_sid(which: WELL_KNOWN_SID_TYPE) -> io::Result<[u32; 17]> {
+    let mut sid = [0u32; 17];
+    let mut len =
+        u32::try_from(size_of_val(&sid)).map_err(|_| io::Error::other("size of a SID"))?;
+    // SAFETY: the buffer is `len` bytes, valid for a write; no domain SID is needed.
     let ok = unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+        CreateWellKnownSid(
+            which,
+            ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sid)
+}
+
+/// What a confined helper is started with.
+pub(crate) struct Tokens {
+    /// The token of the process ([`locked_token`]).
+    pub(crate) locked: Token,
+    /// The token its first thread borrows until the helper has loaded its libraries
+    /// ([`lent_token`]).
+    pub(crate) lent: Token,
+}
+
+/// Both tokens of a confined helper, made from the token of this process.
+pub(crate) fn tokens() -> io::Result<Tokens> {
+    let own = own_token(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY)?;
+    Ok(Tokens {
+        locked: locked_token(&own)?,
+        lent: lent_token(&own)?,
+    })
+}
+
+/// The user and the groups of `token`: the buffers the system filled, which the SIDs point
+/// into, and the entries themselves (the groups, then the user).
+struct Identities {
+    _groups: Vec<u64>,
+    _user: Vec<u64>,
+    entries: Vec<SID_AND_ATTRIBUTES>,
+}
+
+fn identities(token: &Token) -> io::Result<Identities> {
+    let groups = token_information(token, TokenGroups)?;
+    let user = token_information(token, TokenUser)?;
+    // SAFETY: the system wrote a `TOKEN_GROUPS` to the start of the buffer, which is aligned for
+    // it; the array behind it has `GroupCount` entries and lies in the same buffer.
+    let listed = unsafe {
+        let head = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        std::slice::from_raw_parts(
+            (&raw const (*head).Groups).cast::<SID_AND_ATTRIBUTES>(),
+            (*head).GroupCount as usize,
+        )
+    };
+    let mut entries = listed.to_vec();
+    // SAFETY: the system wrote a `TOKEN_USER` to the start of the buffer, which is aligned for it.
+    entries.push(unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User });
+    Ok(Identities {
+        _groups: groups,
+        _user: user,
+        entries,
+    })
+}
+
+/// A restricted version of `token` without its privileges (but the one to pass through
+/// directories): `deny` are good for refusals only, and what the token is granted, each of
+/// `restricting` must be granted too.
+fn restricted(
+    token: &Token,
+    deny: &[SID_AND_ATTRIBUTES],
+    restricting: &[SID_AND_ATTRIBUTES],
+) -> io::Result<Token> {
+    let count = |list: &[SID_AND_ATTRIBUTES]| {
+        u32::try_from(list.len()).map_err(|_| io::Error::other("identities of the token"))
+    };
+    let mut raw = ptr::null_mut();
+    // SAFETY: `token` is a live token that may be duplicated; both arrays have the lengths given
+    // and their SIDs are kept alive by the caller across the call; no privilege is named (the
+    // flag takes them all); `raw` is valid for a write.
+    let ok = unsafe {
+        CreateRestrictedToken(
+            token.raw(),
+            DISABLE_MAX_PRIVILEGE,
+            count(deny)?,
+            deny.as_ptr(),
+            0,
+            ptr::null(),
+            count(restricting)?,
+            restricting.as_ptr(),
             &raw mut raw,
         )
     };
@@ -308,70 +423,53 @@ fn own_token() -> io::Result<Token> {
 /// and one restricting identity that owns nothing (the null SID). The system grants such a token
 /// what both its ordinary identities and its restricting ones are granted, so nothing that is
 /// opened by a name opens: no file, no key of the registry, no named object.
-// Used by the start of a helper from the next step on (the token to borrow comes with it).
-#[allow(dead_code)]
-pub(crate) fn locked_token() -> io::Result<Token> {
-    let own = own_token()?;
-    let groups = token_information(&own, TokenGroups)?;
-    let user = token_information(&own, TokenUser)?;
-    // SAFETY: the system wrote a `TOKEN_GROUPS` to the start of the buffer, which is aligned for
-    // it; the array behind it has `GroupCount` entries and lies in the same buffer.
-    let groups = unsafe {
-        let head = groups.as_ptr().cast::<TOKEN_GROUPS>();
-        std::slice::from_raw_parts(
-            (&raw const (*head).Groups).cast::<SID_AND_ATTRIBUTES>(),
-            (*head).GroupCount as usize,
-        )
-    };
-    // SAFETY: the system wrote a `TOKEN_USER` to the start of the buffer, which is aligned for it.
-    let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User };
-    let deny: Vec<SID_AND_ATTRIBUTES> = groups
+fn locked_token(own: &Token) -> io::Result<Token> {
+    let identities = identities(own)?;
+    let deny: Vec<SID_AND_ATTRIBUTES> = identities
+        .entries
         .iter()
         // The integrity level cannot be denied, and the logon session is what the desktop and
         // the window station of the user are granted to.
-        .filter(|group| group.Attributes & (GROUP_INTEGRITY | GROUP_LOGON_ID) == 0)
-        .chain(std::iter::once(&user))
+        .filter(|entry| entry.Attributes & (GROUP_INTEGRITY | GROUP_LOGON_ID) == 0)
         .map(|entry| SID_AND_ATTRIBUTES {
             Sid: entry.Sid,
             Attributes: 0,
         })
         .collect();
-    // Large enough for any SID (`SECURITY_MAX_SID_SIZE` is 68 bytes), aligned.
-    let mut null_sid = [0u32; 17];
-    let mut null_len =
-        u32::try_from(size_of_val(&null_sid)).map_err(|_| io::Error::other("size of a SID"))?;
-    // SAFETY: the buffer is `null_len` bytes, valid for a write; no domain SID is needed.
-    let ok = unsafe {
-        CreateWellKnownSid(
-            WinNullSid,
-            ptr::null_mut(),
-            null_sid.as_mut_ptr().cast(),
-            &raw mut null_len,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let mut null_sid = well_known_sid(WinNullSid)?;
     let restricting = [SID_AND_ATTRIBUTES {
         Sid: null_sid.as_mut_ptr().cast(),
         Attributes: 0,
     }];
-    let deny_count =
-        u32::try_from(deny.len()).map_err(|_| io::Error::other("groups of the token"))?;
+    restricted(own, &deny, &restricting)
+}
+
+/// The token the first thread of a confined helper borrows: what this process may open, it may
+/// open (its libraries, to begin with), but it has no privileges. It is a restricted token too,
+/// with the user and every group as its restricting identities, because the system lets a
+/// process with a restricted token borrow no other kind.
+fn lent_token(own: &Token) -> io::Result<Token> {
+    let identities = identities(own)?;
+    let restricting: Vec<SID_AND_ATTRIBUTES> = identities
+        .entries
+        .iter()
+        .filter(|entry| entry.Attributes & GROUP_INTEGRITY == 0)
+        .map(|entry| SID_AND_ATTRIBUTES {
+            Sid: entry.Sid,
+            Attributes: 0,
+        })
+        .collect();
+    let same_access = restricted(own, &[], &restricting)?;
     let mut raw = ptr::null_mut();
-    // SAFETY: `own` is a live token that may be duplicated; `deny` and `restricting` are arrays
-    // of the lengths given whose SIDs live in `groups`, `user` and `null_sid` across the call;
-    // no privilege is named (the flag takes them all); `raw` is valid for a write.
+    // SAFETY: `same_access` is a live token that may be duplicated; no security attributes;
+    // `raw` is valid for a write.
     let ok = unsafe {
-        CreateRestrictedToken(
-            own.raw(),
-            DISABLE_MAX_PRIVILEGE,
-            deny_count,
-            deny.as_ptr(),
-            0,
+        DuplicateTokenEx(
+            same_access.raw(),
+            TOKEN_IMPERSONATE | TOKEN_QUERY,
             ptr::null(),
-            1,
-            restricting.as_ptr(),
+            SecurityImpersonation,
+            TokenImpersonation,
             &raw mut raw,
         )
     };
@@ -379,6 +477,69 @@ pub(crate) fn locked_token() -> io::Result<Token> {
         return Err(io::Error::last_os_error());
     }
     Ok(Token::own(raw))
+}
+
+/// What a helper does to itself when it is asked to confine itself: the integrity level of its
+/// process goes to low (nothing of the user is written to, whatever its access list says), and
+/// the thread gives up the token it borrowed for the start. From then on the token of the
+/// process counts ([`locked_token`], when the parent started it so). The order matters: the
+/// token of the process is opened as the borrowed one allows.
+///
+/// To be called on the first thread, the only one that borrowed. An error means the helper is
+/// not confined and must not go on.
+pub(crate) fn confine() -> io::Result<()> {
+    {
+        let own = own_token(TOKEN_ADJUST_DEFAULT)?;
+        let mut low = well_known_sid(WinLowLabelSid)?;
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low.as_mut_ptr().cast(),
+                Attributes: GROUP_INTEGRITY,
+            },
+        };
+        // SAFETY: `low` holds a valid SID the system just made.
+        let sid_len = unsafe { GetLengthSid(low.as_mut_ptr().cast()) };
+        let len = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>())
+            .ok()
+            .and_then(|len| len.checked_add(sid_len))
+            .ok_or_else(|| io::Error::other("size of the integrity label"))?;
+        // SAFETY: `own` is the live token of this process, opened to change its defaults;
+        // `label` is the structure the class names and points at a SID that lives across the
+        // call.
+        let ok = unsafe {
+            SetTokenInformation(
+                own.raw(),
+                TokenIntegrityLevel,
+                (&raw const label).cast(),
+                len,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // `own` closes here: no handle to a token stays open in the helper.
+    }
+    // SAFETY: the call takes the borrowed token off the calling thread and has no other effect;
+    // without one it does nothing.
+    if unsafe { RevertToSelf() } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // It must be gone: asking for it has to fail with "the thread has no token".
+    let mut raw = ptr::null_mut();
+    // SAFETY: the pseudo handle of this thread is always valid; `raw` is valid for a write.
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut raw) };
+    if ok != 0 {
+        drop(Token::own(raw));
+        return Err(io::Error::other("the thread still has the borrowed token"));
+    }
+    // SAFETY: reads the error of the call above on this thread.
+    let error = unsafe { GetLastError() };
+    if error != ERROR_NO_TOKEN {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(error).unwrap_or(i32::MAX),
+        ));
+    }
+    Ok(())
 }
 
 fn nul_free(text: &OsStr) -> io::Result<()> {
@@ -525,10 +686,16 @@ pub(crate) fn start_suspended(
         let name = application
             .as_ref()
             .map_or(ptr::null(), |name| name.as_ptr());
-        let flags = CREATE_NO_WINDOW
-            | CREATE_SUSPENDED
-            | CREATE_UNICODE_ENVIRONMENT
-            | EXTENDED_STARTUPINFO_PRESENT;
+        // A process with a token has no console at all: the hidden one a console program gets
+        // otherwise is an object of the user, which a token that opens nothing cannot attach
+        // to, and the program would end before `main` (0xC0000142). Its three pipes are enough.
+        let console = if token.is_some() {
+            DETACHED_PROCESS
+        } else {
+            CREATE_NO_WINDOW
+        };
+        let flags =
+            console | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
         // SAFETY: for both calls: `name` (when given) and `line` end in a NUL and live across the
         // call, `line` is writable as the call demands; `startup` is the extended structure the
         // flag announces, with a live attribute list; environment and directory are those of
@@ -629,10 +796,13 @@ mod tests {
 
         let before = OPEN_TOKENS.load(Ordering::Relaxed);
         {
-            let token = locked_token().unwrap();
+            let Tokens {
+                locked: token,
+                lent,
+            } = tokens().unwrap();
             // SAFETY: a live token that may be queried.
             assert_ne!(unsafe { IsTokenRestricted(token.raw()) }, 0);
-            assert_eq!(OPEN_TOKENS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(OPEN_TOKENS.load(Ordering::Relaxed), before + 2);
 
             let (stdin, _stdin_ours) = pipe().unwrap();
             let (_stdout_ours, stdout) = pipe().unwrap();
@@ -647,6 +817,7 @@ mod tests {
             // This test program, which never runs an instruction: dropping it ends it.
             let me = std::env::current_exe().unwrap();
             let suspended = start_suspended(&me, &[], stdio, &[], Some(&token)).unwrap();
+            suspended.lend(&lent).unwrap();
             assert!(suspended.process().is_some());
         }
         assert_eq!(OPEN_TOKENS.load(Ordering::Relaxed), before);

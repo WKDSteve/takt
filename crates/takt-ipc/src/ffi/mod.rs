@@ -19,13 +19,22 @@ pub(crate) use shm::SharedMemory;
 
 /// Gives up what a helper does not need, as far as this system has a way, and says what holds.
 /// Called by a helper that has one thread, before it reads anything foreign.
-pub(crate) fn confine() -> crate::message::Confinement {
+///
+/// An error means that the helper could not give up what it was started to give up (Windows: the
+/// token it borrowed): it must not go on. A layer this system or kernel does not have is no
+/// error; it is missing from what the helper says.
+pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
     #[cfg(target_os = "linux")]
     {
-        linux::confine()
+        Ok(linux::confine())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        crate::message::Confinement::NONE
+        windows::confine()?;
+        Ok(crate::message::Confinement::NONE)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Ok(crate::message::Confinement::NONE)
     }
 }

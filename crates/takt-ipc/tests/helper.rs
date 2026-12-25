@@ -546,7 +546,7 @@ fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
 
 // Where this crate has no way yet, a helper that is asked says that nothing holds: the request
 // is never answered by silence.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn a_helper_says_that_nothing_holds_where_there_is_no_way_yet() {
     let (report, confinement, _was_made) = escapes(true);

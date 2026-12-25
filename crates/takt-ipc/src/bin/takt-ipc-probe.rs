@@ -128,7 +128,11 @@ fn main() -> ExitCode {
                 beside.push(".made");
                 std::fs::write(beside, b"made by the probe").is_ok()
             });
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
+            // A helper with a locked token (Windows) cannot even start the socket library, and
+            // the standard library panics over that: this is a refusal like any other.
+            let socket =
+                std::panic::catch_unwind(|| std::net::UdpSocket::bind("127.0.0.1:0").is_ok())
+                    .unwrap_or(false);
             let started = std::env::current_exe()
                 .and_then(|me| std::process::Command::new(me).arg("nothing").status())
                 .is_ok();
