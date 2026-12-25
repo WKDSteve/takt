@@ -486,7 +486,8 @@ Was die Läufe zeigen, alles unter Last:
   und in der Reihe oben war sie dort schlechter (vermutlich fehlt dem Decoder-Hilfsprozess die Prozessorzeit, er
   läuft mit normaler Priorität). Entschieden für die
   Echtzeitpriorität, weil sie einem Pfad hilft, der den Film schafft, und die Vorgabe aus Phase 0 ist (der
-  Decoder-Thread übernimmt die Priorität des Füll-Threads); auf einer ruhigen Maschine mit `--load 12` zu bestätigen.
+  Decoder-Thread übernimmt die Priorität des Füll-Threads); auf einer ruhigen Maschine mit `--load 12` zu bestätigen
+  (`--seconds 30 --paths own`: die Nebenlast ist auf fünf Minuten begrenzt, `--load-limit`).
 
 Nicht gemessen: eine ruhige Maschine, fünf Minuten je Lauf, das Fenster (Rendern, GPU, echter Bildschirm), `mpv` selbst
 (`--mpv` öffnet ein Fenster), ein Ausgabegerät, das alte Testgerät, Linux und macOS (dort misst das Skript keine

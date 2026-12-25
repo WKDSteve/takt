@@ -43,7 +43,10 @@ holds the median of the runs with the smallest and the largest value behind it.
   The row also names the processor time of the whole process tree (the player and its helper processes, sampled four
   times a second) as a share of all logical processors, what else ran on the machine in that time, and the side load
   asked for with `--load N` (N busy processes of this script). A number measured on a busy machine says so in its
-  row; it is no number for a gate. `--raw FILE` appends one JSON line per run, with everything the row is made of.
+  row; it is no number for a gate. The side load takes the processor from everything else on the machine, so it is
+  bounded: a measurement that would take longer than `--load-limit` seconds (default 300) is refused, the busy
+  processes end by themselves at that limit, and at once when this script ends, also when it is killed.
+  `--raw FILE` appends one JSON line per run, with everything the row is made of.
   The processor time is read on Windows only; elsewhere the cells say "nicht gemessen".
 
   `--clips DIR` is the file mode over the three clips of `scripts/ab-clips.py` (1080p60 H.264, 4K60 HEVC 10 bit,
@@ -73,6 +76,31 @@ HEADER = (
     "| Datum | Hardware | Quelle | Pfad | Anzeige | Mittel | p99 | wiederholt/min | erwartet/min | verworfen/min |\n"
     "|---|---|---|---|---|---|---|---|---|---|"
 )
+
+
+# A busy process: it ends at its limit, and as soon as nobody holds the other end of its input, which the system
+# closes with the script, however that ends.
+BUSY = """
+import os, sys, threading, time
+
+def watch():
+    os.read(0, 1)
+    os._exit(0)
+
+threading.Thread(target=watch, daemon=True).start()
+end = time.monotonic() + float(sys.argv[1])
+while time.monotonic() < end:
+    pass
+# At once: the interpreter would trip over the thread that still reads.
+os._exit(0)
+"""
+
+
+def start_load(count, limit):
+    """`count` busy processes for `limit` seconds at most."""
+    return [
+        subprocess.Popen([sys.executable, "-c", BUSY, str(limit)], stdin=subprocess.PIPE) for _ in range(count)
+    ]
 
 
 def fraction(text):
@@ -382,9 +410,8 @@ def measure_files(args, date):
     if len(args.fps) not in (1, len(args.file)):
         raise SystemExit("--file: --fps takes one rate for all files or one per file")
     rates = args.fps * len(args.file) if len(args.fps) == 1 else args.fps
-    busy = [
-        subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(args.load)
-    ]
+    until = time.monotonic() + args.load_limit
+    busy = start_load(args.load, args.load_limit)
     failed = False
     try:
         if args.load:
@@ -400,6 +427,10 @@ def measure_files(args, date):
                     command += ["--mpv-early", str(args.mpv_early)]
                 runs = []
                 for number in range(args.runs):
+                    if args.load and time.monotonic() + args.seconds > until:
+                        print(f"ab-measure: {path} {file} run {number + 1}: over --load-limit", file=sys.stderr)
+                        failed = True
+                        break
                     result, why = run_file(command, dict(os.environ))
                     if result is None:
                         print(f"ab-measure: {path} {file} run {number + 1}: {why}", file=sys.stderr)
@@ -448,10 +479,17 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg", help="--clips: ffmpeg binary that makes them (default: from PATH)")
     parser.add_argument("--runs", type=int, default=3, help="file mode: runs per file and path (default 3)")
     parser.add_argument("--load", type=int, default=0, help="file mode: busy processes next to every run (default 0)")
+    parser.add_argument(
+        "--load-limit", type=int, default=300, help="seconds the busy processes live at most, all runs together"
+    )
     parser.add_argument("--raw", help="file mode: append one JSON line per run to this file")
     args = parser.parse_args()
     if not all(re.fullmatch(r"\d+(/\d+)?", rate) for rate in args.fps + args.hz):
         parser.error("--fps and --hz take rates as N or N/D")
+    files = len(args.file) if args.file else 3 if args.clips else 0
+    needed = files * len(args.paths) * args.runs * args.seconds
+    if args.load > 0 and needed > args.load_limit:
+        parser.error(f"--load: the runs take {needed} s, --load-limit is {args.load_limit} s")
 
     # The rows hold umlauts; a Windows console or pipe would take its own code page.
     sys.stdout.reconfigure(encoding="utf-8")
