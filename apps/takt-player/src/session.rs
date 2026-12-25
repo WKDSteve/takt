@@ -36,7 +36,7 @@ use takt_audio::OutputStats;
 use takt_backend::{BackendStats, NullBackend, Pattern, SeekMode, VideoBackend};
 use takt_clock::{AudioMasterClock, Clock, SeekableClock, SystemMonotonic};
 use takt_core::{
-    ColorPrimaries, ColorRange, FrameMeta, PixelFormat, PooledFrame, Rational, Timestamp,
+    ColorPrimaries, ColorRange, FrameMeta, PixelFormat, PooledFrame, Rational, Source, Timestamp,
     TransferFunction,
 };
 
@@ -244,7 +244,7 @@ fn test_source() -> NullBackend {
         TEST_POOL_FRAMES,
     );
     // NullBackend opens any name.
-    let _ = backend.open("null://motion");
+    let _ = backend.open(&Source::named("null://motion"));
     backend
 }
 
@@ -766,14 +766,14 @@ impl Session {
             return Err("no such file".to_owned());
         }
         let options = own_options(self.helpers.as_deref())?;
-        let name = path.to_string_lossy().into_owned();
+        let source = Source::file(path);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("takt-open".to_owned())
             .spawn(move || {
                 let mut backend = SoftwareBackend::new(options);
                 let opened = backend
-                    .open(&name)
+                    .open(&source)
                     .map(|info| (backend, info))
                     .map_err(|e| e.to_string());
                 if let Ok((backend, _)) = &opened {
@@ -887,12 +887,12 @@ impl Session {
         self.resume_millis = None;
         #[cfg(takt_libmpv)]
         {
-            let name = path.to_string_lossy();
+            let asked = Source::file(path);
             // Subtitles that waited belong to the file asked for before.
             self.wanted_subtitles.clear();
             match (&mut self.kind, &mut self.pending) {
                 (Kind::File(file), _) => {
-                    file.source.begin_open(&name).map_err(|e| e.to_string())?;
+                    file.source.begin_open(&asked).map_err(|e| e.to_string())?;
                     file.duration_millis = 0;
                     file.size = None;
                     file.color = None;
@@ -902,7 +902,7 @@ impl Session {
                 // The backend that is opening already takes the new file: it
                 // is not dropped while mpv may still be busy with the old one.
                 (Kind::Test(_) | Kind::Own(_), Some(Pending::Fresh(source))) => {
-                    source.begin_open(&name).map_err(|e| e.to_string())?;
+                    source.begin_open(&asked).map_err(|e| e.to_string())?;
                 }
                 (Kind::Test(_) | Kind::Own(_), _) => {
                     let config = Config {
@@ -916,7 +916,7 @@ impl Session {
                     };
                     let time = Arc::clone(&self.time) as Arc<dyn takt_clock::MonotonicSource>;
                     let mut source = MpvBackend::new(config, time).map_err(|e| e.to_string())?;
-                    source.begin_open(&name).map_err(|e| e.to_string())?;
+                    source.begin_open(&asked).map_err(|e| e.to_string())?;
                     self.pending = Some(Pending::Fresh(Box::new(source)));
                 }
             }
@@ -936,7 +936,7 @@ impl Session {
                 return Err("no test picture".to_owned());
             };
             test.source
-                .open(&path.to_string_lossy())
+                .open(&Source::file(path))
                 .map_err(|e| e.to_string())?;
             self.seek_to(0);
             self.finished = Some(Ok(()));

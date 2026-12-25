@@ -1,9 +1,7 @@
 # Quellen-API (Entwurf)
 
-Stand: Entwurf. Nichts davon ist im Player gebaut; die Umsetzung kommt nach Gate 0
-(`takt/quellen-api-externe-quellen`). Das Dokument steht jetzt, damit Lieferanten wie streamtap gegen eine feste
-Schnittstelle bauen können. Heute kennt takt nur `VideoBackend::open(&mut self, source: &str)` und
-`MediaInfo { duration, seekable }`, also keine wachsende Quelle.
+Stand: Die Typen gibt es (`takt-core`, Modul `source`), Dateien laufen über sie. Eine Live-Quelle öffnet noch kein Backend: Sie
+wird mit `Unsupported` abgelehnt. Das folgt nach Gate 0 (`takt/quellen-api-externe-quellen`).
 
 Hintergrund der Entscheidung: `takt/ROADMAP/reports/2026-10-31_streamtap-integration.md` im Vault.
 
@@ -28,42 +26,21 @@ Rahmen zuerst baut, baut ihn für beide.
 
 | Typ | Was es ist | Beispiel |
 |---|---|---|
-| `File` | eine lokale Datei, fertig oder wachsend | `D:\mitschnitt.mkv` |
-| `Uri` | eine lokale URL eines Standardstroms, ohne Geheimnis darin | `http://127.0.0.1:8123/session/42.mp4` |
-| `Provider` | ein Hilfsprozess, der über das Protokoll unten liefert | streamtap, yt-dlp, eine Capture-Karte |
+| `File` | eine lokale Datei | `D:\mitschnitt.mkv` |
+| `Live` | ein Strom, den ein anderes Programm auf diesem Rechner ausgibt, während er wächst: Adresse und Token | `http://127.0.0.1:8123/session/42.mp4` |
+| `Named` | ein Name, den das Backend selbst kennt; nur für Messläufe und Tests | `null://motion` |
 
-Eine entfernte URL ist in diesem Entwurf keine Quelle; `Uri` meint Loopback.
+Eine entfernte URL ist keine Quelle. `LoopbackUrl` nimmt nur `http://127.0.0.1` und `http://[::1]`, beide mit Port, und
+kein `localhost`: Den Namen kann das System auf einen anderen Rechner auflösen. Das Token (`BearerToken`) steht nie in der
+Adresse und erscheint weder in `Debug` noch in einem Fehlertext.
 
-## Typ-Skizze
-
-Nur hier, nicht im Code. Zeiten sind `Timestamp`, nie `f64`.
-
-```rust
-pub enum Source {
-    File { path: PathBuf, growing: bool },
-    Uri { url: LoopbackUrl },
-    Provider { program: ProviderId, session: SessionId },
-}
-
-pub struct MediaInfo {
-    /// Bei einer wachsenden Quelle die bisherige Länge, sie wird nachgeführt.
-    pub duration: Option<Timestamp>,
-    pub seekable: bool,
-    /// Die Quelle wird noch länger.
-    pub growing: bool,
-    /// Wohin gesprungen werden kann; bei Timeshift kleiner als `0..duration`.
-    pub seekable_range: Option<Range<Timestamp>>,
-}
-
-pub enum Marker {
-    /// Hier fehlen Daten; der Player zeigt die Lücke und springt nicht stumm darüber.
-    Gap { at: Timestamp, length: Timestamp },
-    Chapter { at: Timestamp, title: String },
-    QualityChange { at: Timestamp, width: u32, height: u32, bitrate: Option<u64> },
-}
-```
+`MediaInfo` sagt mit `growing`, ob die Quelle noch länger wird, und mit `seekable_range`, wohin gesprungen werden kann, wenn das
+weniger ist als die ganze Quelle. `Marker` beschreibt, was ein Lieferant über eine Stelle sagt: Lücke, Kapitel, Qualitätswechsel.
 
 ## Provider-Protokoll
+
+> Überholt: takt nimmt als Protokoll des ersten Lieferanten die Capture-API von streamtap und baut keine zweite Fassade
+> (entschieden am 2026-12-25). Der Abschnitt wird mit dem Abnehmer der Capture-API ersetzt und ist bis dahin nur der alte Entwurf.
 
 Jede Nachricht ist JSON in einem Rahmen mit Länge vorweg. Unbekannte Felder werden ignoriert, eine unbekannte Nachricht
 beantwortet die Gegenseite mit `error` und läuft weiter.

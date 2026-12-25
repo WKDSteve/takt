@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use takt_backend::VideoBackend;
 use takt_clock::{Clock, SystemMonotonic};
-use takt_core::Rational;
+use takt_core::{Rational, Source};
 
 pub use backend::{Config, Early, MpvBackend, Sound, Sources, Track};
 
@@ -149,7 +149,13 @@ pub fn measure(
     };
     let mut backend = MpvBackend::new(config, Arc::new(SystemMonotonic::new()))
         .map_err(|e| format!("libmpv: {e}"))?;
-    let info = backend.open(source).map_err(|e| format!("{source}: {e}"))?;
+    // The caller wrote it: a file when there is one of that name, else something mpv knows.
+    let asked = if std::path::Path::new(source).is_file() {
+        Source::file(source)
+    } else {
+        Source::named(source)
+    };
+    let info = backend.open(&asked).map_err(|e| format!("{source}: {e}"))?;
     let video = info
         .video
         .ok_or_else(|| format!("{source}: no picture to measure"))?;

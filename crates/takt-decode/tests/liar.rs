@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use takt_backend::VideoBackend;
 use takt_clock::Clock;
-use takt_core::{Rational, Timestamp};
+use takt_core::{Rational, Source, Timestamp};
 use takt_decode::proto::{
     self, Config, Configured, FrameHead, MAX_DIMENSION, WireFormat, end_tail, parse_packet,
     status_record,
@@ -581,7 +581,7 @@ fn the_software_backend_reports_the_lie_once_and_is_at_the_end() {
     )
     .expect("source file");
     let mut backend = SoftwareBackend::new(BackendOptions::in_dir(&dir));
-    backend.open(source.to_str().expect("utf-8 path")).unwrap();
+    backend.open(&Source::file(&source)).unwrap();
     let deadline = Instant::now() + PATIENT;
     let err = loop {
         match backend.next_frame(&Still) {

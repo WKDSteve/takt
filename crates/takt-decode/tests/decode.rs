@@ -170,7 +170,7 @@ mod with_ffmpeg {
 
     use takt_backend::{SeekMode, VideoBackend};
     use takt_clock::{Clock, ManualMonotonic, MonotonicSource, WallClock};
-    use takt_core::{PixelFormat, PooledFrame, Timestamp, VideoFrame};
+    use takt_core::{PixelFormat, PooledFrame, Source, Timestamp, VideoFrame};
     use takt_decode::{BackendOptions, Decoded, Layout, Next, Sent, SoftwareBackend, proto};
     use takt_demux::{Demuxer, Event};
 
@@ -842,7 +842,7 @@ mod with_ffmpeg {
         for (name, decoder, width, height, sample) in CLIPS {
             let wanted = reference(&clip(name), width, height, sample);
             let mut backend = backend();
-            let info = backend.open(clip(name).to_str().unwrap()).unwrap();
+            let info = backend.open(&Source::file(clip(name))).unwrap();
             assert_eq!(info.frame_rate, Rational::new(25, 1), "{name}");
             assert_eq!(info.frame_duration_nanos(), Some(40_000_000), "{name}");
             let meta = info.video.unwrap();
@@ -890,7 +890,7 @@ mod with_ffmpeg {
         let (name, _, width, height, sample) = CLIPS[1];
         let wanted = reference(&clip(name), width, height, sample);
         let mut backend = backend();
-        backend.open(clip(name).to_str().unwrap()).unwrap();
+        backend.open(&Source::file(clip(name))).unwrap();
         let clock = Still(std::sync::atomic::AtomicI64::new(0));
         assert!(due(&mut backend, &clock).is_some());
         // 1.21 s lies between two pictures: the next one (1.24 s) is the picture of the jump, and
@@ -931,7 +931,7 @@ mod with_ffmpeg {
     fn a_clock_that_ran_ahead_makes_the_backend_drop_what_is_late() {
         let (name, ..) = CLIPS[2];
         let mut backend = backend();
-        backend.open(clip(name).to_str().unwrap()).unwrap();
+        backend.open(&Source::file(clip(name))).unwrap();
         let time = Arc::new(ManualMonotonic::new());
         let clock = WallClock::new(Arc::clone(&time) as Arc<dyn MonotonicSource>);
         let first = due(&mut backend, &clock).unwrap();
@@ -975,7 +975,7 @@ mod with_ffmpeg {
         options.decode.pool_frames = 3;
         options.queue = 1;
         let mut backend = SoftwareBackend::new(options);
-        backend.open(clip(name).to_str().unwrap()).unwrap();
+        backend.open(&Source::file(clip(name))).unwrap();
         let clock = Still(std::sync::atomic::AtomicI64::new(10_000));
         // Everything is due; the caller keeps what it gets.
         let mut held = Vec::new();
@@ -1013,14 +1013,14 @@ mod with_ffmpeg {
         let junk =
             std::env::temp_dir().join(format!("takt-decode-{}-junk.mkv", std::process::id()));
         std::fs::write(&junk, "this is no film\n").unwrap();
-        let err = backend.open(junk.to_str().unwrap()).unwrap_err();
+        let err = backend.open(&Source::file(&junk)).unwrap_err();
         let _ = std::fs::remove_file(&junk);
         assert!(
             matches!(err, takt_core::Error::SourceUnavailable(_)),
             "{err}"
         );
         assert!(backend.is_eof());
-        let err = backend.open("no such file.mkv").unwrap_err();
+        let err = backend.open(&Source::file("no such file.mkv")).unwrap_err();
         assert!(
             matches!(err, takt_core::Error::SourceUnavailable(_)),
             "{err}"
@@ -1033,7 +1033,7 @@ mod with_ffmpeg {
             "format-vp9.webm",
             "pattern-3s.mkv",
         ] {
-            let info = backend.open(clip(name).to_str().unwrap()).unwrap();
+            let info = backend.open(&Source::file(clip(name))).unwrap();
             assert!(info.video.is_some(), "{name}");
             let clock = Still(std::sync::atomic::AtomicI64::new(60_000));
             let mut count = 0;

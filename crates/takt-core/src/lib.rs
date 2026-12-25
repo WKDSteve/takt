@@ -27,6 +27,7 @@ mod audio;
 mod error;
 mod frame;
 mod pixel;
+mod source;
 mod time;
 
 pub use audio::{AudioBuffer, ChannelLayout, SampleFormat};
@@ -36,4 +37,5 @@ pub use pixel::{
     ChromaLocation, ColorDescription, ColorDetail, ColorPrimaries, ColorRange, HdrMetadata,
     MatrixCoefficients, PixelFormat, TransferFunction,
 };
+pub use source::{BearerToken, LiveSource, LoopbackUrl, Marker, Source};
 pub use time::{Rational, Timestamp};
