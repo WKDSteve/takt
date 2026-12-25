@@ -2457,8 +2457,17 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        // The sound plays on all the same. Waited for, not looked at once: how far the clock is
+        // when the pictures are left out depends on how fast the machine reads ahead.
+        while session.now_millis() < 800 {
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(10),
+                "the sound stands at {} ms while nobody asks",
+                session.now_millis()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let before = session.now_millis();
-        assert!(before >= 800, "the sound played on meanwhile");
         // Back: the first picture is the one of now, not one that was decoded while nobody
         // asked. (Not held against the clock after the pass: on a loaded machine the sound
         // of the jump may start before its picture is there.)
