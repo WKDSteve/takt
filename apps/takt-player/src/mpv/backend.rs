@@ -781,11 +781,6 @@ pub struct MpvBackend {
     subtitle_shift: i32,
     sound_line: String,
     clock: Arc<AudioMasterClock>,
-    /// Width and height of the picture as the open file was described,
-    /// `None` without video. The frames carry their own size.
-    size: Option<(u32, u32)>,
-    /// The video changed: look at its size again.
-    refit: bool,
     /// The jump that is on its way.
     jump: Jump,
     /// The file mpv was asked for and has not opened yet.
@@ -1092,8 +1087,6 @@ impl MpvBackend {
             subtitle_shift: 0,
             sound_line,
             clock,
-            size: None,
-            refit: false,
             jump: Jump::Done,
             loading: None,
             open_timeout: OPEN_TIMEOUT,
@@ -1513,12 +1506,15 @@ impl MpvBackend {
         self.probe.loaded();
         self.loaded = true;
         self.eof = false;
-        if let Err(error) = self.fit() {
-            self.loaded = false;
-            self.eof = true;
-            self.fail_open(error);
-            return;
-        }
+        let size = match self.described_size() {
+            Ok(size) => size,
+            Err(error) => {
+                self.loaded = false;
+                self.eof = true;
+                self.fail_open(error);
+                return;
+            }
+        };
         self.probe.ask_and_wait(OPEN_READING, false);
         let duration = self
             .mpv
@@ -1533,7 +1529,7 @@ impl MpvBackend {
                 .double(c"container-fps")
                 .and_then(micros)
                 .and_then(rate_of),
-            video: self.size.map(frame_meta),
+            video: size.map(frame_meta),
             source_color: self.source_color(),
             sample_rate: self
                 .mpv
@@ -1545,18 +1541,18 @@ impl MpvBackend {
         }));
     }
 
-    /// Reads the size of the picture for the description of the file. The
-    /// frames do not depend on it: the render thread sizes each one itself.
+    /// The size of the picture for the description of the file, `None` without
+    /// video. The frames do not depend on it: the render thread sizes each one
+    /// itself, and says when one is beyond 8K. A question to the core, so it is
+    /// asked at the end of an open only, never in a pass (module documentation).
     ///
     /// # Errors
     ///
     /// [`Error::InvalidGeometry`] for a picture beyond 8K, which is not
     /// rendered.
-    fn fit(&mut self) -> takt_core::Result<()> {
-        self.refit = false;
-        self.size = None;
+    fn described_size(&mut self) -> takt_core::Result<Option<(u32, u32)>> {
         let Some(size) = picture_size(|name| self.mpv.int(name)) else {
-            return Ok(());
+            return Ok(None);
         };
         if !ffi::fits(size.0, size.1) {
             return Err(Error::InvalidGeometry {
@@ -1564,8 +1560,7 @@ impl MpvBackend {
                 height: size.1,
             });
         }
-        self.size = Some(size);
-        Ok(())
+        Ok(Some(size))
     }
 
     /// Takes what mpv reported since the last pass.
@@ -1594,7 +1589,6 @@ impl MpvBackend {
                     self.fail_open(Error::Backend("mpv shut down".to_owned()));
                 }
                 Event::Hook { id } => self.on_hook(id),
-                Event::VideoReconfig => self.refit = true,
                 // A file that starts to play says so with the event of a
                 // jump that ended; none was asked for yet.
                 Event::None
@@ -1603,6 +1597,7 @@ impl MpvBackend {
                 | Event::EndFile { .. }
                 | Event::Seek
                 | Event::PlaybackRestart
+                | Event::VideoReconfig
                 | Event::Other => {}
             }
             return;
@@ -1613,7 +1608,9 @@ impl MpvBackend {
                 self.loaded = false;
                 self.jump = Jump::Done;
             }
-            Event::VideoReconfig => self.refit = true,
+            // Not asked for the new size here: the core would answer once the
+            // subtitles are drawn, and the window would wait as long.
+            Event::VideoReconfig => {}
             Event::Hook { id } => self.on_hook(id),
             Event::Seek => {
                 if self.jump == Jump::Asked {
@@ -1728,9 +1725,6 @@ impl VideoBackend for MpvBackend {
     fn next_frame(&mut self, _clock: &dyn Clock) -> takt_core::Result<Option<PooledFrame>> {
         self.pump();
         self.probe.ask_and_wait(PASS_READING, true);
-        if self.refit {
-            self.fit()?;
-        }
         let fault = self
             .shared
             .fault
@@ -2578,6 +2572,9 @@ mod tests {
         let started = Instant::now();
         let mut passes = Vec::new();
         while started.elapsed() < Duration::from_secs(2) && !backend.is_eof() {
+            // mpv says so when it likes, once right after the open: a pass that asked the core
+            // for the new size then waited for the drawing (1.65 s on a busy runner, 2026-12-25).
+            backend.on_event(Event::VideoReconfig);
             let pass = Instant::now();
             let _ = backend.next_frame(clock.as_ref()).unwrap();
             passes.push(pass.elapsed());
