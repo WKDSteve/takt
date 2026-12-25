@@ -88,6 +88,16 @@ fn files(args: &[String]) -> Vec<PathBuf> {
 }
 
 fn main() -> ExitCode {
+    let code = run();
+    // The window is gone. A helper of the own pipeline that hung when its file was closed has a
+    // moment more to exit, and is ended after it; none may outlive the player.
+    if !takt_decode::end_closed(std::time::Duration::from_secs(5)) {
+        eprintln!("takt-player: a helper process did not end in time");
+    }
+    code
+}
+
+fn run() -> ExitCode {
     // Before the first line is written: a window program has no console of its own.
     console::attach_parent();
     // A panic also goes to the log, and without a console into a message window (`startlog`).
