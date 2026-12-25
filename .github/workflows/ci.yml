@@ -176,6 +176,9 @@ jobs:
       - name: Nebenlast des Messskripts endet mit ihm
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_ab_measure.py"
+      - name: Test der Log-Prüfung zum Geräteverlust
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p "test_check_device_loss_log.py"
       - name: Test des Lastlaufs (load.yml)
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_load_test.py"
