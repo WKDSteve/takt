@@ -2442,32 +2442,28 @@ mod tests {
         assert_eq!(opened(&mut session), Ok(()));
         played_to(&mut session, 300);
 
-        // Nobody asks, until the pictures wait for a keyframe.
+        // Nobody asks, until the pictures wait for a keyframe and the sound has played on. Both
+        // at once: the next keyframe of the file ends the waiting, the next picture left out
+        // begins it again, and how far the clock is by then depends on how fast the machine
+        // reads ahead.
         let asked = std::time::Instant::now();
-        loop {
+        let mut left_out = false;
+        let before = loop {
             let Kind::Own(own) = &session.kind else {
                 panic!("the own pipeline plays");
             };
-            if own.source.waits_for_keyframe() {
-                break;
+            let waits = own.source.waits_for_keyframe();
+            left_out |= waits;
+            let now = session.now_millis();
+            if waits && now >= 800 {
+                break now;
             }
             assert!(
-                asked.elapsed() < std::time::Duration::from_secs(4),
-                "no picture was left out"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        // The sound plays on all the same. Waited for, not looked at once: how far the clock is
-        // when the pictures are left out depends on how fast the machine reads ahead.
-        while session.now_millis() < 800 {
-            assert!(
                 asked.elapsed() < std::time::Duration::from_secs(10),
-                "the sound stands at {} ms while nobody asks",
-                session.now_millis()
+                "the clock stands at {now} ms while nobody asks, pictures left out: {left_out}"
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let before = session.now_millis();
+        };
         // Back: the first picture is the one of now, not one that was decoded while nobody
         // asked. (Not held against the clock after the pass: on a loaded machine the sound
         // of the jump may start before its picture is there.)

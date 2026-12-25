@@ -23,6 +23,7 @@ fn options() -> AudioOptions {
     options.limits.exit_grace = std::time::Duration::from_secs(20);
     // Nor is it to matter how long such a machine takes to start one.
     options.limits.handshake = std::time::Duration::from_secs(60);
+    options.open_timeout = std::time::Duration::from_secs(60);
     options
 }
 
@@ -719,9 +720,12 @@ mod with_ffmpeg {
         let helpers = Path::new(env!("CARGO_BIN_EXE_takt-audio-decode-helper"))
             .parent()
             .unwrap();
-        // The demux helper must be there.
-        let _ = demux_options();
-        BackendOptions::in_dir(helpers)
+        let mut backend = BackendOptions::in_dir(helpers);
+        backend.demux = demux_options();
+        backend.audio = options();
+        backend.decode.limits.handshake = Duration::from_secs(60);
+        backend.decode.open_timeout = Duration::from_secs(60);
+        backend
     }
 
     /// What a backend handed out until the end of the film and of its sound.
