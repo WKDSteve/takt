@@ -44,7 +44,9 @@
 //! all of it: it moves packets from the demuxer to the decoder, fetches the pictures and hands
 //! them on through a channel of a few frames. `next_frame` only looks into that channel and at
 //! the clock. The thread is the single owner of both helper processes; ending the backend ends
-//! the thread, and the thread ends the helpers.
+//! the thread, and the thread ends the helpers. That takes a moment, unless a helper just then
+//! closed its output and does not exit: whoever closes the file, the interface, does not wait for
+//! that longer than a tenth of a second. The program does before it ends ([`end_closed`]).
 //!
 //! The pool is larger than the channel, so a consumer that returns its frames never sees the pool
 //! empty; one that holds them makes the decoder wait, and the wait is counted
@@ -998,8 +1000,64 @@ impl Drop for Playing {
             out.rx = audio;
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            leave(thread);
         }
+    }
+}
+
+/// How long closing a file waits for its thread. A thread whose helpers are well ends within
+/// milliseconds, and the file is free again when the caller goes on.
+const CLOSE_GRACE: Duration = Duration::from_millis(100);
+
+/// The threads of closed files that still wait for a helper.
+static CLOSING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn closing() -> std::sync::MutexGuard<'static, Vec<JoinHandle<()>>> {
+    CLOSING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits for the thread of a closed file, but not for long; [`end_closed`] waits for the rest.
+fn leave(thread: JoinHandle<()>) {
+    if ended_within(&thread, CLOSE_GRACE) {
+        let _ = thread.join();
+        return;
+    }
+    let mut closing = closing();
+    closing.retain(|thread| !thread.is_finished());
+    closing.push(thread);
+}
+
+fn ended_within(thread: &JoinHandle<()>, time: Duration) -> bool {
+    let asked = Instant::now();
+    while !thread.is_finished() {
+        if asked.elapsed() >= time {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Waits at most `time` until the helper processes of all closed files are gone, and says whether
+/// they are.
+///
+/// For the end of a program, after its last file is closed: a helper that closed its output and
+/// does not exit is ended by the thread of its file once its grace is over, and the threads end
+/// with the program. Only under Windows does the system end such a helper then.
+pub fn end_closed(time: Duration) -> bool {
+    let asked = Instant::now();
+    loop {
+        // They stay in the list until they have ended: another caller waits for the same.
+        let mut closing = closing();
+        closing.retain(|thread| !thread.is_finished());
+        if closing.is_empty() {
+            return true;
+        }
+        drop(closing);
+        if asked.elapsed() >= time {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1596,6 +1654,36 @@ mod tests {
             }),
             audio: None,
         }
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_thread_that_hangs_but_the_end_of_the_program_does() {
+        // One that ends is waited for: what it held is free when `leave` is back.
+        let held = Arc::new(());
+        let kept = Arc::clone(&held);
+        leave(std::thread::spawn(move || drop(kept)));
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(end_closed(Duration::ZERO), "nothing is left");
+
+        // One that waits for a helper, until it is told.
+        let (tell, told) = std::sync::mpsc::channel::<()>();
+        let kept = Arc::clone(&held);
+        let hanging = std::thread::spawn(move || {
+            let _ = told.recv_timeout(Duration::from_secs(120));
+            drop(kept);
+        });
+        let asked = Instant::now();
+        leave(hanging);
+        assert!(asked.elapsed() < Duration::from_secs(30), "it waited");
+        assert_eq!(Arc::strong_count(&held), 2, "it still hangs");
+        assert!(!end_closed(Duration::from_millis(5)), "and that is said");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(tell);
+        });
+        assert!(end_closed(Duration::from_secs(60)));
+        assert_eq!(Arc::strong_count(&held), 1, "the end came too early");
+        release.join().unwrap();
     }
 
     #[test]

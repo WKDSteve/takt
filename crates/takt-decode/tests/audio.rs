@@ -1025,9 +1025,44 @@ mod with_ffmpeg {
         // The thread works as long as the file is open.
         assert_eq!(*SEEN.lock().unwrap(), ["before takt-decode-pump"]);
         drop(backend);
+        assert!(takt_decode::end_closed(WAIT));
         assert_eq!(
             *SEEN.lock().unwrap(),
             ["before takt-decode-pump", "after takt-decode-pump"]
+        );
+    }
+
+    /// A thread that is held up, as by a helper that does not exit, holds up neither the end of
+    /// its file nor the next one; the end of the program waits for it.
+    #[test]
+    fn a_file_closes_at_once_while_its_thread_hangs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HANGS: AtomicBool = AtomicBool::new(true);
+        static ENDED: AtomicBool = AtomicBool::new(false);
+        fn hang(work: &mut dyn FnMut()) {
+            work();
+            let asked = Instant::now();
+            while HANGS.load(Ordering::Acquire) && asked.elapsed() < 4 * WAIT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ENDED.store(true, Ordering::Release);
+        }
+        let file = film("backend-hang");
+        let mut options = backend_options();
+        options.pump_around = Some(hang);
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(&Source::file(&file)).unwrap();
+        drop(backend);
+        assert!(!ENDED.load(Ordering::Acquire), "closing waited");
+        let mut next = SoftwareBackend::new(backend_options());
+        next.open(&Source::file(&file)).unwrap();
+        assert_eq!(play(&mut next, false).pictures, PICTURES);
+        drop(next);
+        HANGS.store(false, Ordering::Release);
+        assert!(takt_decode::end_closed(WAIT));
+        assert!(
+            ENDED.load(Ordering::Acquire),
+            "the thread was not waited for"
         );
     }
 

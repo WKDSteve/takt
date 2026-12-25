@@ -105,6 +105,7 @@ pub use audio_client::{AUDIO_HELPER_NAME, AudioDecoder, AudioNext, AudioOptions}
 pub use audio_intake::{AudioBlock, AudioStats};
 pub use backend::{
     AudioEvent, AudioTap, AudioTrack, BackendOptions, PictureWatch, PipelineStats, SoftwareBackend,
+    end_closed,
 };
 pub use client::{DecodeError, Decoder, HELPER_NAME, Next, Options, Sent};
 pub use intake::{DecodeStats, Decoded};
