@@ -29,7 +29,7 @@ fn probe(mode: &str) -> HelperCommand {
 /// ended by its watchdog or at the end of the grace period would turn such a test red for nothing.
 fn patient() -> Limits {
     Limits {
-        heartbeat: Duration::from_secs(60),
+        heartbeat: Duration::from_millis(500),
         handshake: Duration::from_secs(60),
         exit_grace: Duration::from_secs(30),
         ..Limits::default()

@@ -604,7 +604,7 @@ impl Guard {
         let state = lock(&self.stderr);
         let (state, _) = self
             .stderr_wake
-            .wait_timeout_while(state, self.exit_grace, |state| !state.done)
+            .wait_timeout_while(state, Duration::from_millis(200), |state| !state.done)
             .unwrap_or_else(PoisonError::into_inner);
         let stderr = tame(String::from_utf8_lossy(&state.tail).trim(), STDERR_TAIL);
         drop(state);
