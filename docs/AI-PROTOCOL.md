@@ -140,7 +140,7 @@ Grenzen, jede vor der Verwendung geprüft:
 | Sprecher | nur mit „hat Sprecher“ 1; sonst muss die Nummer 0 sein |
 | Maske | Seiten 1 bis 8192; genau Breite * Höhe Bytes, ein Byte je Pixel, zeilenweise von oben, 0 = gehört nicht dazu, 255 = gehört dazu |
 | Record | höchstens 4 MiB (eine Maske bis 2048 x 2048); der Ring fasst 8 MiB |
-| Ergebnisse eines Auftrags | höchstens 65 536 |
+| Ergebnisse eines Auftrags | höchstens 65 536, zusammen höchstens 256 MiB (als Records gezählt) |
 | Dauer eines Auftrags | höchstens 10 Minuten |
 | Text eines gescheiterten Auftrags | höchstens 1024 Bytes; Steuerzeichen werden vor der Anzeige ersetzt |
 | reservierte Bytes | 0 |

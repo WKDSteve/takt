@@ -46,12 +46,15 @@ pub struct Options {
     pub job_timeout: Duration,
     /// How many results one job may have. A job with more ends the service.
     pub max_results: usize,
+    /// How many bytes the results of one job may have together, as records. A job with more
+    /// ends the service: what a job found is held in memory until its end.
+    pub max_result_bytes: usize,
 }
 
 impl Options {
     /// The defaults for the service at `helper`: confined, 1 GiB of memory, no processes of its
     /// own, a ring of 8 MiB with records up to 4 MiB (a mask of 2048 x 2048), ten minutes and
-    /// 65 536 results for a job.
+    /// 65 536 results of 256 MiB together for a job.
     #[must_use]
     pub fn new(helper: impl Into<PathBuf>) -> Self {
         Self {
@@ -68,6 +71,7 @@ impl Options {
             describe_timeout: Duration::from_secs(10),
             job_timeout: Duration::from_secs(600),
             max_results: 65_536,
+            max_result_bytes: 256 << 20,
         }
     }
 
@@ -225,6 +229,8 @@ struct Running {
     progress: Option<(u64, u64)>,
     cancelling: bool,
     results: Vec<AiResult>,
+    /// The bytes of the records of `results`.
+    bytes: usize,
 }
 
 /// A running AI service.
@@ -237,6 +243,7 @@ pub struct AiService {
     description: Description,
     job_timeout: Duration,
     max_results: usize,
+    max_result_bytes: usize,
     /// The number of the last job; the next one gets the next number.
     last_job: u32,
     running: Option<Running>,
@@ -294,6 +301,7 @@ impl AiService {
             description,
             job_timeout: options.job_timeout,
             max_results: options.max_results,
+            max_result_bytes: options.max_result_bytes,
             last_job: 0,
             running: None,
             last: State::Idle,
@@ -360,6 +368,7 @@ impl AiService {
             progress: None,
             cancelling: false,
             results: Vec::new(),
+            bytes: 0,
         });
         Ok(())
     }
@@ -428,6 +437,11 @@ impl AiService {
                     }
                     if running.results.len() >= self.max_results {
                         return Err(self.ended(IpcError::Limit("results of one job")));
+                    }
+                    // A record is what a result weighs: its text or its mask and little else.
+                    running.bytes = running.bytes.saturating_add(self.scratch.len());
+                    if running.bytes > self.max_result_bytes {
+                        return Err(self.ended(IpcError::Limit("bytes of the results of one job")));
                     }
                     running.results.push(result);
                 }

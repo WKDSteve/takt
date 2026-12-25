@@ -330,6 +330,21 @@ fn a_job_with_too_many_results_ends_the_service() {
 }
 
 #[test]
+fn a_job_whose_results_weigh_too_much_ends_the_service() {
+    // What a job found is held until its end, and a mask may have megabytes: the count alone
+    // would let a service fill the memory of the program.
+    let mut options = probe("flood");
+    options.max_result_bytes = 4096;
+    let mut service = AiService::start(&options).expect("the probe starts");
+    service
+        .submit(JobKind::Markers, wide())
+        .expect("a job is taken");
+    let reason = until_gone(&mut service);
+    assert_eq!(reason, IpcError::Limit("bytes of the results of one job"));
+    assert_gone(&mut service, &reason);
+}
+
+#[test]
 fn lies_end_the_service() {
     let cases = [
         ("miscount", "count of results"),
