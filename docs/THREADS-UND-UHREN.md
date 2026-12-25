@@ -61,6 +61,7 @@ Ein Video-Frame, das zwei Millisekunden zu spät kommt, sieht niemand. Ein Audio
 | GPU-Submission | wir | soft, framegebunden | Bildwiederholrate |
 | mpv-Render (`takt-mpv-render`, nur mit dem `MpvBackend` der Phase 0) | wir, je Backend einer | soft, framegebunden | die Frist von mpv: 200 ms je Bild |
 | mpv-Probe (`takt-mpv-probe`, nur mit dem `MpvBackend`) | wir, je Backend einer: fragt mpv einmal je Durchlauf des Fensters nach der Position (Anker der Uhr) und alle paar Durchläufe nach den Zählern; das Fenster stößt es nur an und wartet nicht | soft | keine: wartet der Kern (er antwortet nicht, solange libass Untertitel zeichnet), läuft die Uhr vom letzten Anker weiter |
+| mpv-Fragen (`takt-mpv-desk`, nur mit dem `MpvBackend`) | wir, je Backend einer: fragt mpv, was das Fenster nur ab und zu braucht (Spurliste, wo ein Sprung gelandet ist, Farbe der Datei), und setzt den Vorlauf der Bilder; das Fenster nimmt die Antwort, die da ist, und wartet nicht | Batch | keine: eine Antwort von vor einem Sprung, einem Spurwechsel oder einer anderen Datei wird verworfen |
 | UI | die Fensterbibliothek, meist der Haupt-Thread | soft | Bildwiederholrate |
 | Offline-Render-Pool | wir, ab Phase 3 | Batch | keine |
 | Encoder | wir, ab Phase 2 | Batch bis soft | bei Live-Streams die Ausgaberate |

@@ -18,6 +18,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 pub mod backend;
+mod desk;
 mod ffi;
 mod stamp;
 

@@ -28,7 +28,7 @@
 //!   primaries and transfer to BT.709 with the gamma of BT.1886 (through
 //!   zimg, which libmpv is built with). So every frame is BT.709, full
 //!   range, whatever the file is, and its [`FrameMeta`] says that. What the
-//!   file names is told apart from it ([`MpvBackend::source_color`],
+//!   file names is told apart from it ([`MpvBackend::named_color`],
 //!   `MediaInfo::source_color`). HDR is not tone-mapped on this path: what
 //!   is brighter than SDR white is cut off at white, in 8 bit. The tests
 //!   `the_frames_are_bt709_whatever_primaries_the_file_names` and
@@ -90,6 +90,12 @@
 //! on drawing. Test
 //! `subtitles_that_are_costly_to_draw_do_not_hold_up_the_window`.
 //!
+//! What a pass wants only now and then (the tracks for an open menu, where a
+//! jump landed, the colour, the lead) a fourth thread asks for
+//! ([`super::desk`]), and the pass takes the answer that is there. Test
+//! `no_question_of_a_pass_waits_for_costly_subtitles`. Commands of the
+//! person (a jump, a pause, another track) still wait for the core.
+//!
 //! Commands that answer later (`mpv_command_async`) are not used: reading
 //! subtitle files that way froze the core of mpv 0.41 for good while one
 //! thread rendered and asked. `sub-add` waits for mpv (a local file:
@@ -141,6 +147,7 @@ use takt_core::{
     PooledFrame, Rational, Source, Timestamp, TransferFunction,
 };
 
+use super::desk::{self, Desk};
 use super::ffi::{self, Asker, Event, Mpv, Renderer, Target, Waiting, Waker};
 use super::micros;
 use super::stamp::{Reading, Stamper};
@@ -181,8 +188,8 @@ const REFRESH_TRIES: usize = 3;
 const LABEL_CHARS: usize = 60;
 /// The most tracks of one kind a list names, and the most entries of the
 /// track list of mpv looked at for them: a file decides how many it has.
-const LISTED_TRACKS: usize = 32;
-const TRACK_LIST_ENTRIES: i64 = 256;
+pub(super) const LISTED_TRACKS: usize = 32;
+pub(super) const TRACK_LIST_ENTRIES: i64 = 256;
 
 /// The options of every core. No configuration, scripts or network helper of
 /// the user, no window (`vo=libmpv` is the render API), no text of mpv in
@@ -309,7 +316,7 @@ pub struct TrackEntry {
 
 /// What the render thread and the thread that steers share.
 #[derive(Default)]
-struct Shared {
+pub(super) struct Shared {
     /// The newest frame rendered and not yet taken. A frame that is not
     /// taken in time is replaced by the next one and goes back to its pool.
     slot: Mutex<Option<PooledFrame>>,
@@ -331,7 +338,7 @@ struct Shared {
     breaks: AtomicU64,
     /// The lead mpv has now, in microseconds (`video-timing-offset`): how
     /// long before its time a frame is handed out.
-    lead: AtomicU64,
+    pub(super) lead: AtomicU64,
     /// Frames of the pool that are out, as of the last render.
     in_flight: AtomicUsize,
     /// Every frame of the pool was out when a picture waited: it was not
@@ -769,12 +776,16 @@ pub struct MpvBackend {
     probe: Arc<Probe>,
     /// The probe thread, until this backend is dropped.
     prober: Option<JoinHandle<()>>,
+    /// What the desk thread is asked for and knows.
+    desk: Arc<Desk>,
+    /// The desk thread, until this backend is dropped.
+    clerk: Option<JoinHandle<()>>,
     /// The core was made for files: whatever mpv opens is checked
     /// ([`MpvBackend::on_hook`]).
     guard: bool,
     sources: Sources,
     early: Early,
-    /// The lead mpv has now, in microseconds.
+    /// The lead mpv was last asked for, in microseconds.
     early_micros: u32,
     /// How much later than the file says the subtitles are shown, in
     /// milliseconds (negative: earlier).
@@ -807,7 +818,7 @@ fn signed_seconds_text(millis: i32) -> String {
     format!("{sign}{}.{:03}", size / 1_000, size % 1_000)
 }
 
-fn seconds_text(micros: i64) -> String {
+pub(super) fn seconds_text(micros: i64) -> String {
     let micros = micros.max(0);
     format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
@@ -833,7 +844,7 @@ fn rate_of(micro_fps: i64) -> Option<Rational> {
 
 /// The primaries mpv names (`video-params/primaries`). A name Takt has no
 /// type for is unknown, never the nearest one.
-fn primaries_of(name: &str) -> ColorPrimaries {
+pub(super) fn primaries_of(name: &str) -> ColorPrimaries {
     match name {
         "bt.709" => ColorPrimaries::Bt709,
         "bt.601-525" => ColorPrimaries::Bt601Ntsc,
@@ -848,7 +859,7 @@ fn primaries_of(name: &str) -> ColorPrimaries {
 /// The transfer function mpv names (`video-params/gamma`). BT.1886 is the
 /// display side of the BT.709 curve; the pure gammas (2.2, 2.8, ...) and the
 /// camera curves have no type here and are unknown.
-fn transfer_of(name: &str) -> TransferFunction {
+pub(super) fn transfer_of(name: &str) -> TransferFunction {
     match name {
         "bt.1886" => TransferFunction::Bt709,
         "srgb" => TransferFunction::Srgb,
@@ -861,7 +872,7 @@ fn transfer_of(name: &str) -> TransferFunction {
 
 /// The range mpv names (`video-params/colorlevels`). Video is limited
 /// unless it says full.
-fn range_of(name: &str) -> ColorRange {
+pub(super) fn range_of(name: &str) -> ColorRange {
     if name == "full" {
         ColorRange::Full
     } else {
@@ -958,7 +969,7 @@ fn is_plain_file(name: &str) -> bool {
 
 /// Foreign text for a label: no control characters, at most
 /// [`LABEL_CHARS`] characters.
-fn label_text(text: &str) -> String {
+pub(super) fn label_text(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control())
         .take(LABEL_CHARS)
@@ -1061,15 +1072,31 @@ impl MpvBackend {
                 .name("takt-mpv-probe".to_owned())
                 .spawn(move || probe_loop(&asker, &probe, &writer, time.as_ref()))
         };
-        let prober = match prober {
-            Ok(prober) => prober,
-            Err(e) => {
-                // The render thread is running: end it before the core goes.
+        let desk = Arc::new(Desk::default());
+        let clerk = {
+            let (asker, desk, shared) = (mpv.asker(), Arc::clone(&desk), Arc::clone(&shared));
+            std::thread::Builder::new()
+                .name("takt-mpv-desk".to_owned())
+                .spawn(move || desk::desk_loop(&asker, &desk, &shared))
+        };
+        let (prober, clerk) = match (prober, clerk) {
+            (Ok(prober), Ok(clerk)) => (prober, clerk),
+            (prober, clerk) => {
+                // The others are running: end them before the core goes.
                 shared.stop.store(true, Ordering::Release);
                 waker.wake();
+                probe.stop();
+                desk.stop();
                 let _ = thread.join();
+                let mut why = String::new();
+                for started in [prober, clerk] {
+                    match started {
+                        Ok(running) => drop(running.join()),
+                        Err(e) => why = e.to_string(),
+                    }
+                }
                 return Err(Error::Backend(format!(
-                    "the probe thread did not start: {e}"
+                    "a thread that asks mpv did not start: {why}"
                 )));
             }
         };
@@ -1080,6 +1107,8 @@ impl MpvBackend {
             thread: Some(thread),
             probe,
             prober: Some(prober),
+            desk,
+            clerk: Some(clerk),
             guard,
             sources: config.sources,
             early: config.early,
@@ -1111,7 +1140,8 @@ impl MpvBackend {
         &self.sound_line
     }
 
-    /// The lead mpv hands frames out with, in microseconds.
+    /// The lead mpv hands frames out with, in microseconds, as last asked
+    /// for: the desk thread sets it.
     #[must_use]
     pub const fn early_micros(&self) -> u32 {
         self.early_micros
@@ -1146,36 +1176,53 @@ impl MpvBackend {
     /// for a file that says nothing, mpv puts in its own guess (BT.709
     /// primaries). This is not the colour of the frames: those are
     /// BT.709, converted by mpv (module documentation). `None` without a
-    /// picture.
-    pub fn source_color(&mut self) -> Option<ColorDescription> {
-        let primaries = self.mpv.string(c"video-params/primaries")?;
-        let transfer = self.mpv.string(c"video-params/gamma");
-        let range = self.mpv.string(c"video-params/colorlevels");
-        Some(ColorDescription {
-            primaries: primaries_of(&primaries),
-            transfer: transfer.map_or(TransferFunction::Unknown, |name| transfer_of(&name)),
-            range: range.map_or(ColorRange::Limited, |name| range_of(&name)),
-        })
+    /// picture. Waits for the core: for the description of a file that opens;
+    /// a pass takes [`MpvBackend::named_color`].
+    fn source_color(&self) -> Option<ColorDescription> {
+        desk::source_color(&self.mpv.asker())
     }
 
-    /// Whether mpv is still on its way to the target of the last jump. A
-    /// frame that comes meanwhile may be one from before it, and whichever
-    /// it is, it carries the target as its time, not its own
+    /// The colour of the file when mpv named it only after the open, `None`
+    /// until then. Never waits. `ask`: a frame came, so mpv may name it now.
+    pub fn named_color(&self, ask: bool) -> Option<ColorDescription> {
+        let known = self.desk.colour();
+        if known.is_none() && ask {
+            self.desk.ask_colour();
+        }
+        known
+    }
+
+    /// Where the last jump landed, in milliseconds, once mpv has arrived;
+    /// told once. Asked every pass after a jump, never waits. Until then a
+    /// frame that comes may be one from before the jump, and whichever it
+    /// is, it carries the target as its time, not its own
     /// ([`VideoBackend::next_frame`]).
     ///
     /// The events of mpv decide (a jump begins, playback goes on), as far
     /// as [`VideoBackend::next_frame`] has taken them: right after the
     /// command mpv does not call itself seeking yet and still names the old
     /// position, so its property alone would call a jump over before it
-    /// began. The property is asked as well, for a second jump that was
-    /// asked for while the first one ended.
+    /// began. The desk thread asks for the property as well, for a second
+    /// jump that was asked for while the first one ended.
+    pub fn landed_millis(&self) -> Option<i64> {
+        if self.jump == Jump::Done {
+            self.desk.landing()
+        } else {
+            None
+        }
+    }
+
+    /// Whether mpv is still on its way to the target of the last jump, as
+    /// [`MpvBackend::landed_millis`] decides it. Waits for the core.
+    #[cfg(test)]
     pub fn seeking(&mut self) -> bool {
         self.jump != Jump::Done || self.mpv.flag(c"seeking").unwrap_or(false)
     }
 
     /// Where mpv is in the file, in milliseconds: the time of the frame it
-    /// shows, or the target of a jump while it is on its way there
-    /// ([`MpvBackend::seeking`]). `None` when nothing plays.
+    /// shows, or the target of a jump while it is on its way there. `None`
+    /// when nothing plays. Waits for the core.
+    #[cfg(test)]
     pub fn position_millis(&mut self) -> Option<i64> {
         self.mpv
             .double(c"time-pos")
@@ -1234,56 +1281,16 @@ impl MpvBackend {
         self.mpv
             .command("cycle", &["cycle", property])
             .map_err(backend_error)?;
+        self.desk.tracks_changed(kind, None);
         Ok(self.track_label(kind))
     }
 
     /// The tracks of `kind` the open file has, in the order of the file, at
     /// most [`LISTED_TRACKS`]; empty when nothing plays. A subtitle file
-    /// that was added counts as a track.
-    pub fn tracks(&mut self, kind: Track) -> Vec<TrackEntry> {
-        let wanted = match kind {
-            Track::Audio => "audio",
-            Track::Subtitle => "sub",
-        };
-        let count = self
-            .mpv
-            .int(c"track-list/count")
-            .unwrap_or(0)
-            .clamp(0, TRACK_LIST_ENTRIES);
-        let mut out = Vec::new();
-        for index in 0..count {
-            if out.len() >= LISTED_TRACKS {
-                break;
-            }
-            let mut text = |field: &str| {
-                CString::new(format!("track-list/{index}/{field}"))
-                    .ok()
-                    .and_then(|name| self.mpv.string(&name))
-            };
-            if text("type").as_deref() != Some(wanted) {
-                continue;
-            }
-            let Some(id) = text("id").and_then(|id| id.parse::<i64>().ok()) else {
-                continue;
-            };
-            let named: Vec<String> = [text("lang"), text("title")]
-                .into_iter()
-                .flatten()
-                .map(|text| label_text(&text))
-                .filter(|text| !text.is_empty())
-                .collect();
-            let label = if named.is_empty() {
-                id.to_string()
-            } else {
-                format!("{id} ({})", named.join(", "))
-            };
-            out.push(TrackEntry {
-                id,
-                label,
-                selected: text("selected").as_deref() == Some("yes"),
-            });
-        }
-        out
+    /// that was added counts as a track. Never waits: the list as last read
+    /// (first when the file opened), and it is read again for the next call.
+    pub fn tracks(&self, kind: Track) -> Vec<TrackEntry> {
+        self.desk.tracks(kind)
     }
 
     /// Plays the track of `kind` with the number `id`, or none of that
@@ -1302,13 +1309,17 @@ impl MpvBackend {
             Some(id) => {
                 // Only a number the list names: mpv would keep any other
                 // one as a wish for the next file.
-                if !self.tracks(kind).iter().any(|track| track.id == id) {
+                if !desk::tracks(&self.mpv.asker(), kind)
+                    .iter()
+                    .any(|track| track.id == id)
+                {
                     return Err(Error::SourceUnavailable("no such track".to_owned()));
                 }
                 id.to_string()
             }
         };
         self.mpv.set(property, &value).map_err(backend_error)?;
+        self.desk.tracks_changed(kind, Some(id));
         Ok(self.track_label(kind))
     }
 
@@ -1355,6 +1366,7 @@ impl MpvBackend {
         self.mpv
             .command("sub-add", &["sub-add", &path, "select"])
             .map_err(|_| Error::SourceUnavailable("mpv cannot read it as subtitles".to_owned()))?;
+        self.desk.tracks_changed(Track::Subtitle, None);
         Ok(self.track_label(Track::Subtitle))
     }
 
@@ -1455,6 +1467,7 @@ impl MpvBackend {
         self.jump = Jump::Done;
         self.stats = BackendStats::default();
         self.probe.reset_dropped();
+        self.desk.forget();
         self.loading = None;
         self.opened = None;
         if let Err(error) = self.mpv.load(&source) {
@@ -1501,6 +1514,12 @@ impl MpvBackend {
     }
 
     /// mpv has opened the file: the description of what plays now.
+    ///
+    /// Asks the core itself, some twenty questions: once a file, before its
+    /// first picture is handed out. With costly subtitles next to the film the
+    /// pass took up to 36 ms in eleven opens of twelve and 138 ms, one drawing,
+    /// in the other (2026-12-25, a busy machine). An answer of another thread
+    /// would come after the file may have ended (one of a single frame).
     fn finish_open(&mut self) {
         self.loading = None;
         self.probe.loaded();
@@ -1516,6 +1535,12 @@ impl MpvBackend {
             }
         };
         self.probe.ask_and_wait(OPEN_READING, false);
+        // So that the list is there when a menu opens, and names the track
+        // that plays.
+        for kind in [Track::Audio, Track::Subtitle] {
+            let list = desk::tracks(&self.mpv.asker(), kind);
+            self.desk.know_tracks(kind, list);
+        }
         let duration = self
             .mpv
             .double(c"duration")
@@ -1652,19 +1677,20 @@ impl MpvBackend {
 
 impl Drop for MpvBackend {
     /// Ends the render thread before the core goes: the thread frees the
-    /// render context, which has to happen first (`render.h`). The probe
-    /// thread ends as well, so that the core goes on this thread.
+    /// render context, which has to happen first (`render.h`). The two that
+    /// ask end as well, so that the core goes on this thread.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.waker.wake();
         self.probe.stop();
+        self.desk.stop();
         if let Some(thread) = self.thread.take() {
             // A render thread that panicked has nothing left to hand over.
             let _ = thread.join();
         }
-        if let Some(prober) = self.prober.take() {
-            // Neither has a probe thread that panicked.
-            let _ = prober.join();
+        for asks in [self.prober.take(), self.clerk.take()] {
+            // Neither has a thread that asks and panicked.
+            let _ = asks.map(JoinHandle::join);
         }
     }
 }
@@ -1702,6 +1728,7 @@ impl VideoBackend for MpvBackend {
             .map_err(backend_error)?;
         self.shared.breaks.fetch_add(1, Ordering::AcqRel);
         self.jump = Jump::Asked;
+        self.desk.jumped();
         Ok(())
     }
 
@@ -1721,7 +1748,7 @@ impl VideoBackend for MpvBackend {
     /// mpv is on its way to a jump its position is the target, so the
     /// picture of the jump carries the target and not its own time: it is
     /// due at once, which is what a jump wants, and where the jump landed
-    /// is read from [`MpvBackend::position_millis`] once mpv has arrived.
+    /// is read from [`MpvBackend::landed_millis`] once mpv has arrived.
     fn next_frame(&mut self, _clock: &dyn Clock) -> takt_core::Result<Option<PooledFrame>> {
         self.pump();
         self.probe.ask_and_wait(PASS_READING, true);
@@ -1765,15 +1792,8 @@ impl VideoBackend for MpvBackend {
         if wanted.abs_diff(self.early_micros) <= EARLY_STEP_MICROS {
             return;
         }
-        // A refusal leaves the lead as it was; the error of the frames shows it.
-        if self
-            .mpv
-            .set(c"video-timing-offset", &seconds_text(i64::from(wanted)))
-            .is_ok()
-        {
-            self.early_micros = wanted;
-            self.shared.lead.store(u64::from(wanted), Ordering::Relaxed);
-        }
+        self.early_micros = wanted;
+        self.desk.set_lead(wanted);
     }
 
     fn is_eof(&self) -> bool {
@@ -2588,6 +2608,134 @@ mod tests {
         );
         if let Some(held) = held_up(&passes, drawing) {
             panic!("{held}");
+        }
+    }
+
+    /// The passes of two seconds of the film with costly subtitles while each does `act` as well,
+    /// and the longest drawing.
+    fn costly_passes(
+        folder: &Folder,
+        jump: bool,
+        mut act: impl FnMut(&mut MpvBackend, usize),
+    ) -> (Vec<Duration>, Duration) {
+        let subtitles = folder.write("costly.ass", &costly_ass(60));
+        let mut backend = backend(Sources::Files);
+        backend.open(&Source::file(folder.film())).unwrap();
+        backend.add_subtitles(&subtitles).unwrap();
+        if jump {
+            // Now, not in a pass: a command waits for the core.
+            backend
+                .seek(Timestamp::from_millis(100), SeekMode::Exact)
+                .unwrap();
+        }
+        let clock = backend.clock();
+        let started = Instant::now();
+        let mut passes = Vec::new();
+        while started.elapsed() < Duration::from_secs(2) && !backend.is_eof() {
+            let pass = Instant::now();
+            let _ = backend.next_frame(clock.as_ref()).unwrap();
+            act(&mut backend, passes.len());
+            passes.push(pass.elapsed());
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let drawing = Duration::from_nanos(backend.render_times().max_nanos());
+        assert!(
+            drawing >= Duration::from_millis(50),
+            "drawing took only {drawing:?}"
+        );
+        (passes, drawing)
+    }
+
+    /// What a pass wants of the core besides a frame does not wait for the drawing either: an open
+    /// menu of the tracks, the place a jump landed, the colour of the file, a new lead. Each asked
+    /// the core itself before (measured 2026-12-25: up to 559, 149, 281 and 152 ms). And each gets
+    /// its answer all the same.
+    #[test]
+    fn no_question_of_a_pass_waits_for_costly_subtitles() {
+        let folder = Folder::new("costly-each");
+        let mut held = Vec::new();
+        let mut check = |what: &str, (passes, drawing): (Vec<Duration>, Duration)| {
+            let longest = passes.iter().max().copied().unwrap_or_default();
+            println!(
+                "{what}: {} passes, longest {longest:?}, drawing up to {drawing:?}",
+                passes.len()
+            );
+            held.extend(held_up(&passes, drawing).map(|why| format!("{what}: {why}")));
+            // One long drawing lifts the limits of `held_up`. A window that waits is in its passes
+            // most of the time, one that does not a tenth of it.
+            let waiting: Duration = passes.iter().sum();
+            if waiting > Duration::from_secs(1) {
+                held.push(format!("{what}: {waiting:?} of two seconds in the passes"));
+            }
+        };
+
+        let mut listed = 0;
+        check(
+            "tracks",
+            costly_passes(&folder, false, |backend, _| {
+                assert_eq!(backend.tracks(Track::Audio).len(), 1);
+                listed = listed.max(backend.tracks(Track::Subtitle).len());
+            }),
+        );
+        assert_eq!(listed, 3, "with the file that was added");
+
+        let mut landed = None;
+        check(
+            "landing",
+            costly_passes(&folder, true, |backend, _| {
+                landed = landed.or(backend.landed_millis());
+                // As if every pass came after a jump.
+                let _ = backend.landed_millis();
+            }),
+        );
+        assert!(landed.is_some_and(|ms| ms >= 100), "{landed:?}");
+
+        let mut named = None;
+        check(
+            "colour",
+            costly_passes(&folder, false, |backend, _| {
+                named = backend.named_color(true);
+                backend.desk.ask_colour();
+            }),
+        );
+        assert!(named.is_some(), "mpv names a colour");
+
+        let mut leads = std::collections::BTreeSet::new();
+        check(
+            "lead",
+            costly_passes(&folder, false, |backend, nth| {
+                let period = if nth % 2 == 0 { 16_000_000 } else { 8_000_000 };
+                backend.set_display_period(Some(period));
+                leads.insert(backend.shared.lead.load(Ordering::Relaxed));
+            }),
+        );
+        assert!(
+            leads.contains(&8_000) || leads.contains(&4_000),
+            "{leads:?}"
+        );
+        assert!(held.is_empty(), "{held:#?}");
+    }
+
+    /// A measurement, not a check: how long the pass that ends an open takes when the subtitles
+    /// next to the film are costly, with the passes of a window at 60 Hz. It asks the core itself
+    /// ([`MpvBackend::finish_open`]).
+    #[test]
+    #[ignore = "a measurement for a person to read"]
+    fn what_the_pass_that_ends_an_open_takes() {
+        let folder = Folder::new("costly-open");
+        folder.write("film.ass", &costly_ass(60));
+        for _ in 0..12 {
+            let mut backend = backend(Sources::Files);
+            backend.begin_open(&Source::file(folder.film())).unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(16));
+                let pass = Instant::now();
+                if let Some(ended) = backend.poll_open() {
+                    println!("{:?}, {}", pass.elapsed(), ended.is_ok());
+                    break;
+                }
+            }
+            println!("  plays {}", backend.track_label(Track::Subtitle));
         }
     }
 
@@ -3639,7 +3787,13 @@ mod tests {
         let folder = Folder::new("track-list");
         let added = folder.write("extra.srt", &srt("added"));
         backend.add_subtitles(&added).unwrap();
-        let subtitles = backend.tracks(Track::Subtitle);
+        // The list is read again after it was asked for.
+        let asked = Instant::now();
+        let mut subtitles = backend.tracks(Track::Subtitle);
+        while subtitles.len() < 3 && asked.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(4));
+            subtitles = backend.tracks(Track::Subtitle);
+        }
         assert_eq!(subtitles.len(), 3);
         assert_eq!((subtitles[2].id, subtitles[2].selected), (3, true));
     }

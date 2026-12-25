@@ -1144,8 +1144,8 @@ impl Session {
                 let frame = file.source.next_frame(file.clock.as_ref())?;
                 // mpv may name the colour of a file only once it has
                 // decoded a frame of it.
-                if frame.is_some() && file.color.is_none() {
-                    file.color = file.source.source_color();
+                if file.color.is_none() {
+                    file.color = file.source.named_color(frame.is_some());
                 }
                 Ok(frame)
             }
@@ -1246,13 +1246,7 @@ impl Session {
         match &mut self.kind {
             Kind::Test(_) | Kind::Own(_) => shown_millis,
             #[cfg(takt_libmpv)]
-            Kind::File(file) => {
-                if file.source.seeking() {
-                    None
-                } else {
-                    file.source.position_millis()
-                }
-            }
+            Kind::File(file) => file.source.landed_millis(),
         }
     }
 
@@ -1330,7 +1324,8 @@ impl Session {
         }
     }
 
-    /// The tracks of `kind` to choose from; empty for the test picture.
+    /// The tracks of `kind` to choose from; empty for the test picture. Of
+    /// libmpv the list as last read, and it is read again (`MpvBackend::tracks`).
     pub fn tracks(&mut self, kind: TrackKind) -> Vec<TrackChoice> {
         match &mut self.kind {
             Kind::Test(_) => {

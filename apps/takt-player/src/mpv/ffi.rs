@@ -321,6 +321,52 @@ impl Core {
         };
         (code >= 0).then_some(value)
     }
+
+    /// Sets a property from its text form.
+    fn set(&self, name: &CStr, value: &str) -> Result<(), MpvError> {
+        let step = "mpv_set_property_string";
+        let value = CString::new(value).map_err(|_| MpvError {
+            step,
+            code: ERROR_INVALID_PARAMETER,
+        })?;
+        // SAFETY: the handle is live, name and value are NUL-terminated and
+        // outlive the call; mpv copies them.
+        let code =
+            unsafe { mpv_set_property_string(self.0.as_ptr(), name.as_ptr(), value.as_ptr()) };
+        check(step, code)
+    }
+
+    /// A property in its text form, `None` while mpv has none. The text is
+    /// foreign (titles, device names): shown, never interpreted.
+    fn string(&self, name: &CStr) -> Option<String> {
+        // SAFETY: the handle is live and the name NUL-terminated. A non-null
+        // result is a NUL-terminated string owned by mpv until `mpv_free`;
+        // it is copied before it is freed, exactly once, and not used after.
+        unsafe {
+            let raw = mpv_get_property_string(self.0.as_ptr(), name.as_ptr());
+            if raw.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            mpv_free(raw.cast());
+            Some(text)
+        }
+    }
+
+    /// A property as yes or no, `None` while mpv has none.
+    fn flag(&self, name: &CStr) -> Option<bool> {
+        let mut value: c_int = 0;
+        // SAFETY: as in `double`, with the int FORMAT_FLAG asks for.
+        let code = unsafe {
+            mpv_get_property(
+                self.0.as_ptr(),
+                name.as_ptr(),
+                FORMAT_FLAG,
+                (&raw mut value).cast(),
+            )
+        };
+        (code >= 0).then_some(value != 0)
+    }
 }
 
 /// What wakes the render thread: mpv says a frame may wait, or the owner
@@ -392,7 +438,7 @@ pub struct Mpv {
     core: Arc<Core>,
 }
 
-/// Reads properties of a core from another thread than the one that steers
+/// Reads and sets properties of a core from another thread than the one that steers
 /// ([`Mpv::asker`]): a question waits for the core, and with it only the
 /// thread that asks.
 pub struct Asker {
@@ -410,6 +456,24 @@ impl Asker {
     #[must_use]
     pub fn int(&self, name: &CStr) -> Option<i64> {
         self.core.int(name)
+    }
+
+    /// A property in its text form ([`Mpv::string`]).
+    #[must_use]
+    pub fn string(&self, name: &CStr) -> Option<String> {
+        self.core.string(name)
+    }
+
+    /// A property as yes or no ([`Mpv::flag`]).
+    #[must_use]
+    pub fn flag(&self, name: &CStr) -> Option<bool> {
+        self.core.flag(name)
+    }
+
+    /// Sets a property from its text form; whether mpv took it.
+    #[must_use]
+    pub fn set(&self, name: &CStr, value: &str) -> bool {
+        self.core.set(name, value).is_ok()
     }
 }
 
@@ -532,33 +596,18 @@ impl Mpv {
     /// [`MpvError`] when the value holds a NUL byte, the property does not
     /// exist or mpv refuses the value.
     pub fn set(&mut self, name: &CStr, value: &str) -> Result<(), MpvError> {
-        let step = "mpv_set_property_string";
-        let value = CString::new(value).map_err(|_| MpvError {
-            step,
-            code: ERROR_INVALID_PARAMETER,
-        })?;
-        // SAFETY: the handle is live, name and value are NUL-terminated and
-        // outlive the call; mpv copies them.
-        let code =
-            unsafe { mpv_set_property_string(self.core.0.as_ptr(), name.as_ptr(), value.as_ptr()) };
-        check(step, code)
+        self.core.set(name, value)
     }
 
     /// A property in its text form, `None` while mpv has none. The text is
     /// foreign (titles, device names): shown, never interpreted.
     pub fn string(&mut self, name: &CStr) -> Option<String> {
-        // SAFETY: the handle is live and the name NUL-terminated. A non-null
-        // result is a NUL-terminated string owned by mpv until `mpv_free`;
-        // it is copied before it is freed, exactly once, and not used after.
-        unsafe {
-            let raw = mpv_get_property_string(self.core.0.as_ptr(), name.as_ptr());
-            if raw.is_null() {
-                return None;
-            }
-            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
-            mpv_free(raw.cast());
-            Some(text)
-        }
+        self.core.string(name)
+    }
+
+    /// A property as yes or no, `None` while mpv has none.
+    pub fn flag(&mut self, name: &CStr) -> Option<bool> {
+        self.core.flag(name)
     }
 
     /// Makes mpv stop before it opens any source (the hook `on_load`): it
@@ -584,21 +633,6 @@ impl Mpv {
         // SAFETY: the handle is live; a wrong id is an error code, nothing more.
         let code = unsafe { mpv_hook_continue(self.core.0.as_ptr(), id) };
         check("mpv_hook_continue", code)
-    }
-
-    /// A property as yes or no, `None` while mpv has none.
-    pub fn flag(&mut self, name: &CStr) -> Option<bool> {
-        let mut value: c_int = 0;
-        // SAFETY: as in `double`, with the int FORMAT_FLAG asks for.
-        let code = unsafe {
-            mpv_get_property(
-                self.core.0.as_ptr(),
-                name.as_ptr(),
-                FORMAT_FLAG,
-                (&raw mut value).cast(),
-            )
-        };
-        (code >= 0).then_some(value != 0)
     }
 
     /// The next event of the queue, without waiting.
