@@ -48,6 +48,11 @@ holds the median of the runs with the smallest and the largest value behind it.
   processes end by themselves at that limit, and at once when this script ends, also when it is killed.
   `--raw FILE` appends one JSON line per run, with everything the row is made of.
   The processor time is read on Windows only; elsewhere the cells say "nicht gemessen".
+  `--quiet PERCENT` measures only while the machine is quiet: before each run the script waits until everything on
+  it takes less than that share of the processors for half a minute, and a run next to which something else took
+  more is not counted and done again (`--raw` keeps it, with `"disturbed": true`). All the waiting and repeating
+  ends `--quiet-limit` seconds after the start (default 7200): then the rows of the runs done so far are printed
+  and the exit code is 1. Windows only.
 
   `--clips DIR` is the file mode over the three clips of `scripts/ab-clips.py` (1080p60 H.264, 4K60 HEVC 10 bit,
   4K60 AV1), made in `DIR/<seconds>s` with the ffmpeg of `--ffmpeg` when they are not there yet, `--seconds` long.
@@ -330,6 +335,43 @@ def system_times():
     return kernel + user - idle, kernel + user
 
 
+def wait_quiet(percent, until, window=10, windows=3):
+    """Waits until the machine is below `percent` in `windows` stretches of `window` seconds in a row.
+
+    False when that has not come by `until` (of time.monotonic).
+    """
+    calm = 0
+    before = system_times()
+    while calm < windows:
+        if time.monotonic() + window > until:
+            return False
+        time.sleep(window)
+        now = system_times()
+        share = (now[0] - before[0]) * 100 / max(now[1] - before[1], 1)
+        before = now
+        if share >= percent and calm:
+            print(f"ab-measure: busy again, {share:.0f} %", file=sys.stderr)
+        calm = calm + 1 if share < percent else 0
+    return True
+
+
+def quiet_run(command, env, percent, until, disturbed):
+    """A run on a quiet machine, as run_file; every run that was disturbed goes to `disturbed` and is done again."""
+    while True:
+        if not wait_quiet(percent, until):
+            return None, "the machine was not quiet before --quiet-limit"
+        result, why = run_file(command, env)
+        if result is None:
+            return None, why
+        other = result.get("other_load_percent")
+        if other is None:
+            return None, "the load next to the run could not be read"
+        if other < percent:
+            return result, None
+        print(f"ab-measure: not counted, {other} % of other load next to the run", file=sys.stderr)
+        disturbed(result)
+
+
 def run_file(command, env):
     """One run on a file: (result with the load figures, None) or (None, why)."""
     print("+ " + " ".join(str(part) for part in command), file=sys.stderr)
@@ -421,6 +463,7 @@ def measure_files(args, date):
         raise SystemExit("--file: --fps takes one rate for all files or one per file")
     rates = args.fps * len(args.file) if len(args.fps) == 1 else args.fps
     until = time.monotonic() + args.load_limit
+    quiet_until = time.monotonic() + args.quiet_limit
     busy = start_load(args.load, args.load_limit)
     failed = False
     try:
@@ -436,24 +479,36 @@ def measure_files(args, date):
                 if path == "mpv-sw" and args.mpv_early is not None:
                     command += ["--mpv-early", str(args.mpv_early)]
                 runs = []
+
+                def keep(result, number, disturbed=False):
+                    if not args.raw:
+                        return
+                    record = {"date": date, "hardware": args.hardware, "file": file, "path": path}
+                    record.update({"run": number + 1, "side_load": args.load, "result": result})
+                    # Empty: what the player does by itself.
+                    record["pump_priority"] = os.environ.get("TAKT_PUMP_PRIORITY", "")
+                    if disturbed:
+                        record["disturbed"] = True
+                    with open(args.raw, "a", encoding="utf-8") as raw:
+                        raw.write(json.dumps(record, ensure_ascii=False) + "\n")
+
                 for number in range(args.runs):
                     if args.load and time.monotonic() + args.seconds > until:
                         print(f"ab-measure: {path} {file} run {number + 1}: over --load-limit", file=sys.stderr)
                         failed = True
                         break
-                    result, why = run_file(command, dict(os.environ))
+                    if args.quiet is None:
+                        result, why = run_file(command, dict(os.environ))
+                    else:
+                        result, why = quiet_run(
+                            command, dict(os.environ), args.quiet, quiet_until, lambda run: keep(run, number, True)
+                        )
                     if result is None:
                         print(f"ab-measure: {path} {file} run {number + 1}: {why}", file=sys.stderr)
                         failed = True
                         continue
                     runs.append(result)
-                    if args.raw:
-                        record = {"date": date, "hardware": args.hardware, "file": file, "path": path}
-                        record.update({"run": number + 1, "side_load": args.load, "result": result})
-                        # Empty: what the player does by itself.
-                        record["pump_priority"] = os.environ.get("TAKT_PUMP_PRIORITY", "")
-                        with open(args.raw, "a", encoding="utf-8") as raw:
-                            raw.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    keep(result, number)
                 if runs:
                     name = pathlib.Path(file).name
                     print(file_row(runs, date, args.hardware, name, path, args.load), flush=True)
@@ -492,6 +547,12 @@ def main():
     parser.add_argument(
         "--load-limit", type=int, default=300, help="seconds the busy processes live at most, all runs together"
     )
+    parser.add_argument(
+        "--quiet", type=float, metavar="PERCENT", help="file mode: count only runs next to less other load than this"
+    )
+    parser.add_argument(
+        "--quiet-limit", type=int, default=7200, help="--quiet: seconds after which no further run starts (default 7200)"
+    )
     parser.add_argument("--raw", help="file mode: append one JSON line per run to this file")
     args = parser.parse_args()
     if not all(re.fullmatch(r"\d+(/\d+)?", rate) for rate in args.fps + args.hz):
@@ -500,6 +561,15 @@ def main():
     needed = files * len(args.paths) * args.runs * args.seconds
     if args.load > 0 and needed > args.load_limit:
         parser.error(f"--load: the runs take {needed} s, --load-limit is {args.load_limit} s")
+    if args.quiet is not None:
+        if not files:
+            parser.error("--quiet belongs to the file mode (--file or --clips)")
+        if args.load:
+            parser.error("--quiet and --load contradict each other")
+        if not 0 < args.quiet <= 100:
+            parser.error("--quiet takes a share of the processors, above 0 and up to 100")
+        if system_times() is None:
+            parser.error("--quiet: the load of this system is not read here")
 
     # The rows hold umlauts; a Windows console or pipe would take its own code page.
     sys.stdout.reconfigure(encoding="utf-8")

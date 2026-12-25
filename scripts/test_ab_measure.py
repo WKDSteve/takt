@@ -68,6 +68,54 @@ class SideLoad(unittest.TestCase):
         self.assertIn("the runs take 1800 s, --load-limit is 300 s", done.stderr)
 
 
+class Quiet(unittest.TestCase):
+    def loads(self, shares):
+        """A module whose machine shows these shares, one per look, and whose clock moves only by sleeping."""
+        measure = module()
+        clock = [0.0]
+        looks = iter(shares)
+        busy = [0.0]
+
+        def times():
+            if clock[0]:
+                busy[0] += next(looks) * 10
+            return busy[0], clock[0] * 100
+
+        fake = unittest.mock.Mock()
+        fake.monotonic = lambda: clock[0]
+        fake.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+        measure.time = fake
+        measure.system_times = times
+        return measure, clock
+
+    def test_it_waits_for_a_quiet_stretch_that_is_not_broken(self):
+        measure, clock = self.loads([90, 5, 5, 60, 5, 5, 5, 90])
+        self.assertTrue(measure.wait_quiet(10, 1000))
+        self.assertEqual(clock[0], 70)
+
+    def test_it_gives_up_at_the_limit(self):
+        measure, clock = self.loads([90] * 10)
+        self.assertFalse(measure.wait_quiet(10, 45))
+        self.assertEqual(clock[0], 40)
+
+    def test_a_disturbed_run_is_kept_apart_and_done_again(self):
+        measure, _ = self.loads([5] * 20)
+        results = iter([{"other_load_percent": 30.0}, {"other_load_percent": 2.0}])
+        measure.run_file = lambda command, env: (next(results), None)
+        disturbed = []
+        result, why = measure.quiet_run([], {}, 10, 1000, disturbed.append)
+        self.assertIsNone(why)
+        self.assertEqual(result, {"other_load_percent": 2.0})
+        self.assertEqual(disturbed, [{"other_load_percent": 30.0}])
+
+    def test_a_side_load_and_a_quiet_machine_contradict_each_other(self):
+        call = [sys.executable, str(SCRIPT), "--file", "none.mkv", "--fps", "60", "--quiet", "10", "--load", "1"]
+        call += ["--seconds", "1", "--player", "none"]
+        done = subprocess.run(call, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("contradict", done.stderr)
+
+
 class Runs(unittest.TestCase):
     def test_a_player_that_says_a_lot_does_not_hang(self):
         done = subprocess.run([sys.executable, "-c", TALK], capture_output=True, text=True, timeout=30, check=False)

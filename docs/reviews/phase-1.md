@@ -408,7 +408,7 @@ Datei und Pfad eine Zeile: der Median der Läufe, dahinter der kleinste und der 
 Befehl (Release-Build mit `FFMPEG_DIR` und `TAKT_LIBMPV_DIR`, beide DLL-Ordner im `PATH`, `docs/BUILD.md`):
 
 ```sh
-python scripts/ab-measure.py --clips <Ordner> --seconds 300 --runs 3 --raw laeufe.jsonl
+python scripts/ab-measure.py --clips <Ordner> --seconds 300 --runs 3 --quiet 10 --raw laeufe.jsonl   # zählt nur Läufe neben weniger als 10 % fremder Last
 ```
 
 **Diese Zahlen entstanden auf einer voll belegten Maschine und sagen nichts über Gate 1.** STEVESPC (i5-12400F, 6
