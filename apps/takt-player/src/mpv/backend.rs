@@ -2578,6 +2578,7 @@ mod tests {
         let started = Instant::now();
         let mut passes = Vec::new();
         while started.elapsed() < Duration::from_secs(2) && !backend.is_eof() {
+            backend.on_event(Event::VideoReconfig);
             let pass = Instant::now();
             let _ = backend.next_frame(clock.as_ref()).unwrap();
             passes.push(pass.elapsed());
