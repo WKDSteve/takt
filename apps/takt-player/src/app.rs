@@ -49,6 +49,10 @@ pub enum Command {
     MarkEnd,
     /// Show or hide the window with the parts and the export.
     ToggleCut,
+    /// To the start of the chapter, or of the one before.
+    PreviousChapter,
+    /// To the next chapter.
+    NextChapter,
 }
 
 /// How far a subtitle key moves the subtitles against the picture, as in
@@ -74,6 +78,10 @@ pub enum Key {
     Right,
     /// Home (Pos1).
     Home,
+    /// Page up, the chapter before.
+    PageUp,
+    /// Page down, the next chapter.
+    PageDown,
     /// F3.
     F3,
     /// F4.
@@ -112,11 +120,17 @@ pub enum Key {
 
 /// Every key with its label and what it does: the one table the help overlay
 /// and `docs/KEYS.md` are made from (a test holds the file to it).
-pub const BINDINGS: [(Key, &str, &str); 22] = [
+pub const BINDINGS: [(Key, &str, &str); 24] = [
     (Key::Space, "Space", "play / pause"),
     (Key::Left, "Left", "jump back 5 s"),
     (Key::Right, "Right", "jump forward 5 s"),
     (Key::Home, "Home", "jump to the start"),
+    (
+        Key::PageUp,
+        "PageUp",
+        "to the start of the chapter, then to the one before",
+    ),
+    (Key::PageDown, "PageDown", "to the next chapter"),
     (Key::Nine, "9", "quieter (5 %)"),
     (Key::Zero, "0", "louder (5 %)"),
     (Key::M, "m", "mute / unmute"),
@@ -187,6 +201,8 @@ pub fn command_for(key: Key) -> Command {
         Key::Left => Command::SeekBy(-SEEK_STEP_MILLIS),
         Key::Right => Command::SeekBy(SEEK_STEP_MILLIS),
         Key::Home => Command::SeekStart,
+        Key::PageUp => Command::PreviousChapter,
+        Key::PageDown => Command::NextChapter,
         Key::F3 => Command::ToggleOverlay,
         Key::F4 => Command::SaveDiagnostics,
         Key::F6 => Command::SwitchPipeline,
@@ -351,6 +367,8 @@ impl PlayerState {
             | Command::SwitchPipeline
             | Command::MarkStart
             | Command::MarkEnd
+            | Command::PreviousChapter
+            | Command::NextChapter
             | Command::SaveDiagnostics => false,
         }
     }
@@ -462,6 +480,8 @@ mod tests {
             | Key::Left
             | Key::Right
             | Key::Home
+            | Key::PageUp
+            | Key::PageDown
             | Key::F3
             | Key::F4
             | Key::F6
@@ -488,7 +508,7 @@ mod tests {
                 "{key:?}"
             );
         }
-        assert_eq!(BINDINGS.len(), 22, "every variant of Key, once");
+        assert_eq!(BINDINGS.len(), 24, "every variant of Key, once");
     }
 
     #[test]

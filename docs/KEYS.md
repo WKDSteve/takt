@@ -10,6 +10,8 @@ Hat die Zahl neben dem Regler der Lautstärke den Fokus, gehören ihr alle Zeich
 | `Left` | jump back 5 s |
 | `Right` | jump forward 5 s |
 | `Home` | jump to the start |
+| `PageUp` | to the start of the chapter, then to the one before |
+| `PageDown` | to the next chapter |
 | `9` | quieter (5 %) |
 | `0` | louder (5 %) |
 | `m` | mute / unmute |

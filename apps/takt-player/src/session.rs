@@ -1193,6 +1193,12 @@ impl Session {
         self.seek_with(millis, SeekMode::Keyframe);
     }
 
+    /// Jumps to `millis` to the frame, in libmpv too: a named place (the start of a chapter, a start time),
+    /// where the keyframe before it would be the wrong picture.
+    pub fn seek_exactly(&mut self, millis: i64) {
+        self.seek_with(millis, SeekMode::Exact);
+    }
+
     /// Jumps to `millis`; `mode` is how libmpv gets there (the test picture
     /// and the own pipeline are exact in either).
     fn seek_with(&mut self, millis: i64, mode: SeekMode) {

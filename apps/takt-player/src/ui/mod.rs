@@ -36,6 +36,9 @@
 //! `i` and `o` mark the parts of the file that are kept, `e` shows them and exports ([`cut`]); while
 //! the timeline is dragged they mark the place it is dragged to.
 //!
+//! A file with chapters beside it ([`crate::chapters`]) gets the menu "Chapters", lines on the timeline, and
+//! PageUp and PageDown ([`chapters`]).
+//!
 //! A minimized window gets no redraw, and eframe calls `update` from the redraw only. Somebody
 //! who listens to a playlist would hear its first entry and no more. So the player lives behind
 //! a lock ([`Tended`]) and a thread makes a pass without a picture when the interface has made
@@ -44,6 +47,7 @@
 //! The source learns the display period ([`RefreshMeter`], the median of the
 //! passes), so a frame is due at the refresh nearest its timestamp.
 
+mod chapters;
 mod cut;
 
 use std::path::{Path, PathBuf};
@@ -65,6 +69,7 @@ use crate::playlist::{self, Playlist};
 use crate::refresh::RefreshMeter;
 use crate::render::{self, Picture, Shown};
 use crate::session::{Pipeline, Session, TrackKind};
+use crate::start_at::{self, Asked};
 
 /// What the overlay read last: when, its lines and the error classes.
 type ShownDiagnostics = (Instant, Vec<diagnostics::Line>, [u32; 16]);
@@ -117,6 +122,11 @@ struct PlayerApp {
     scrub: Option<i64>,
     /// The marks of the file that plays, and the export.
     cut: cut::CutPanel,
+    /// The chapters of the file that plays.
+    chapters: chapters::ChapterPanel,
+    /// Where the file that is being opened starts, in milliseconds: the start time of the command line. It
+    /// stays through a change of the pipeline meanwhile.
+    start: Option<i64>,
     playlist: Playlist,
     /// What the last drop could not take (folders without media, errors).
     drop_problems: Vec<String>,
@@ -141,7 +151,7 @@ impl PlayerApp {
         seconds: Option<u64>,
         overlay: bool,
         imported: bool,
-        files: &[PathBuf],
+        asked: Asked,
     ) -> Self {
         if let Some(state) = cc.wgpu_render_state.as_ref() {
             render::install(state);
@@ -167,8 +177,21 @@ impl PlayerApp {
             #[cfg(windows)]
             importer,
         );
-        app.take_paths(files, false);
+        app.take_asked(asked);
         app
+    }
+
+    /// Plays what the command line asks for. The start time is that of the first entry: when that one does not
+    /// even begin to open, the next one plays from its start.
+    fn take_asked(&mut self, asked: Asked) {
+        self.take_paths(&asked.files, false);
+        if self.session.opening() && self.playlist.current() == Some(0) {
+            self.start = asked.start;
+        }
+        if let Some(problem) = asked.problem {
+            eprintln!("takt-player: {problem}");
+            self.add_notice(&problem);
+        }
     }
 
     /// The player around `session`, with nothing of a window in it and an empty playlist.
@@ -206,6 +229,8 @@ impl PlayerApp {
             last_seek: None,
             scrub: None,
             cut: cut::CutPanel::default(),
+            chapters: chapters::ChapterPanel::default(),
+            start: None,
             playlist: Playlist::default(),
             drop_problems: Vec::new(),
             uploads: None,
@@ -353,6 +378,7 @@ impl PlayerApp {
     /// As [`PlayerApp::play`], keeping what the bar says: the reason the
     /// entry before did not play.
     fn play_or_skip(&mut self, mut path: PathBuf) {
+        self.start = None;
         loop {
             let label = Playlist::label(&path);
             match self.session.open_file(&path) {
@@ -376,6 +402,7 @@ impl PlayerApp {
             return;
         };
         let label = self.opening.take().unwrap_or_default();
+        let start = self.start.take();
         // The line of the switch has done its part once the other pipeline has the file open:
         // the bar is free for what there is to say about the file as that pipeline plays it.
         if std::mem::take(&mut self.switching) && ended.is_ok() {
@@ -388,6 +415,9 @@ impl PlayerApp {
                 self.seek_probe = None;
                 self.last_seek = None;
                 self.shown = None;
+                if let Some(start) = start {
+                    self.start_at(start);
+                }
             }
             Err(e) => {
                 self.cannot_play(&label, &e);
@@ -398,6 +428,30 @@ impl PlayerApp {
                 }
             }
         }
+    }
+
+    /// The file that has just been opened starts at `millis`. At or behind its end there is nothing to see, and the
+    /// playlist would go on at once: it plays from its start then, and the bar says so.
+    fn start_at(&mut self, millis: i64) {
+        let duration = self.session.duration_millis();
+        if duration > 0 && millis >= duration {
+            self.notice = Some(format!(
+                "{} is behind the end ({}): from the start",
+                start_at::label(millis),
+                start_at::label(duration)
+            ));
+        } else {
+            self.jump_exactly(millis);
+        }
+    }
+
+    /// Says `line` in the bar behind what it says already: a limit of the pipeline is told with every file, and
+    /// would hide it.
+    fn add_notice(&mut self, line: &str) {
+        self.notice = Some(match self.notice.take() {
+            Some(before) => format!("{before}; {line}"),
+            None => line.to_owned(),
+        });
     }
 
     fn cannot_play(&mut self, label: &str, why: &str) {
@@ -413,7 +467,18 @@ impl PlayerApp {
         self.source_fault.clear();
         self.notice = None;
         self.opening = None;
+        self.start = None;
         self.shown = None;
+    }
+
+    /// The chapters are those of the file that plays; asked once a pass.
+    fn follow_chapters(&mut self) {
+        self.chapters
+            .follow(self.session.current().filter(|_| self.session.is_file()));
+        if let Some(line) = self.chapters.poll() {
+            eprintln!("takt-player: {line}");
+            self.add_notice(&line);
+        }
     }
 
     /// Takes the files dropped on the window: they replace the playlist, or
@@ -436,11 +501,15 @@ impl PlayerApp {
     /// appends them, and plays the entry the playlist starts with.
     fn take_paths(&mut self, paths: &[PathBuf], append: bool) {
         let base = std::env::current_dir().unwrap_or_default();
+        // The chapters of a film are read from beside it, and are no text for its picture.
+        let (chapters, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+            .iter()
+            .cloned()
+            .partition(|path| crate::chapters::is_chapters(path));
         // A subtitle file is no entry of the playlist: it is shown with the
         // file that plays.
         let (subtitles, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
-            .iter()
-            .cloned()
+            .into_iter()
             .partition(|path| playlist::is_subtitles(path));
         if !paths.is_empty() {
             self.take_entries(&paths, &base, append);
@@ -453,6 +522,10 @@ impl PlayerApp {
                 Ok(track) => track,
                 Err(e) => format!("cannot show {}: {e}", Playlist::label(&file)),
             });
+        }
+        if !chapters.is_empty() && paths.is_empty() {
+            self.notice =
+                Some("chapters are read from beside the film, as <name>.chapters.vtt".to_owned());
         }
     }
 
@@ -621,6 +694,13 @@ impl PlayerApp {
         self.seek_probe = Some(millis);
     }
 
+    /// The same to the frame: a start time, a chapter.
+    fn jump_exactly(&mut self, millis: i64) {
+        self.session.seek_exactly(millis);
+        self.scheduler.reset();
+        self.seek_probe = Some(millis);
+    }
+
     /// One pass of the measurement of the last jump: `shown` is the frame
     /// this pass shows, if it shows one ([`Session::seek_landed`]).
     fn probe_seek(&mut self, shown: Option<&takt_core::PooledFrame>) {
@@ -656,6 +736,18 @@ impl PlayerApp {
             }
             Command::SeekStart => self.seek_to(0),
             Command::SeekTo(to) => self.seek_to(to),
+            Command::PreviousChapter | Command::NextChapter => {
+                let list = self.chapters.of(self.session.duration_millis());
+                let now = self.now_millis();
+                let to = if command == Command::NextChapter {
+                    crate::chapters::next(list, now)
+                } else {
+                    crate::chapters::previous(list, now)
+                };
+                if let Some(to) = to {
+                    self.jump_exactly(to);
+                }
+            }
             Command::CycleSubtitles | Command::CycleAudio => {
                 let kind = if command == Command::CycleAudio {
                     TrackKind::Audio
@@ -893,6 +985,8 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
                     egui::Key::ArrowLeft => Some(command_for(Key::Left)),
                     egui::Key::ArrowRight => Some(command_for(Key::Right)),
                     egui::Key::Home => Some(command_for(Key::Home)),
+                    egui::Key::PageUp => Some(command_for(Key::PageUp)),
+                    egui::Key::PageDown => Some(command_for(Key::PageDown)),
                     egui::Key::Num9 => Some(command_for(Key::Nine)),
                     egui::Key::Num0 => Some(command_for(Key::Zero)),
                     egui::Key::M => Some(command_for(Key::M)),
@@ -1023,6 +1117,7 @@ impl eframe::App for PlayerApp {
         self.cut
             .follow(self.session.current().filter(|_| self.session.is_file()));
         self.cut.poll();
+        self.follow_chapters();
         if let Some(ai) = self.ai.as_mut() {
             ai.poll();
         }
@@ -1063,6 +1158,7 @@ impl eframe::App for PlayerApp {
                 let now = self.now_millis();
                 let bar = ui.scope(|ui| timeline(ui, now, duration, &mut self.scrub));
                 self.cut.paint(ui, bar.response.rect, duration);
+                self.chapters.paint(ui, bar.response.rect, duration);
                 let (position, jump) = bar.inner;
                 if let Some(jump) = jump {
                     self.run(ctx, jump);
@@ -1091,6 +1187,9 @@ impl eframe::App for PlayerApp {
                         "j steps through them, z and x move them",
                         TrackKind::Subtitle,
                     );
+                }
+                if let Some(to) = self.chapters.menu(ui, now, duration) {
+                    self.jump_exactly(to);
                 }
                 if self.session.is_file() {
                     ui.separator();
@@ -1329,8 +1428,8 @@ pub(crate) fn priority_label<T>(priority: &Result<T, String>) -> String {
     }
 }
 
-/// Opens the window and runs until it closes, or for `seconds`. `files`
-/// (files, or folders of media files) are the playlist it starts with.
+/// Opens the window and runs until it closes, or for `seconds`. `asked`
+/// has the playlist it starts with (files, or folders of media files).
 ///
 /// # Errors
 ///
@@ -1340,7 +1439,7 @@ pub fn run(
     overlay: bool,
     imported: bool,
     ai_null: bool,
-    files: Vec<PathBuf>,
+    asked: Asked,
 ) -> eframe::Result {
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -1382,7 +1481,7 @@ pub fn run(
                     // Asked on this thread, the one that renders.
                     let priority = raise_priority(std::env::consts::OS);
                     let got = priority.as_ref().map(|_| ()).map_err(Clone::clone);
-                    let mut app = PlayerApp::new(cc, got, seconds, overlay, imported, &files);
+                    let mut app = PlayerApp::new(cc, got, seconds, overlay, imported, asked);
                     if ai_null {
                         app.ai = Some(crate::ai::Ai::null());
                     }
@@ -1397,6 +1496,199 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A film with chapters beside it, in a folder of its own that goes with it.
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    struct Film(PathBuf);
+
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    impl Film {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("takt-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pattern-3s.mkv");
+            std::fs::copy(clip, dir.join("film.mkv")).unwrap();
+            std::fs::write(
+                dir.join("film.chapters.vtt"),
+                "WEBVTT\n\n00:00.000 --> 00:01.200\nOne\n\n00:01.200 --> 00:02.400\nTwo\n\n\
+                 00:02.400 --> 00:09.000\nThree\n\n00:09.000 --> 99:59:59.999\nBehind\n",
+            )
+            .unwrap();
+            Self(dir)
+        }
+
+        fn at(&self, time: &str) -> Asked {
+            let name = format!("{}#t={time}", self.0.join("film.mkv").display());
+            start_at::asked(vec![PathBuf::from(name)], None)
+        }
+    }
+
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    impl Drop for Film {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The player without a window and without sound, paused, so that a place it is sent to stays the place.
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    fn paused_player(pipeline: Pipeline) -> PlayerApp {
+        let mut session = Session::silent(Arc::new(SystemMonotonic::new()));
+        session.switch_pipeline(pipeline).unwrap();
+        let mut app = PlayerApp::bare(
+            session,
+            Err("a test".to_owned()),
+            None,
+            false,
+            #[cfg(windows)]
+            None,
+        );
+        app.run(&egui::Context::default(), Command::TogglePlay);
+        app
+    }
+
+    /// Passes of the interface until `done`.
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    fn pass_until(what: &str, app: &mut PlayerApp, done: impl Fn(&PlayerApp) -> bool) {
+        let asked = Instant::now();
+        while !done(app) {
+            assert!(asked.elapsed() < Duration::from_secs(15), "{what}");
+            app.follow_chapters();
+            app.take_due_frame();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    /// The jump to `target` has landed there: the test film has a keyframe every second, none of them near.
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    fn lands(app: &mut PlayerApp, target: i64) {
+        pass_until("the jump never landed", app, |app| {
+            app.seek_probe.is_none() && app.last_seek.is_some_and(|(to, _)| to == target)
+        });
+        let landed = app.last_seek.unwrap().1;
+        assert!(
+            (target - 60..=target + 120).contains(&landed),
+            "{landed} for {target}"
+        );
+    }
+
+    /// A film asked for at a second starts there, the page keys go from chapter to chapter, and a start behind the
+    /// end is the start of the film.
+    #[cfg(any(takt_ffmpeg, takt_libmpv))]
+    fn starts_and_steps(pipeline: Pipeline) {
+        let ctx = egui::Context::default();
+        let film = Film::new(&format!("start-{pipeline:?}"));
+        let mut app = paused_player(pipeline);
+        app.take_asked(film.at("1.5"));
+        lands(&mut app, 1_500);
+        let said = app.notice.clone().unwrap_or_default();
+        assert!(!said.contains("start"), "{said}");
+        pass_until("no chapters", &mut app, |app| {
+            !app.chapters.of(0).is_empty()
+        });
+        assert_eq!(app.chapters.of(app.session.duration_millis()).len(), 3);
+        for (command, target) in [
+            (Command::NextChapter, 2_400),
+            (Command::PreviousChapter, 1_200),
+        ] {
+            app.run(&ctx, command);
+            lands(&mut app, target);
+        }
+        // The chapters are no text for the picture.
+        let texts = app.session.tracks(TrackKind::Subtitle);
+        let embedded = if pipeline == Pipeline::Mpv { 2 } else { 0 };
+        assert_eq!(texts.len(), embedded, "{texts:?}");
+
+        app.take_asked(film.at("0:03:00"));
+        pass_until("never open", &mut app, |app| !app.session.opening());
+        assert!(app.seek_probe.is_none() && app.session.now_millis() < 500);
+        let said = app.notice.clone().unwrap_or_default();
+        assert!(said.contains("behind the end"), "{said}");
+    }
+
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn a_film_starts_at_its_second_and_steps_through_its_chapters_in_the_own_pipeline() {
+        let _one_at_a_time = crate::session::OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        starts_and_steps(Pipeline::Own);
+    }
+
+    #[cfg(takt_libmpv)]
+    #[test]
+    fn a_film_starts_at_its_second_and_steps_through_its_chapters_in_libmpv() {
+        starts_and_steps(Pipeline::Mpv);
+    }
+
+    /// F6 while the film opens: the other pipeline starts it at the same second.
+    #[cfg(all(takt_ffmpeg, takt_libmpv))]
+    #[test]
+    fn a_start_time_outlives_a_change_of_the_pipeline() {
+        let _one_at_a_time = crate::session::OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let film = Film::new("start-switch");
+        let mut app = paused_player(Pipeline::Mpv);
+        app.take_asked(film.at("1.5"));
+        app.run(&egui::Context::default(), Command::SwitchPipeline);
+        lands(&mut app, 1_500);
+        assert_eq!(app.session.backend_name(), "takt-sw");
+    }
+
+    /// The start time is the first file's: the one that plays in its place starts at its own start.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn the_start_time_of_a_file_that_is_missing_is_nobody_elses() {
+        let _one_at_a_time = crate::session::OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let film = Film::new("start-missing");
+        let mut app = paused_player(Pipeline::Own);
+        app.take_asked(Asked {
+            files: vec![film.0.join("gone.mkv"), film.0.join("film.mkv")],
+            start: Some(1_500),
+            problem: None,
+        });
+        pass_until("never open", &mut app, |app| !app.session.opening());
+        assert!(app.session.is_file() && app.seek_probe.is_none());
+        assert!(app.session.now_millis() < 500);
+    }
+
+    #[test]
+    fn a_start_time_that_is_none_is_said_beside_what_the_bar_says_already() {
+        let mut app = PlayerApp::bare(
+            Session::silent(Arc::new(SystemMonotonic::new())),
+            Err("a test".to_owned()),
+            None,
+            false,
+            #[cfg(windows)]
+            None,
+        );
+        app.notice = Some("a limit of the pipeline".to_owned());
+        app.take_asked(start_at::asked(Vec::new(), Some("soon")));
+        let said = app.notice.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("a limit of the pipeline; no start time"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_chapters_file_dropped_alone_is_no_entry_and_no_subtitle() {
+        let mut app = PlayerApp::bare(
+            Session::silent(Arc::new(SystemMonotonic::new())),
+            Err("a test".to_owned()),
+            None,
+            false,
+            #[cfg(windows)]
+            None,
+        );
+        app.take_paths(&[PathBuf::from("film.chapters.vtt")], false);
+        assert!(app.playlist.entries().is_empty() && !app.session.opening());
+        let said = app.notice.clone().unwrap_or_default();
+        assert!(said.starts_with("chapters are read"), "{said}");
+    }
 
     /// Somebody listens to a playlist with the window minimized: no pass of the interface
     /// comes (nothing here calls `update`), the entry that plays ends, and the next one

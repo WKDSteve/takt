@@ -324,7 +324,7 @@ fn time(millis: i64) -> String {
     clippy::cast_precision_loss,
     reason = "a place on the screen, off by less than a pixel"
 )]
-fn place(rect: egui::Rect, millis: i64, duration: i64) -> f32 {
+pub(super) fn place(rect: egui::Rect, millis: i64, duration: i64) -> f32 {
     let share = millis.clamp(0, duration) as f32 / duration as f32;
     egui::lerp(rect.x_range(), share)
 }

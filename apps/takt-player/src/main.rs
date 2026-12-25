@@ -6,7 +6,8 @@
 //! with a moving test picture; a file dropped on it plays through libmpv
 //! (`MpvBackend`) in a build that links it (`TAKT_LIBMPV_DIR`,
 //! `docs/BUILD.md`); files and folders named on the command line are the
-//! playlist it starts with. `--headless` runs the measuring loop of Phase 0
+//! playlist it starts with, and `--start=<time>` or `film.mkv#t=<time>` says
+//! where the first one starts (`start_at`). `--headless` runs the measuring loop of Phase 0
 //! without a window instead.
 //!
 //! For the test picture, sound goes to the default output device
@@ -28,6 +29,7 @@
 mod ai;
 mod app;
 mod audio;
+mod chapters;
 mod check_start;
 // The own pipeline against libmpv, picture by picture: only in a build that has both.
 #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
@@ -50,6 +52,7 @@ mod refresh;
 mod render;
 mod session;
 mod sound;
+mod start_at;
 mod startlog;
 mod theme;
 mod ui;
@@ -164,7 +167,9 @@ fn run() -> ExitCode {
     // `--ai-null`: start the AI service without a model and give it one job for dummy markers;
     // the overlay shows its state. Without the option no service is started.
     let ai_null = args.iter().any(|arg| arg == "--ai-null");
-    match ui::run(seconds, overlay, imported, ai_null, files(&args[1..])) {
+    // `--start=<time>`: where the first file starts, as `film.mkv#t=<time>` does (`start_at`).
+    let asked = start_at::asked(files(&args[1..]), start_at::option(&args[1..]));
+    match ui::run(seconds, overlay, imported, ai_null, asked) {
         // The window closed because its GPU device was lost; it said why (`render::loss`).
         Ok(()) if render::loss::recorded().is_some() => ExitCode::FAILURE,
         Ok(()) => ExitCode::SUCCESS,
