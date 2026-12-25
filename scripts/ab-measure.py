@@ -67,6 +67,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -334,15 +335,24 @@ def run_file(command, env):
     print("+ " + " ".join(str(part) for part in command), file=sys.stderr)
     before = system_times()
     started = time.monotonic()
-    child = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env
-    )
-    tree = ProcessTree(child.pid) if os.name == "nt" else None
-    while child.poll() is None:
-        if tree:
-            tree.sample()
-        time.sleep(0.25)
-    out, err = child.communicate()
+    # Files, not pipes: nobody reads while the player runs, and a full pipe would stop it for ever.
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        child = subprocess.Popen(command, stdout=out_file, stderr=err_file, env=env)
+        try:
+            tree = ProcessTree(child.pid) if os.name == "nt" else None
+            while child.poll() is None:
+                if tree:
+                    tree.sample()
+                time.sleep(0.25)
+        finally:
+            # Still there only when the script was interrupted.
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        out_file.seek(0)
+        err_file.seek(0)
+        out = out_file.read().decode("utf-8", "replace")
+        err = err_file.read().decode("utf-8", "replace")
     wall = time.monotonic() - started
     after = system_times()
     result = result_line(out)

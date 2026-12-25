@@ -64,16 +64,21 @@ def encoders(ffmpeg):
 
 
 def make(ffmpeg, target, size, pix_fmt, encoder, options, seconds):
-    """Runs one encode; True when the clip is there afterwards."""
+    """Runs one encode; True when the clip is there afterwards.
+
+    It gets its name when it is whole: a clip that exists is kept, and half of one would be measured from then on.
+    """
+    part = target.with_name("part-" + target.name)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     command += ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate=60,format={pix_fmt}"]
     command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
     command += ["-t", str(seconds), "-c:v", encoder, "-g", "120"] + options
-    command += ["-c:a", "aac", "-b:a", "128k", str(target)]
+    command += ["-c:a", "aac", "-b:a", "128k", str(part)]
     done = subprocess.run(command, capture_output=True, text=True)
-    if done.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
-        target.unlink(missing_ok=True)
+    if done.returncode != 0 or not part.is_file() or part.stat().st_size == 0:
+        part.unlink(missing_ok=True)
         return False
+    part.replace(target)
     return True
 
 
