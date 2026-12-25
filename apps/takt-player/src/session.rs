@@ -294,6 +294,8 @@ struct Own {
     rebuilt: Option<std::time::Instant>,
     /// [`Session::take_limit_note`] has said what there is to say.
     limit_told: bool,
+    /// [`Session::take_missing_picture`] has said it.
+    missing_told: bool,
 }
 
 /// The feed of the sound and what it has to tell the session. A window that
@@ -822,6 +824,7 @@ impl Session {
                 volume: self.volume,
                 rebuilt: None,
                 limit_told: false,
+                missing_told: false,
             });
             // The default track of the file plays: the backend was asked for it with
             // the file (`own_options`), so its sound is there from the first packet on.
@@ -1535,6 +1538,32 @@ impl Session {
         }
     }
 
+    /// Why the file that plays shows no picture: its pixel format, by name.
+    /// `None` when that is not so, or not known yet (the first picture tells).
+    #[must_use]
+    pub fn missing_picture(&self) -> Option<String> {
+        match &self.kind {
+            Kind::Own(own) => own
+                .source
+                .uncarried_format()
+                .map(|name| format!("no picture: the pixel format {name} is not supported yet")),
+            _ => None,
+        }
+    }
+
+    /// [`Session::missing_picture`], once for each file that is opened:
+    /// asked with every pass, not told for every picture.
+    pub fn take_missing_picture(&mut self) -> Option<String> {
+        if matches!(&self.kind, Kind::Own(own) if own.missing_told) {
+            return None;
+        }
+        let missing = self.missing_picture()?;
+        if let Kind::Own(own) = &mut self.kind {
+            own.missing_told = true;
+        }
+        Some(missing)
+    }
+
     /// The source in one line, for the diagnostics.
     #[must_use]
     pub fn source_line(&self) -> String {
@@ -1578,8 +1607,11 @@ impl Session {
                 let colour = stats.shown.map_or(String::new(), |(color, detail)| {
                     format!(", {}", own_colour_note(color, detail))
                 });
+                let missing = stats
+                    .uncarried_format
+                    .map_or(String::new(), |name| format!(", {name} not shown"));
                 format!(
-                    "{} ({}), {size}, copy {copy}, pool empty {}x, decode errors {}{colour}",
+                    "{} ({}), {size}, copy {copy}, pool empty {}x, decode errors {}{missing}{colour}",
                     own.source.name(),
                     stats.decoder,
                     stats.decode.pool_exhausted,
@@ -2524,6 +2556,48 @@ mod tests {
         );
         assert!(session.source_line().contains("(libdav1d)"));
         assert!(crate::render::Picture::from_frame(first).is_ok());
+    }
+
+    /// A format without a path to the screen is said once, not as an error for every picture, and
+    /// the file still ends; the next file has a picture and nothing to say.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn a_file_in_a_format_that_is_not_carried_says_so_once() {
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let mut session = session();
+        own(&mut session);
+        session
+            .open_file(&data.join("decode-hevc-gray.mp4"))
+            .unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        let asked = std::time::Instant::now();
+        while !session.is_eof() {
+            assert!(session.next_frame().unwrap().is_none(), "a picture");
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(10),
+                "no end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Known by the time the end is: the playlist goes on right then.
+        let missing = session.missing_picture().expect("the reason");
+        assert!(missing.contains("pixel format gray "), "{missing}");
+        assert_eq!(session.take_missing_picture(), Some(missing));
+        assert_eq!(session.take_missing_picture(), None, "said once");
+        let line = session.source_line();
+        assert!(line.contains("decode errors 0, gray not shown"), "{line}");
+
+        session
+            .open_file(&data.join("decode-hevc-422-12bit.mp4"))
+            .unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        let first = frame(&mut session);
+        assert_eq!(first.get().meta().format, PixelFormat::Yuv422P12);
+        assert!(crate::render::Picture::from_frame(first).is_ok());
+        assert_eq!(session.take_missing_picture(), None);
     }
 
     /// A file that is still being opened when the pipeline changes is opened by the other one.

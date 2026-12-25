@@ -280,6 +280,13 @@ impl PlayerApp {
         {
             self.notice = Some(note.to_owned());
         }
+        // A file without a picture says why, over any other line: once.
+        if let Some(missing) = self.session.take_missing_picture() {
+            eprintln!("takt-player: {missing}");
+            // Nor does the last picture of the file before stay in its place.
+            self.shown = None;
+            self.notice = Some(missing);
+        }
         if self.state.playing() {
             // While a file is being opened nothing has ended: the source
             // that is on its way has no frames yet.
@@ -287,7 +294,12 @@ impl PlayerApp {
             if eof && frame.is_none() {
                 // The end of an entry: on to the next one, if there is one.
                 if let Some(next) = self.playlist.next().map(Path::to_path_buf) {
-                    self.play(&next);
+                    if self.session.missing_picture().is_some() {
+                        // The bar goes on saying why nothing was seen.
+                        self.play_or_skip(next);
+                    } else {
+                        self.play(&next);
+                    }
                     return;
                 }
             }
