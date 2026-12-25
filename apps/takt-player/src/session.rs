@@ -433,6 +433,7 @@ impl Own {
     fn rebuild_sound(&mut self, why: &str) {
         let at = self.clock.now();
         let paused = self.clock.is_paused();
+        let waits = self.clock.is_holding();
         let now = std::time::Instant::now();
         let again = self
             .rebuilt
@@ -465,6 +466,11 @@ impl Own {
             if let Err(e) = self.source.seek(at, SeekMode::Exact) {
                 eprintln!("takt-player: sound: {e}");
             }
+        } else if !waits {
+            // Without a track the pictures play on where they are. No first picture is to come
+            // that would release a clock held here.
+            fed.told = None;
+            return;
         }
         self.start_sound(&mut fed, at, paused);
     }
@@ -524,14 +530,16 @@ impl Own {
             self.clock.hold(at);
             self.clock.set_paused(false);
             let now = std::time::Instant::now();
-            let mut fed = locked(&self.fed);
+            let shared = Arc::clone(&self.fed);
+            let mut fed = locked(&shared);
             fed.told = None;
             if !fed.feed.resume(at, now) {
                 // The feed has that sound no more: decode it again.
                 if let Err(e) = self.source.seek(at, SeekMode::Exact) {
                     eprintln!("takt-player: resume: {e}");
                 }
-                fed.feed.begin(at, now);
+                // The pictures are decoded again as well: the sound waits for the first.
+                self.start_sound(&mut fed, at, false);
             }
         }
     }
@@ -2270,6 +2278,75 @@ mod tests {
         assert_eq!(session.now_millis(), held);
         session.set_paused(false);
         played_to(&mut session, held + 100);
+    }
+
+    /// Without a sound track the first picture of a jump starts the clock. A lost device is no
+    /// jump: the pictures play on, and a clock held there would wait for ever.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn a_device_lost_without_a_sound_track_does_not_stop_the_film() {
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        session.select_track(TrackKind::Audio, None).unwrap();
+        played_to(&mut session, 200);
+
+        let Kind::Own(own) = &mut session.kind else {
+            panic!("the own pipeline plays");
+        };
+        own.audio.lose("unplugged");
+        own.pump_sound();
+        assert!(own.rebuilt.is_some(), "a new sound path");
+        assert!(!own.clock.is_holding(), "the clock waits for no picture");
+        let here = session.now_millis();
+        played_to(&mut session, here + 200);
+    }
+
+    /// The sound of a track that is shorter than the film has ended: a resume jumps to where
+    /// the clock stands, and the sound waits for the first picture there as after any jump.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn a_resume_that_decodes_again_waits_for_the_first_picture() {
+        let _one_at_a_time = OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/sync-flash-click.mkv"
+        );
+        let mut session = session();
+        own(&mut session);
+        session.open_file(Path::new(clip)).unwrap();
+        assert_eq!(opened(&mut session), Ok(()));
+        played_to(&mut session, 200);
+
+        let Kind::Own(own) = &mut session.kind else {
+            panic!("the own pipeline plays");
+        };
+        // Without its thread nothing but a pass of this test feeds the sound: what the resume
+        // leaves behind can be looked at.
+        own.feeder = None;
+        locked(&own.fed).feed.stop();
+        session.set_paused(true);
+        session.set_paused(false);
+        let held = session.now_millis();
+        let Kind::Own(own) = &session.kind else {
+            panic!("the own pipeline plays");
+        };
+        assert!(own.clock.is_holding());
+        assert!(
+            locked(&own.fed).picture.is_some(),
+            "the sound does not wait for the picture"
+        );
+        played_to(&mut session, held + 200);
     }
 
     /// The first frame of every click in what a device was handed: sound after at least
