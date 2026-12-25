@@ -30,7 +30,10 @@
 //! picture for half a second, the thread leaves pictures out
 //! ([`PipelineStats::unfetched`]): whole groups, so that the pictures can go on from the last
 //! keyframe it passed once somebody asks again. What was decoded before comes out first, late;
-//! a caller with a clock skips it. In a file whose keyframes are rarer than what may wait,
+//! a caller with a clock skips it. The decoder starts anew at that keyframe: where the groups
+//! are open (HEVC with CRA pictures, H.264 with recovery points), the pictures that lead it
+//! refer to pictures that were left out, and a decoder that starts there does not show them.
+//! In a file whose keyframes are rarer than what may wait,
 //! nothing can go on by itself: [`SoftwareBackend::waits_for_keyframe`] says so, and a jump to
 //! where the caller is brings the pictures back.
 //!
@@ -316,6 +319,11 @@ struct Pump {
     unfetched: u64,
     /// Packets of pictures are left out until a keyframe comes.
     skipping: bool,
+    /// Packets were left out since the last one the decoder got: the next one is a keyframe
+    /// whose group may be open, so the decoder is drained before it and starts anew with it.
+    gap: bool,
+    /// Ends the decoder still answers such drains with; they are not the end of the film.
+    restarts: u32,
     read_error: Option<String>,
     audio_options: AudioOptions,
     sound: Option<Sound>,
@@ -451,6 +459,15 @@ impl Pump {
                 }
             }
             if let Some(packet) = self.held.pop_front() {
+                if self.gap {
+                    // The pictures that lead this keyframe refer to pictures that were left
+                    // out. A decoder that goes on shows them built from whatever it still
+                    // holds; one that starts anew knows that they cannot be decoded and keeps
+                    // them. What it decoded before the gap still comes out.
+                    self.gap = false;
+                    self.decoder.drain().map_err(|e| e.to_string())?;
+                    self.restarts = self.restarts.saturating_add(1);
+                }
                 match self.decoder.send(&packet).map_err(|e| e.to_string())? {
                     Sent::WindowFull => self.held.push_front(packet),
                     sent => {
@@ -480,6 +497,10 @@ impl Pump {
             match self.decoder.try_next().map_err(|e| e.to_string())? {
                 Next::Frame(decoded) => {
                     self.pending = Some(Message::Frame(self.generation, decoded));
+                }
+                Next::End if self.restarts > 0 => {
+                    self.restarts -= 1;
+                    progress = true;
                 }
                 Next::End => self.pending = Some(Message::End(self.generation)),
                 Next::Idle | Next::PoolExhausted => {}
@@ -600,6 +621,7 @@ impl Pump {
                 self.held.len()
             }
         };
+        self.gap = true;
         for packet in self.held.drain(..keep_from) {
             self.held_bytes = self.held_bytes.saturating_sub(packet.data.len());
             self.unfetched += 1;
@@ -675,6 +697,9 @@ impl Pump {
         }
         self.decoder.flush().map_err(|e| e.to_string())?;
         self.decoder.skip_before(first);
+        // The flush made the answers to earlier drains stale: none of them comes any more.
+        self.gap = false;
+        self.restarts = 0;
         self.ended = false;
         self.drained = false;
         self.read_error = None;
@@ -1275,6 +1300,8 @@ impl VideoBackend for SoftwareBackend {
             oversized: 0,
             unfetched: 0,
             skipping: false,
+            gap: false,
+            restarts: 0,
             read_error: None,
             audio_options: self.options.audio.clone(),
             sound: None,

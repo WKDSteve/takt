@@ -1079,6 +1079,85 @@ mod with_ffmpeg {
         assert_eq!(backend.pipeline_stats().unfetched, unfetched);
     }
 
+    /// Films with open groups of pictures (HEVC: every keyframe but the first is a CRA picture;
+    /// H.264: an I picture with a recovery point), where the pictures that follow a keyframe
+    /// in the file but come before it in time refer to the group before. After groups were
+    /// left out, those pictures have nothing to refer to: none of them may be shown wrong. The
+    /// grey of a picture of these clips is its number modulo 23 (scripts/make-open-gop-clips.py),
+    /// which a picture built from another group does not have.
+    #[test]
+    fn pictures_after_groups_left_out_are_whole_with_open_groups() {
+        for name in ["open-gop-hevc.mkv", "open-gop-h264.mkv"] {
+            // 180 pictures in six seconds, a keyframe every 30, silence next to them.
+            let file = repository_clip(name);
+            let mut options = backend_options();
+            options.sound = true;
+            options.held_pictures = 40;
+            let mut backend = SoftwareBackend::new(options);
+            backend.open(file.to_str().unwrap()).unwrap();
+            let samples = listened(&backend);
+            assert_eq!(samples.len() / 2, 288_000, "{name}: six seconds of sound");
+            let unfetched = backend.pipeline_stats().unfetched;
+            assert!(unfetched > 30, "{name}: no group was left out");
+
+            // (number of the picture, its largest distance from the grey it was written with)
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + WAIT;
+            while !backend.is_eof() {
+                assert!(Instant::now() < deadline, "{name}: no end in {WAIT:?}");
+                let Some(frame) = backend.next_frame(&Late).unwrap() else {
+                    std::thread::sleep(Duration::from_micros(200));
+                    continue;
+                };
+                let picture = frame.get();
+                let millis = picture
+                    .meta()
+                    .pts
+                    .rescale(Rational::MILLIS)
+                    .unwrap()
+                    .ticks();
+                let number = (millis * 30 + 500) / 1000;
+                // Written as full-range grey, kept as limited-range luma.
+                let wanted = 16 + ((16 + (number % 23) * 9) * 219 + 127) / 255;
+                let luma = picture.plane(0).unwrap();
+                let row = picture.row_bytes(0).unwrap();
+                let stride = picture.stride(0).unwrap();
+                let worst = luma
+                    .chunks(stride)
+                    .flat_map(|line| &line[..row])
+                    .map(|&value| (i64::from(value) - wanted).abs())
+                    .max()
+                    .unwrap();
+                seen.push((number, worst));
+            }
+            let stats = backend.pipeline_stats();
+            assert_eq!(stats.unfetched, unfetched, "{name}");
+            assert!(
+                seen.iter().any(|(number, _)| *number >= 60),
+                "{name}: no picture from a later group: {seen:?}"
+            );
+            assert!(
+                seen.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{name}: the pictures are not in their order: {seen:?}"
+            );
+            let wrong: Vec<_> = seen.iter().filter(|(_, worst)| *worst > 3).collect();
+            assert!(
+                wrong.is_empty(),
+                "{name}: pictures that are not what the file holds (number, distance in grey): \
+                 {wrong:?} of {seen:?}; {} packets, {} frames",
+                stats.decode.packets,
+                stats.decode.frames
+            );
+            println!(
+                "{name}: {} packets to the decoder, {} frames from it, {} errors, shown {:?}",
+                stats.decode.packets,
+                stats.decode.frames,
+                stats.decode.errors,
+                seen.iter().map(|(number, _)| *number).collect::<Vec<_>>()
+            );
+        }
+    }
+
     /// A tap hands out the sound of the file on another thread, the same blocks the backend
     /// would, and nothing once the file is closed (which does not wait for the tap).
     #[test]
