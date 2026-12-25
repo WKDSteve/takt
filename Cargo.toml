@@ -7,6 +7,7 @@ members = [
     "crates/takt-audio",
     "crates/takt-backend",
     "crates/takt-ipc",
+    "crates/takt-ai",
     "crates/takt-demux",
     "crates/takt-decode",
     "crates/takt-gpu",
@@ -26,6 +27,7 @@ takt-core = { path = "crates/takt-core", version = "0.0.1" }
 takt-clock = { path = "crates/takt-clock", version = "0.0.1" }
 takt-audio = { path = "crates/takt-audio", version = "0.0.1" }
 takt-ipc = { path = "crates/takt-ipc", version = "0.0.1" }
+takt-ai = { path = "crates/takt-ai", version = "0.0.1" }
 
 [workspace.lints.rust]
 # Decided 2026-10-30: deny, not forbid (a FFI project needs it in named places). Only a module that

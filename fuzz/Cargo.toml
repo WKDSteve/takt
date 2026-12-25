@@ -17,6 +17,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 takt-demux = { path = "../crates/takt-demux" }
 takt-decode = { path = "../crates/takt-decode" }
+takt-ai = { path = "../crates/takt-ai" }
 
 [[bin]]
 name = "protocol_reader"
@@ -28,6 +29,13 @@ bench = false
 [[bin]]
 name = "decode_reader"
 path = "fuzz_targets/decode_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ai_reader"
+path = "fuzz_targets/ai_reader.rs"
 test = false
 doc = false
 bench = false

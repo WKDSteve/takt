@@ -87,16 +87,17 @@ impl Pipeline {
 /// with a newer cargo). A release build never does: what it starts lies next
 /// to it or where the person said.
 fn helper_dir() -> Result<PathBuf, String> {
+    helper_dir_of(takt_decode::HELPER_NAME)
+}
+
+/// As [`helper_dir`], for the helper program `name` (without the suffix of the system).
+pub fn helper_dir_of(name: &str) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("TAKT_HELPER_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
-    let exe = std::env::current_exe().map_err(|e| format!("own pipeline: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("helper programs: {e}"))?;
     let dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let helper = format!(
-        "{}{}",
-        takt_decode::HELPER_NAME,
-        std::env::consts::EXE_SUFFIX
-    );
+    let helper = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let levels = if cfg!(debug_assertions) { 5 } else { 1 };
     Ok(dir
         .ancestors()

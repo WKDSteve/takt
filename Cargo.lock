@@ -3005,6 +3005,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "takt-ai"
+version = "0.0.1"
+dependencies = [
+ "takt-core",
+ "takt-ipc",
+]
+
+[[package]]
 name = "takt-audio"
 version = "0.0.1"
 dependencies = [
@@ -3086,6 +3094,7 @@ dependencies = [
  "pollster",
  "serde_json",
  "sysinfo",
+ "takt-ai",
  "takt-audio",
  "takt-backend",
  "takt-clock",

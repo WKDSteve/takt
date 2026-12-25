@@ -25,7 +25,8 @@ Ein Medienplayer in Rust, der zu einem Live-Studio, einem Video-Editor und spät
 | Phase 0 und ihr Review | [docs/PHASE-0.md](docs/PHASE-0.md), [docs/reviews/](docs/reviews/) |
 | Welche Programme takt startet (mit libmpv keins zum Abspielen; die eigene Pipeline je Datei einen Hilfsprozess für den Demuxer und einen für den Decoder; der Schnitt `ffprobe` und `ffmpeg`) und unter welchen Regeln | [docs/PROCESSES.md](docs/PROCESSES.md) |
 | Aufnahmen verlustfrei zurechtschneiden und exportieren (`i`, `o`, `e`) | [docs/SCHNITT.md](docs/SCHNITT.md) |
-| Fuzzing der Leseseite der Hilfsprozess-Protokolle (Demuxer, Decoder) | [fuzz/README.md](fuzz/README.md) |
+| Fuzzing der Leseseite der Hilfsprozess-Protokolle (Demuxer, Decoder, KI-Dienste) | [fuzz/README.md](fuzz/README.md) |
+| Protokoll der KI-Dienste (Hilfsprozesse der Zone 3; gebaut ist der Rahmen mit einem Dienst ohne Modell, `takt-player --ai-null`) | [docs/AI-PROTOCOL.md](docs/AI-PROTOCOL.md) |
 | Bauen mit libmpv und FFmpeg | [docs/BUILD.md](docs/BUILD.md) |
 | Tasten und Maus des Players (`?` im Fenster, `takt-player --keys`) | [docs/KEYS.md](docs/KEYS.md) |
 | Den neuesten grünen Stand installieren (Windows, Pre-release `latest`, nicht signiert): `gh release download latest -R WKDSteve/takt -D takt-dl; Unblock-File takt-dl\takt-windows-x86_64.zip; Expand-Archive takt-dl\takt-windows-x86_64.zip takt-latest; .\takt-latest\install.ps1 [-DesktopShortcut]` (Prüfsumme in `takt-dl\SHA256SUMS`; das Zip in einen neuen, leeren Ordner entpacken; Startmenü „Takt“, Eintrag unter *Einstellungen > Apps*). **Dieses Zip spielt keine Dateien:** es ist ohne libmpv gebaut und zeigt nur das Testbild | [Releases](https://github.com/WKDSteve/takt/releases/tag/latest) |
@@ -70,9 +71,9 @@ Takt verwendet eine Lizenz-Topologie statt einer einzelnen Lizenz:
 
 | Zone | Bereich | Lizenz |
 |---|---|---|
-| 1 | Wiederverwendbare Kern-Crates, dazu `takt-ipc` (das Protokoll der Hilfsprozesse, damit auch ein Zone-3-Prozess es linken kann) | `Apache-2.0 OR MIT` |
+| 1 | Wiederverwendbare Kern-Crates, dazu `takt-ipc` (das Protokoll der Hilfsprozesse, damit auch ein Zone-3-Prozess es linken kann) und `takt-ai` (das Protokoll der KI-Dienste, aus demselben Grund) | `Apache-2.0 OR MIT` |
 | 2 | Anwendungen und Medien-Pipeline | `GPL-3.0-or-later` |
-| 3 | Isolierte Hilfsprozesse (VST3-Bridge, GPL-Encoder) | eigene Lizenz je Prozess |
+| 3 | Isolierte Hilfsprozesse (VST3-Bridge, GPL-Encoder, KI-Dienste) | eigene Lizenz je Prozess |
 
 GPLv3 ist in Zone 2 die *ermöglichende*, nicht die einschränkende Wahl: sie schaltet VST3, x264/x265 und Qt frei, ohne Verträge oder Registrierung.
 

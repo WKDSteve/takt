@@ -123,6 +123,8 @@ pub struct Snapshot {
     /// What building the overlay costs per pass: p50 upper bound in
     /// microseconds and the maximum in nanoseconds.
     pub overlay_cost: Option<(u64, u64)>,
+    /// The AI service in one line (`crate::ai`), `None` when none was asked for.
+    pub ai: Option<String>,
 }
 
 /// Writes the text of F4 into a new file at `path`. A file or a link that is there already is
@@ -294,6 +296,9 @@ impl Snapshot {
                 )
             }),
         ));
+        if let Some(ai) = &self.ai {
+            lines.push(("ai", ai.clone()));
+        }
         lines.push((
             "overlay",
             self.overlay_cost.map_or("-".to_owned(), |(p50, max)| {
@@ -524,6 +529,7 @@ mod tests {
                 memory_bytes: 64 * 1024 * 1024,
             }),
             overlay_cost: Some((128, 200_000)),
+            ai: None,
         }
     }
 
@@ -551,6 +557,22 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected:?} missing in\n{text}");
         }
+    }
+
+    #[test]
+    fn the_ai_service_has_a_line_only_when_one_was_asked_for() {
+        let without = snapshot().report("takt diagnostics");
+        assert!(
+            !without.lines().any(|line| line.starts_with("ai ")),
+            "{without}"
+        );
+        let mut asked = snapshot();
+        asked.ai = Some("null 1, done, 6 results, not confined".to_owned());
+        let text = asked.report("takt diagnostics");
+        assert!(
+            text.contains("ai          null 1, done, 6 results, not confined"),
+            "{text}"
+        );
     }
 
     #[test]

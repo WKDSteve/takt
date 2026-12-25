@@ -13,6 +13,8 @@ publish = false
 [dependencies]
 takt-core.workspace = true
 takt-clock.workspace = true
+# The AI services as helper processes: only `--ai-null` starts one (the service without a model). Zone 1.
+takt-ai.workspace = true
 takt-backend = { path = "../../crates/takt-backend", version = "0.0.1" }
 # The own pipeline as the second backend next to libmpv: the client of the decode helper and, through it, of the
 # demux helper. Links no FFmpeg (the helpers do); zone 2.

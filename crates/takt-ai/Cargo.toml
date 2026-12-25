@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+[package]
+name = "takt-ai"
+version = "0.0.1"
+description = "AI services of Takt as helper processes: the versioned protocol, the frame a service is written in, the client that starts and watches one"
+license = "Apache-2.0 OR MIT"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Zone 1 and nothing but the two crates of zone 1 it stands on: a service of zone 3 carries the license of
+# its model and its runtime, and it must be able to link the code that speaks this protocol whatever that is.
+[dependencies]
+takt-core.workspace = true
+takt-ipc.workspace = true
+
+# The service without a model: it answers a job for markers with one marker every ten seconds and refuses
+# every other job. It is what the frame is tried with, in the tests and in the player (`--ai-null`).
+[[bin]]
+name = "takt-ai-null"
+path = "src/bin/takt-ai-null.rs"
+test = false
+doc = false
+
+# A service that speaks the protocol and misbehaves on demand (hangs, dies, lies, floods): the tests of this
+# crate start it, and a service written in another language can be checked against what it shows. No part
+# of any product.
+[[bin]]
+name = "takt-ai-probe"
+path = "src/bin/takt-ai-probe.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

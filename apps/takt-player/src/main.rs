@@ -23,6 +23,7 @@
 //! part of; it is what the entry in Settings > Apps runs (`uninstall`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod audio;
 mod check_start;
@@ -133,7 +134,10 @@ fn main() -> ExitCode {
     // `--imported`: the pictures reach the GPU as those of a hardware decoder will, through a texture
     // another device wrote (Windows; a check of that path, the overlay says how it went).
     let imported = args.iter().any(|arg| arg == "--imported");
-    match ui::run(seconds, overlay, imported, files(&args[1..])) {
+    // `--ai-null`: start the AI service without a model and give it one job for dummy markers;
+    // the overlay shows its state. Without the option no service is started.
+    let ai_null = args.iter().any(|arg| arg == "--ai-null");
+    match ui::run(seconds, overlay, imported, ai_null, files(&args[1..])) {
         // The window closed because its GPU device was lost; it said why (`render::loss`).
         Ok(()) if render::loss::recorded().is_some() => ExitCode::FAILURE,
         Ok(()) => ExitCode::SUCCESS,

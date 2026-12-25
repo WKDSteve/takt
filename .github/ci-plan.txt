@@ -16,8 +16,8 @@ libmpv-windows = @common,crates,apps/takt-player,docs/BUILD.md
 # takt-demux and takt-decode with FFmpeg on Linux, Windows and macOS (parts 1, 2, 3): a change of the player alone leaves them.
 ffmpeg x3 = @common,@ffmpeg
 licenses = @common,crates,apps
-# takt-core, takt-clock, takt-audio, takt-ipc (parts 1 to 4) alone and free of copyleft.
-zone1 x4 = @common,crates,deny-zone1.toml
+# takt-core, takt-clock, takt-audio, takt-ipc, takt-ai (parts 1 to 5) alone and free of copyleft.
+zone1 x5 = @common,crates,deny-zone1.toml
 msrv = @common,crates,apps
 # No paths: text runs for every new tree (it is the cheap one, and it reads the whole tree).
 text =

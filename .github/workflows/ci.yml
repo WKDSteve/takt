@@ -679,11 +679,11 @@ jobs:
         with:
           command: check all
 
-  # Part 1 takt-core, 2 takt-clock, 3 takt-audio, 4 takt-ipc.
+  # Part 1 takt-core, 2 takt-clock, 3 takt-audio, 4 takt-ipc, 5 takt-ai.
   zone1:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.results).zone1 != 'reuse' }}
-    name: zone1 (${{ matrix.part }}/4)
+    name: zone1 (${{ matrix.part }}/5)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # On main a job that started is finished; a newer one waits, and GitHub keeps the newest waiting one.
@@ -695,7 +695,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(needs.plan.outputs.parts).zone1 }}
     env:
-      CRATE: ${{ fromJSON('{"1":"takt-core","2":"takt-clock","3":"takt-audio","4":"takt-ipc"}')[format('{0}', matrix.part)] }}
+      CRATE: ${{ fromJSON('{"1":"takt-core","2":"takt-clock","3":"takt-audio","4":"takt-ipc","5":"takt-ai"}')[format('{0}', matrix.part)] }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-12
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, resolved 2026-11-12

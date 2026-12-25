@@ -130,6 +130,8 @@ struct PlayerApp {
     /// why they do not.
     #[cfg(windows)]
     importer: Option<Result<render::import::Importer, String>>,
+    /// `--ai-null`: the AI service of this run. `None` without the option: nothing is started.
+    ai: Option<crate::ai::Ai>,
 }
 
 impl PlayerApp {
@@ -210,6 +212,7 @@ impl PlayerApp {
             priority,
             #[cfg(windows)]
             importer,
+            ai: None,
         }
     }
 
@@ -731,6 +734,7 @@ impl PlayerApp {
             sample_rate: clock.sample_rate(),
             process: self.process.load(),
             overlay_cost: diagnostics::overlay_cost(&self.overlay_cost.snapshot()),
+            ai: self.ai.as_ref().map(crate::ai::Ai::line),
         }
     }
 
@@ -1007,6 +1011,9 @@ impl eframe::App for PlayerApp {
         self.cut
             .follow(self.session.current().filter(|_| self.session.is_file()));
         self.cut.poll();
+        if let Some(ai) = self.ai.as_mut() {
+            ai.poll();
+        }
         for command in commands(ctx) {
             self.run(ctx, command);
         }
@@ -1320,6 +1327,7 @@ pub fn run(
     seconds: Option<u64>,
     overlay: bool,
     imported: bool,
+    ai_null: bool,
     files: Vec<PathBuf>,
 ) -> eframe::Result {
     let mut options = eframe::NativeOptions {
@@ -1362,10 +1370,11 @@ pub fn run(
                     // Asked on this thread, the one that renders.
                     let priority = raise_priority(std::env::consts::OS);
                     let got = priority.as_ref().map(|_| ()).map_err(Clone::clone);
-                    Tended::new(
-                        PlayerApp::new(cc, got, seconds, overlay, imported, &files),
-                        priority.ok(),
-                    )
+                    let mut app = PlayerApp::new(cc, got, seconds, overlay, imported, &files);
+                    if ai_null {
+                        app.ai = Some(crate::ai::Ai::null());
+                    }
+                    Tended::new(app, priority.ok())
                 },
                 loss,
             )))
