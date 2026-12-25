@@ -151,6 +151,10 @@ pub struct PipelineStats {
     pub untimed: u64,
     /// libavcodec's name of the decoder.
     pub decoder: String,
+    /// What the operating system holds the three helpers to, as each reported it at its start:
+    /// demuxer, picture decoder, sound decoder (`None` while there is none, or when a helper was
+    /// not asked). A layer that is missing is to be said, not assumed.
+    pub confined: [Option<takt_ipc::message::Confinement>; 3],
     /// Matrix coefficients (ITU-T H.273) of the last picture, 2 for unspecified.
     pub matrix: u8,
     /// What the last picture handed out says about its colour; `None` before the first.
@@ -614,6 +618,11 @@ impl Pump {
         };
         match AudioDecoder::open(&stream, &self.audio_options) {
             Ok(decoder) => {
+                self.shared
+                    .stats
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .confined[2] = decoder.confinement();
                 self.sound = Some(Sound {
                     decoder,
                     stream: stream.index,
@@ -1233,11 +1242,12 @@ impl VideoBackend for SoftwareBackend {
             .map_or(1, |duration| duration.ticks().max(1));
 
         let shared = Arc::new(Shared::new());
-        shared
-            .stats
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .decoder = decoder.decoder_name().to_owned();
+        {
+            let mut stats = shared.stats.lock().unwrap_or_else(PoisonError::into_inner);
+            stats.decoder = decoder.decoder_name().to_owned();
+            stats.confined[0] = demuxer.confinement();
+            stats.confined[1] = decoder.confinement();
+        }
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let sound_commands = command_tx.clone();
         let (message_tx, message_rx) = std::sync::mpsc::sync_channel(self.options.queue.max(1));

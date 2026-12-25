@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use crate::error::{IpcError, ProtocolError, tame};
 use crate::ffi::{Region, SharedMemory};
 use crate::frame::{Frame, FrameDecoder, encode};
-use crate::message::{AppId, Hello, kind};
+use crate::message::{AppId, Confinement, Hello, kind};
 use crate::ring::{self, Heartbeat, RingReader, RingWriter};
 
 /// Bytes of stderr kept for the message of an [`IpcError::Exited`].
@@ -57,6 +57,12 @@ pub struct Limits {
     pub memory: Option<u64>,
     /// Whether the helper may start processes of its own. Enforced under Windows (job object).
     pub child_processes: bool,
+    /// Whether the helper confines itself with the means of the operating system before it reads
+    /// anything foreign, and says what holds ([`Helper::confinement`]). Under Linux:
+    /// `no_new_privs`, Landlock and a seccomp filter, each as far as the kernel has it. Elsewhere
+    /// nothing holds yet, and the helper says so. A helper program that does not know the request
+    /// fails the start.
+    pub sandbox: bool,
     /// How long the heartbeat may stand still.
     pub heartbeat: Duration,
     /// How long the helper has for its first frame.
@@ -74,6 +80,7 @@ impl Default for Limits {
             max_queued_frames: 1024,
             memory: None,
             child_processes: false,
+            sandbox: false,
             heartbeat: Duration::from_secs(5),
             handshake: Duration::from_secs(5),
             exit_grace: Duration::from_secs(1),
@@ -202,6 +209,9 @@ impl HelperCommand {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if limits.sandbox {
+            command.arg(crate::child::ARG_CONFINE);
+        }
         let (spawned, job) = {
             // One helper is started at a time: between `prepare` and `after_spawn` the handles of
             // this helper are inheritable (Windows), and a second helper started in that window
@@ -265,6 +275,7 @@ impl HelperCommand {
             limits,
             pid,
             scratch: Vec::new(),
+            confinement: None,
             _job: job,
         };
         // From here on dropping `helper` ends the process.
@@ -279,6 +290,23 @@ impl HelperCommand {
         if let Err(err) = hello {
             helper.guard.end(IpcError::Protocol(err.clone()));
             return Err(IpcError::Protocol(err));
+        }
+        if helper.limits.sandbox {
+            // The helper says what holds right behind its hello. A program that does not know
+            // the request sends something else or nothing: it must not run on unconfined.
+            let second = helper.recv_for(handshake, "confinement")?;
+            let held = if second.kind == kind::CONFINED {
+                Confinement::parse(&second.payload)
+            } else {
+                Err(ProtocolError::Invalid("no confinement report"))
+            };
+            match held {
+                Ok(held) => helper.confinement = Some(held),
+                Err(err) => {
+                    helper.guard.end(IpcError::Protocol(err.clone()));
+                    return Err(IpcError::Protocol(err));
+                }
+            }
         }
         // The helper is up: from here on it owes a heartbeat.
         let guard = Arc::clone(&helper.guard);
@@ -587,6 +615,8 @@ pub struct Helper {
     limits: Limits,
     pid: u32,
     scratch: Vec<u8>,
+    /// What the helper said holds, when it was asked ([`Limits::sandbox`]).
+    confinement: Option<Confinement>,
     /// Under Windows the job that ends the helper with this process; closed after the helper is
     /// gone.
     _job: Job,
@@ -605,6 +635,14 @@ impl Helper {
     #[must_use]
     pub const fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// What the operating system holds the helper to, as the helper reported it in the handshake:
+    /// `None` when it was not asked ([`Limits::sandbox`]), otherwise the layers that hold. An
+    /// empty set means the helper runs with the rights of the user.
+    #[must_use]
+    pub const fn confinement(&self) -> Option<Confinement> {
+        self.confinement
     }
 
     /// The bounds the helper was started with.

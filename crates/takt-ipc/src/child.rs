@@ -21,13 +21,16 @@ use std::time::Duration;
 use crate::error::{IpcError, ProtocolError};
 use crate::ffi::{Region, SharedMemory};
 use crate::frame::{Frame, FrameDecoder, encode};
-use crate::message::{AppId, Fault, Hello, Progress, kind};
+use crate::message::{AppId, Confinement, Fault, Hello, Progress, kind};
 use crate::ring::{self, Heartbeat, RingReader, RingWriter};
 
 /// The argument that carries the ring: `--takt-ipc=<handle>,<bytes>,<w|r>,<max record>,<max frame>`.
 pub(crate) const ARG_RING: &str = "--takt-ipc=";
 /// The argument that carries one inherited file: `--takt-ipc-file=<handle>`.
 pub(crate) const ARG_FILE: &str = "--takt-ipc-file=";
+
+/// The argument that asks the helper to confine itself and to say what holds.
+pub(crate) const ARG_CONFINE: &str = "--takt-ipc-confine";
 
 /// Exit code of a helper whose parent is gone.
 pub const EXIT_PARENT_GONE: i32 = 70;
@@ -54,6 +57,7 @@ pub struct HelperContext {
     max_frame: usize,
     files: VecDeque<File>,
     scratch: Vec<u8>,
+    confinement: Option<Confinement>,
 }
 
 struct Setup {
@@ -96,6 +100,7 @@ fn parse_setup(value: &str) -> Option<Setup> {
 pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
     let mut setup = None;
     let mut file_handles = Vec::new();
+    let mut confine = false;
     // `args_os`: an argument that is not Unicode (a file name passed on by the caller) must not
     // end the helper before it has said hello.
     for arg in std::env::args_os() {
@@ -106,6 +111,8 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
             setup = parse_setup(value);
         } else if let Some(value) = arg.strip_prefix(ARG_FILE) {
             file_handles.push(value.parse::<u64>().ok());
+        } else if arg == ARG_CONFINE {
+            confine = true;
         }
     }
     let setup = setup.ok_or_else(|| {
@@ -129,6 +136,11 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
         let file = crate::ffi::unix::adopt_file(raw);
         files.push_back(file.map_err(|e| IpcError::spawn("inherited file", &e))?);
     }
+
+    // Here, and no later: the ring is mapped and the files are adopted, the libraries of the
+    // program were loaded before `main`, nothing foreign was read yet, and the process still has
+    // one thread (Landlock binds the calling thread and the ones it starts).
+    let confinement = confine.then(crate::ffi::confine);
 
     let (tx, rx) = std::sync::mpsc::channel();
     let max_frame = setup.max_frame;
@@ -164,8 +176,12 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
         max_frame,
         files,
         scratch: Vec::new(),
+        confinement,
     };
     context.send(kind::HELLO, 0, &Hello::ours(app).encode())?;
+    if let Some(held) = confinement {
+        context.send(kind::CONFINED, 0, &held.encode())?;
+    }
     let first = context
         .recv(HANDSHAKE)
         .ok_or(IpcError::Timeout("hello of the parent"))?;
@@ -183,6 +199,13 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
 }
 
 impl HelperContext {
+    /// What the operating system holds this process to since [`connect`]: `None` when the parent
+    /// did not ask for it, otherwise the layers that hold (possibly none).
+    #[must_use]
+    pub const fn confinement(&self) -> Option<Confinement> {
+        self.confinement
+    }
+
     /// Says "alive" to the watchdog of the parent. Wait-free.
     pub fn beat(&self) {
         self.beat.beat();

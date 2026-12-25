@@ -61,6 +61,7 @@ impl Options {
             limits: Limits {
                 max_frame: (8 << 20) + PACKET_TAIL,
                 memory: Some(3 << 30),
+                sandbox: true,
                 ..Limits::default()
             },
             ring_capacity: None,
@@ -276,6 +277,13 @@ impl Decoder {
             out: Vec::new(),
             failed: None,
         })
+    }
+
+    /// What the operating system holds the helper to, as the helper reported it when it started
+    /// ([`Limits::sandbox`]): the layers that hold, possibly none; `None` when it was not asked.
+    #[must_use]
+    pub const fn confinement(&self) -> Option<takt_ipc::message::Confinement> {
+        self.helper.confinement()
     }
 
     /// libavcodec's name of the decoder the helper opened (`h264`, `hevc`, `libdav1d`).

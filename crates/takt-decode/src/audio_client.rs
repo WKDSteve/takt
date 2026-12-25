@@ -55,6 +55,7 @@ impl AudioOptions {
             limits: Limits {
                 max_frame: (1 << 20) + PACKET_TAIL + SKIP_TAIL,
                 memory: Some(512 << 20),
+                sandbox: true,
                 ..Limits::default()
             },
             ring_capacity: None,
@@ -208,6 +209,13 @@ impl AudioDecoder {
             out: Vec::new(),
             failed: None,
         })
+    }
+
+    /// What the operating system holds the helper to, as the helper reported it when it started
+    /// ([`Limits::sandbox`]): the layers that hold, possibly none; `None` when it was not asked.
+    #[must_use]
+    pub const fn confinement(&self) -> Option<takt_ipc::message::Confinement> {
+        self.helper.confinement()
     }
 
     /// libavcodec's name of the decoder the helper opened (`aac`, `opus`, `flac`).

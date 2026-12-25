@@ -49,6 +49,7 @@ impl Options {
                 max_frame: 4 << 20,
                 max_record: 8 << 20,
                 memory: Some(2 << 30),
+                sandbox: true,
                 ..Limits::default()
             },
             ring_capacity: 16 << 20,
@@ -230,6 +231,13 @@ impl Demuxer {
             spare: Vec::new(),
             failed: None,
         })
+    }
+
+    /// What the operating system holds the helper to, as the helper reported it when it started
+    /// ([`Limits::sandbox`]): the layers that hold, possibly none; `None` when it was not asked.
+    #[must_use]
+    pub const fn confinement(&self) -> Option<takt_ipc::message::Confinement> {
+        self.helper.confinement()
     }
 
     /// What the file is and which streams it has.

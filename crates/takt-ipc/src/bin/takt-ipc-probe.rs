@@ -17,6 +17,7 @@
 //! | `alloc` | tries to reserve 1 GiB and reports whether it got it |
 //! | `spawn` | tries to start a process and reports whether it could |
 //! | `file` | answers with the first bytes of the file it inherited |
+//! | `escape` | tries what a confined helper must not be able to do and reports one byte each, 1 for "it worked": read the file its second argument names, create a file next to it, make a socket, start a process, read the file through the directory of its own descriptors |
 //! | `fd` | reports whether the descriptor its second argument names is open in it (Unix) |
 //! | `slow` | takes a second and a half to say hello, then behaves like `echo` |
 //! | `nest` | starts another probe in mode `deaf` as its own helper and reports that probe's process id |
@@ -117,6 +118,26 @@ fn main() -> ExitCode {
             let _ = ctx.send(REPLY, 0, &head[..n]);
             serve(&mut ctx, ring)
         }
+        "escape" => {
+            let path = std::env::args_os().nth(2).map(std::path::PathBuf::from);
+            let read = path
+                .as_ref()
+                .is_some_and(|path| std::fs::read(path).is_ok());
+            let created = path.as_ref().is_some_and(|path| {
+                let mut beside = path.clone().into_os_string();
+                beside.push(".made");
+                std::fs::write(beside, b"made by the probe").is_ok()
+            });
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").is_ok();
+            let started = std::env::current_exe()
+                .and_then(|me| std::process::Command::new(me).arg("nothing").status())
+                .is_ok();
+            // Reaching a file it already holds by a path: the way around "no path opens".
+            let reopened = ctx.take_file().is_some_and(|held| reopens(&held));
+            let report = [read, created, socket, started, reopened].map(u8::from);
+            let _ = ctx.send(REPLY, 0, &report);
+            serve(&mut ctx, ring)
+        }
         "fd" => {
             // `/dev/fd` lists the descriptors of the process that looks.
             let open = std::env::args_os()
@@ -149,6 +170,19 @@ fn main() -> ExitCode {
         }
         _ => serve(&mut ctx, ring),
     }
+}
+
+/// Whether a file this process holds can be read again through the directory of its descriptors.
+#[cfg(unix)]
+fn reopens(held: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::read(format!("/proc/self/fd/{}", held.as_raw_fd())).is_ok()
+}
+
+/// Windows has no such directory.
+#[cfg(not(unix))]
+fn reopens(_held: &std::fs::File) -> bool {
+    false
 }
 
 /// The well-behaved loop: echo requests, leave when told to.

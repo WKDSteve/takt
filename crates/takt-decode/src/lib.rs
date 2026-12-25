@@ -71,8 +71,9 @@
 //!
 //! It gets nothing but its pipes and the ring: no file, no path, no handle. It decodes the codecs
 //! of a fixed list ([`proto::CODECS`]: H.264, HEVC and VP9 with libavcodec's own decoders, AV1 with
-//! dav1d) and lives under the watchdog and the limits of `takt-ipc`. It is not yet confined by the
-//! operating system beyond that (`docs/reviews/phase-1.md`).
+//! dav1d) and lives under the watchdog and the limits of `takt-ipc`. Under Linux it confines itself
+//! before its first packet (`no_new_privs`, Landlock, seccomp; `docs/PROCESSES.md`); elsewhere the
+//! operating system does not hold it to more yet, and it says so ([`Decoder::confinement`]).
 //!
 //! # FFmpeg
 //!
@@ -108,3 +109,5 @@ pub use backend::{
 pub use client::{DecodeError, Decoder, HELPER_NAME, Next, Options, Sent};
 pub use intake::{DecodeStats, Decoded};
 pub use proto::Layout;
+/// What the operating system holds a helper to ([`PipelineStats::confined`]).
+pub use takt_ipc::message::Confinement;

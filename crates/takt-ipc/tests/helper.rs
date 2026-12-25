@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use takt_ipc::message::{AppId, kind};
+use takt_ipc::message::{AppId, Confinement, kind};
 use takt_ipc::process::{Helper, HelperCommand, Limits};
 use takt_ipc::ring::pause;
 use takt_ipc::{IpcError, ProtocolError};
@@ -418,3 +418,92 @@ fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {
 #[test]
 #[ignore = "SKIP: descriptors without close-on-exec are a matter of Unix"]
 fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {}
+
+/// What the probe in mode `escape` could do: read a file of the user, create one, make a socket,
+/// start a process. (The fifth byte, reopening a held file by path, is looked at where it
+/// matters.)
+fn escapes(sandbox: bool) -> (Vec<u8>, Option<Confinement>, bool) {
+    let path = std::env::temp_dir().join(format!(
+        "takt-ipc-escape-{}-{sandbox}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&path, b"a file of the user").unwrap();
+    let mut made = path.clone().into_os_string();
+    made.push(".made");
+    let limits = Limits {
+        child_processes: true,
+        sandbox,
+        ..patient()
+    };
+    let held = std::fs::File::open(&path).unwrap();
+    let (mut helper, _reader) = probe("escape")
+        .arg(&path)
+        .file(held)
+        .limits(limits)
+        .spawn_reading()
+        .unwrap();
+    let reply = helper.recv(Duration::from_secs(60)).unwrap();
+    let confinement = helper.confinement();
+    assert_eq!(helper.shutdown(), Some(0));
+    let was_made = std::path::Path::new(&made).exists();
+    let _ = std::fs::remove_file(&made);
+    std::fs::remove_file(&path).unwrap();
+    (reply.payload, confinement, was_made)
+}
+
+// The control: a helper that was not asked to confine itself can do all of it, so the refusals
+// of the test below are the sandbox and not the machine.
+#[test]
+fn a_helper_that_is_not_confined_reaches_files_sockets_and_programs() {
+    let (report, confinement, was_made) = escapes(false);
+    assert_eq!(report[..4], [1, 1, 1, 1]);
+    assert!(was_made);
+    assert_eq!(confinement, None, "nobody asked");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
+    let (report, confinement, was_made) = escapes(true);
+    let held = confinement.expect("the helper was asked");
+    println!("confinement on this kernel: {held}");
+    // seccomp is in every kernel a current distribution ships; Landlock may be switched off.
+    assert!(held.has(Confinement::NO_NEW_PRIVS), "{held}");
+    assert!(held.has(Confinement::SECCOMP), "{held}");
+    assert_eq!(
+        report,
+        [0, 0, 0, 0, 0],
+        "read, create, socket, start, reopen under {held}"
+    );
+    assert!(!was_made);
+}
+
+// Where this crate has no way yet, a helper that is asked says that nothing holds: the request
+// is never answered by silence.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_helper_says_that_nothing_holds_where_there_is_no_way_yet() {
+    let (report, confinement, _was_made) = escapes(true);
+    assert_eq!(confinement, Some(Confinement::NONE));
+    assert_eq!(report[..4], [1, 1, 1, 1]);
+}
+
+// A confined helper still does its work: frames, the ring, threads of its own, a clean end.
+#[test]
+fn a_confined_helper_still_talks_and_leaves_when_told() {
+    let limits = Limits {
+        sandbox: true,
+        ..quick()
+    };
+    let (mut helper, mut reader) = probe("echo").limits(limits).spawn_reading().unwrap();
+    assert!(helper.confinement().is_some());
+    helper.send(REQUEST, 7, b"still here").unwrap();
+    let reply = helper.recv(Duration::from_secs(20)).unwrap();
+    assert_eq!((reply.kind, reply.seq), (REPLY, 7));
+    assert_eq!(reply.payload, b"still here");
+    // The record was written before the reply was sent.
+    let mut record = Vec::new();
+    assert!(reader.try_read(&mut record).unwrap());
+    assert_eq!(record, b"still here");
+    assert_eq!(helper.shutdown(), Some(0));
+}

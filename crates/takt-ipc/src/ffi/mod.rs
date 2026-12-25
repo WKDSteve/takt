@@ -7,6 +7,8 @@
 pub(crate) mod region;
 pub(crate) mod shm;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(windows)]
@@ -14,3 +16,16 @@ pub(crate) mod windows;
 
 pub use region::Region;
 pub(crate) use shm::SharedMemory;
+
+/// Gives up what a helper does not need, as far as this system has a way, and says what holds.
+/// Called by a helper that has one thread, before it reads anything foreign.
+pub(crate) fn confine() -> crate::message::Confinement {
+    #[cfg(target_os = "linux")]
+    {
+        linux::confine()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::message::Confinement::NONE
+    }
+}

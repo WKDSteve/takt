@@ -109,6 +109,30 @@ fn helper_dir() -> Result<PathBuf, String> {
 /// How the own pipeline plays in this window: the helpers of `helpers` or,
 /// without one, of [`helper_dir`]; frames as NV12 and P010 (what the texture
 /// paths and a hardware decoder use).
+/// Says once per run, on stderr, when the helper programs are held to less by the operating
+/// system than this build knows how to ask for: a layer that is missing (an older kernel, a
+/// container, a system without a way yet) is never missing silently. Nothing is said when all
+/// of it holds.
+fn say_confinement(stats: &takt_decode::PipelineStats) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let [demuxer, decoder, _sound] = stats.confined;
+    let whole = |held: Option<takt_decode::Confinement>| held.is_some_and(|held| held.is_whole());
+    if whole(demuxer) && whole(decoder) {
+        return;
+    }
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let name = |held: Option<takt_decode::Confinement>| {
+        held.map_or("not asked".to_owned(), |held| held.to_string())
+    };
+    eprintln!(
+        "takt-player: helpers: the operating system holds them to less than asked: demuxer {}, decoder {}",
+        name(demuxer),
+        name(decoder)
+    );
+}
+
 fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
     let dir = match helpers {
         Some(dir) => dir.to_path_buf(),
@@ -678,6 +702,9 @@ impl Session {
                     .open(&name)
                     .map(|info| (backend, info))
                     .map_err(|e| e.to_string());
+                if let Ok((backend, _)) = &opened {
+                    say_confinement(&backend.pipeline_stats());
+                }
                 // Nobody waits any more: the backend ends here, and its helpers with it.
                 let _ = tx.send(opened);
             })

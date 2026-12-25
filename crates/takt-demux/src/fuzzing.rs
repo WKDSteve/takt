@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use takt_core::Rational;
 use takt_ipc::Region;
 use takt_ipc::frame::{FrameDecoder, HEADER_LEN, encode};
-use takt_ipc::message::{Fault, Hello, MAX_FAULT_TEXT, Progress, kind as core_kind};
+use takt_ipc::message::{Confinement, Fault, Hello, MAX_FAULT_TEXT, Progress, kind as core_kind};
 use takt_ipc::ring::{self, RECORD_HEAD, RingReader, RingWriter, WORD_HEAD, WORD_TAIL};
 
 use crate::proto::{
@@ -103,6 +103,13 @@ fn message(kind: u16, payload: &[u8]) {
                 assert!(fault.text.len() <= MAX_FAULT_TEXT);
                 assert!(!fault.text.chars().any(char::is_control));
                 assert_eq!(Fault::parse(&fault.encode()), Ok(fault));
+            }
+        }
+        core_kind::CONFINED => {
+            if let Ok(held) = Confinement::parse(payload) {
+                assert_eq!(Confinement::parse(&held.encode()), Ok(held));
+                // What a helper claims is a set of names, never more: printing it is bounded.
+                assert!(held.to_string().len() <= 64);
             }
         }
         proto::kind::OPENED => table(payload),

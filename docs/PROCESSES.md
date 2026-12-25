@@ -95,10 +95,23 @@ packet away, or it is too large for a record, the rest of the stream would not d
 keeps the last configuration of each stream that has changed and sends it again with the first packet
 of the stream after a seek, or after a packet that was dropped.
 
-Neither helper is confined by the operating system beyond the rules above (no restricted token or
-AppContainer under Windows, no seccomp or Landlock under Linux): the open point of
-`docs/reviews/phase-1.md`. The decode helper needs even less than the demux helper for that step:
-it opens nothing at all.
+**Confinement by the operating system** (`Limits::sandbox` of `takt-ipc`, on for all three helpers). A
+helper that is asked confines itself in `connect`: after its ring is mapped and its file adopted, with the
+libraries loaded and one thread running, before it reads a byte of the file or a packet. It then says
+which layers hold, in a frame right behind its hello (`Confinement`); a helper program that does not say
+it fails the start. `takt-player` writes one line to stderr per run when less holds than this build knows
+how to ask for, so a missing layer is never missing silently.
+
+| System | What holds | What does not |
+|---|---|---|
+| Linux | `no_new_privs`; Landlock without a rule (no path opens, is created, removed or executed; from ABI 4 no TCP socket, from ABI 6 no signal and no abstract Unix socket leaves the process); a seccomp filter that answers `EPERM` to opening by path, sockets, `execve`, `fork`, `ptrace`, `process_vm_*`, `io_uring`, `memfd_create`, signals to other processes and the calls that change the file system (`clone3` gets `ENOSYS`, `clone` only starts threads; a call in another architecture's numbering ends the process) | A kernel or container without Landlock or without seccomp leaves that layer out and the helper runs on, reporting it. The filter is a list of what is refused, not of what is allowed: FFmpeg, its threads and the C library use more calls than can be named with confidence. Architectures other than x86-64 and arm64 get no filter. |
+| Windows | nothing yet: the helper reports an empty set | restricted token and the start under the job are the next steps of `takt/takt-ipc-os-sandbox` |
+| macOS | nothing: the helper reports an empty set | no sandbox profile, no memory limit, no ban on processes of its own |
+
+Measured on WSL2 (kernel 6.18, x86-64): all three layers hold, and a probe that tries to read a file of
+the user, create one, make a socket, start a program and reopen the file it holds through
+`/proc/self/fd` fails at each (`a_confined_helper_reaches_no_file_no_socket_and_no_program`); with
+Landlock taken out the seccomp filter alone still refuses all five.
 
 An install does not carry the helpers yet (`scripts/build-install.ps1`, the rolling zip): the own
 pipeline plays from a checkout, where cargo puts all three programs into one directory.

@@ -29,6 +29,9 @@ pub mod kind {
     pub const CANCEL: u16 = 4;
     /// Parent to helper, no payload: end now. The helper answers with the same and exits.
     pub const BYE: u16 = 5;
+    /// [`super::Confinement`], helper to parent, right after its hello and only when the parent
+    /// asked for it ([`crate::process::Limits::sandbox`]).
+    pub const CONFINED: u16 = 6;
     /// First kind an application protocol may use.
     pub const APP: u16 = 0x0100;
 }
@@ -116,6 +119,101 @@ impl Hello {
     }
 }
 
+/// What the operating system holds a helper to since it confined itself: a set of layers. A
+/// helper reports it once, so that a layer that is missing (an older kernel, a container, a
+/// system this crate has no way for) is never missing silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Confinement(u32);
+
+impl Confinement {
+    /// Nothing holds.
+    pub const NONE: Self = Self(0);
+    /// Linux: nothing the process starts can gain rights (`no_new_privs`).
+    pub const NO_NEW_PRIVS: Self = Self(1);
+    /// Linux: a Landlock domain without rules. No path can be opened, created, removed or
+    /// executed; with a newer kernel no TCP socket, no signal and no abstract socket leaves it.
+    pub const LANDLOCK: Self = Self(1 << 1);
+    /// Linux: a seccomp filter refuses opening by path, sockets, starting programs and
+    /// processes, reading other processes and more.
+    pub const SECCOMP: Self = Self(1 << 2);
+    /// Every layer this build knows a name for.
+    const KNOWN: u32 = 0b111;
+
+    /// These layers and those of `other`.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every layer of `other` holds.
+    #[must_use]
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether everything holds that this crate knows how to ask for on this system. Never true
+    /// where it has no way yet (Windows, macOS).
+    #[must_use]
+    pub const fn is_whole(self) -> bool {
+        cfg!(target_os = "linux")
+            && self.has(Self::NO_NEW_PRIVS)
+            && self.has(Self::LANDLOCK)
+            && self.has(Self::SECCOMP)
+    }
+
+    /// Whether no layer holds.
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The payload of the frame.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4);
+        put_u32(&mut out, self.0);
+        out
+    }
+
+    /// Reads the payload of a frame of kind [`kind::CONFINED`].
+    ///
+    /// # Errors
+    /// What the fields say; a layer this build has no name for is [`ProtocolError::Invalid`].
+    pub fn parse(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = Reader::new(payload);
+        let bits = r.u32()?;
+        r.finish()?;
+        if bits & !Self::KNOWN != 0 {
+            return Err(ProtocolError::Invalid("confinement"));
+        }
+        Ok(Self(bits))
+    }
+}
+
+impl std::fmt::Display for Confinement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_none() {
+            return f.write_str("not confined");
+        }
+        let names = [
+            (Self::NO_NEW_PRIVS, "no_new_privs"),
+            (Self::LANDLOCK, "landlock"),
+            (Self::SECCOMP, "seccomp"),
+        ];
+        let mut first = true;
+        for (layer, name) in names {
+            if self.has(layer) {
+                if !first {
+                    f.write_str(", ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How far a long request is. `total` is 0 while the helper does not know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
@@ -191,6 +289,33 @@ mod tests {
         name: *b"TEST",
         version: 3,
     };
+
+    #[test]
+    fn a_confinement_comes_back_and_an_unknown_layer_is_refused() {
+        let held = Confinement::NO_NEW_PRIVS.with(Confinement::SECCOMP);
+        assert_eq!(Confinement::parse(&held.encode()), Ok(held));
+        assert!(held.has(Confinement::SECCOMP) && !held.has(Confinement::LANDLOCK));
+        assert!(!held.is_whole());
+        assert_eq!(held.to_string(), "no_new_privs, seccomp");
+        assert_eq!(Confinement::NONE.to_string(), "not confined");
+        assert_eq!(
+            Confinement::parse(&Confinement::NONE.encode()),
+            Ok(Confinement::NONE)
+        );
+        // A layer this build has no name for is not taken for one that holds.
+        assert_eq!(
+            Confinement::parse(&[0, 1, 0, 0]),
+            Err(ProtocolError::Invalid("confinement"))
+        );
+        assert_eq!(
+            Confinement::parse(&[1, 0, 0]),
+            Err(ProtocolError::Truncated)
+        );
+        assert_eq!(
+            Confinement::parse(&[1, 0, 0, 0, 0]),
+            Err(ProtocolError::Trailing)
+        );
+    }
 
     #[test]
     fn a_hello_comes_back_and_is_accepted() {
