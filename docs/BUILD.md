@@ -239,13 +239,13 @@ Das Ergebnis ist ein LGPL-Build (`--enable-version3`, ohne `--enable-gpl`, getei
 
 ## Unter Last
 
-Einige Tests haben Fristen (Herzschlag und Handshake der Hilfsprozesse, die Zeit eines Bildes von libmpv). Auf einer ruhigen Maschine sind sie grün, auch wenn eine Frist zu knapp ist. `scripts/load-test.py` belegt alle Kerne und wiederholt einen Testbefehl:
+Einige Tests haben Fristen (Herzschlag und Handshake der Hilfsprozesse, die Zeit eines Bildes von libmpv). Auf einer ruhigen Maschine sind sie grün, auch wenn eine Frist zu knapp ist. `scripts/load-test.py` belegt jeden Kern achtfach und wiederholt einen Testbefehl:
 
 ```sh
 python scripts/load-test.py --repeat 20 -- cargo test -p takt-ipc --test helper
 ```
 
-Es zählt die roten Läufe je Test und druckt die Ausgabe des ersten. Der Rechner ist so lange kaum zu benutzen. Der Workflow `load` macht das jede Woche für `takt-ipc` (Linux und Windows) und für das mpv-Backend (Linux), von Hand mit `gh workflow run load.yml`. Wer einen Test mit einer Frist schreibt, lässt ihn einmal so laufen.
+Es zählt die roten Läufe je Test und druckt die Ausgabe des ersten. Der Rechner ist so lange kaum zu benutzen. Der Workflow `load` macht das jede Woche für `takt-ipc` (Linux und Windows) und für das mpv-Backend (Linux), von Hand mit `gh workflow run load.yml`. Wer einen Test mit einer Frist schreibt, lässt ihn einmal so laufen. Bleibt ein Fehler, den man absichtlich einbaut, dabei grün, reicht die Last nicht (`--workers`): zwei Brenner je Kern fanden den zu kurzen Herzschlag nie, acht jedes Mal in einem Teil der Läufe.
 
 ---
 
