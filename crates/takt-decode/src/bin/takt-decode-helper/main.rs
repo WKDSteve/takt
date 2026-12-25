@@ -349,7 +349,10 @@ mod session {
                         &mut self.consumed,
                         &[luma, cb, cr, &tail],
                     )? {
-                        Put::TooLarge => format!("a picture of {size} bytes does not fit the ring"),
+                        Put::TooLarge => (
+                            -1,
+                            format!("a picture of {size} bytes does not fit the ring"),
+                        ),
                         put => {
                             self.video.release();
                             return Ok(put);
@@ -359,7 +362,7 @@ mod session {
                 Err(why) => why,
             };
             self.video.release();
-            match self.put_error(&(-1, refused))? {
+            match self.put_error(&refused)? {
                 Put::Abandoned => Ok(Put::Abandoned),
                 Put::Written | Put::TooLarge => Ok(Put::TooLarge),
             }

@@ -87,8 +87,9 @@ impl Options {
         ))))
     }
 
-    /// The ring for pictures of `width` by `height` pixels: room for three of them in the largest
-    /// format the protocol carries (three bytes a pixel), a power of two.
+    /// The ring for pictures of `width` by `height` pixels: room for three of them at three bytes a
+    /// pixel (4:2:0 in 10 bit), a power of two. One of the largest format the protocol carries
+    /// (4:4:4 in 16-bit words, six bytes a pixel) fits as well.
     fn ring_for(&self, width: u32, height: u32) -> usize {
         self.ring_capacity.unwrap_or_else(|| {
             let picture = (width as usize)
@@ -308,6 +309,13 @@ impl Decoder {
     #[must_use]
     pub fn last_error(&self) -> Option<&(i32, String)> {
         self.intake.last_error()
+    }
+
+    /// FFmpeg's name of the pixel format the pictures have when it is one that is not carried;
+    /// see [`Intake::uncarried_format`](crate::intake::Intake::uncarried_format).
+    #[must_use]
+    pub fn uncarried_format(&self) -> Option<&str> {
+        self.intake.uncarried_format()
     }
 
     /// Whether [`send`](Self::send) would take a packet now.

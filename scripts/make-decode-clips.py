@@ -15,12 +15,21 @@ bytes:
     decode-av1-10bit.mkv   AV1 in Matroska, 130x74, 10 bit
     decode-vp9.webm        VP9 in WebM, 160x90, 8 bit
 
+    decode-h264-422-10bit.mp4  H.264 in MP4, 130x74, 4:2:2, 10 bit (what cameras record)
+    decode-hevc-422.mp4        HEVC in MP4, 130x74, 4:2:2, 8 bit
+    decode-hevc-422-12bit.mp4  HEVC in MP4, 130x74, 4:2:2, 12 bit
+    decode-hevc-12bit.mp4      HEVC in MP4, 130x74, 4:2:0, 12 bit
+    decode-av1-444-10bit.mkv   AV1 in Matroska, 130x74, 4:4:4, 10 bit
+    decode-vp9-444-12bit.webm  VP9 in WebM, 130x74, 4:4:4, 12 bit
+    decode-hevc-gray.mp4       HEVC in MP4, 130x74, luma alone: a pixel format Takt does not show
+
 Every file has a keyframe every second and names the BT.709 matrix, primaries and transfer function and the
 limited range: in the bitstream of the H.264 and HEVC files, in the container alone for AV1 and VP9 (so a frame
 of those must take them from the container). The tests compare each decoded picture with what the `ffmpeg` program decodes from the same file, byte for byte, and with what libmpv shows of it (PSNR).
 
 The files are kept in the repository (about 40 kB each), so the tests need no encoder: this script is how they were
-made and how they are made again. Needs ffmpeg in PATH (lavfi, libx264, libx265 with 10 bit, libsvtav1, libvpx-vp9). Exit 1 when
+made and how they are made again. Needs ffmpeg in PATH (lavfi, libx264, libx265 with 10 and 12 bit, libsvtav1,
+libaom-av1, libvpx-vp9). Exit 1 when
 ffmpeg fails.
 """
 
@@ -56,6 +65,29 @@ CASES = {
         "yuv420p",
         ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "0", "-threads", "1", "-keyint_min", "25"],
     ),
+}
+
+
+VP9 = ["-c:v", "libvpx-vp9", "-crf", "34", "-b:v", "0", "-row-mt", "0", "-threads", "1", "-keyint_min", "25"]
+AOM = ["-c:v", "libaom-av1", "-crf", "34", "-b:v", "0", "-cpu-used", "4", "-threads", "1", "-keyint_min", "25"]
+
+
+def hevc(pixel_format):
+    return ("130x74", pixel_format, ["-c:v", "libx265", "-preset", "medium", "-crf", "26", "-x265-params", X265])
+
+
+CASES |= {
+    "decode-h264-422-10bit.mp4": (
+        "130x74",
+        "yuv422p10le",
+        ["-c:v", "libx264", "-preset", "slow", "-crf", "24", "-bf", "2", "-x264-params", COLOUR],
+    ),
+    "decode-hevc-422.mp4": hevc("yuv422p"),
+    "decode-hevc-422-12bit.mp4": hevc("yuv422p12le"),
+    "decode-hevc-12bit.mp4": hevc("yuv420p12le"),
+    "decode-av1-444-10bit.mkv": ("130x74", "yuv444p10le", AOM),
+    "decode-vp9-444-12bit.webm": ("130x74", "yuv444p12le", VP9),
+    "decode-hevc-gray.mp4": hevc("gray"),
 }
 
 

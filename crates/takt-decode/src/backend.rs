@@ -170,6 +170,9 @@ pub struct PipelineStats {
     pub shown: Option<(takt_core::ColorDescription, takt_core::ColorDetail)>,
     /// How the file ended when it did not end at its end: the read error of the demuxer.
     pub read_error: Option<String>,
+    /// FFmpeg's name of the pixel format of the pictures when it is one that is not carried: the
+    /// file then plays without a picture.
+    pub uncarried_format: Option<String>,
     /// libavcodec's name of the audio decoder, empty while no sound is decoded.
     pub audio_decoder: String,
     /// The counters of the audio decoder of the track that plays.
@@ -521,9 +524,15 @@ impl Pump {
                 }
                 Next::End => {
                     self.shared.picture_known(self.generation);
+                    // Whoever sees the end also sees why no picture came before it.
+                    self.publish();
                     self.pending = Some(Message::End(self.generation));
                 }
                 Next::Idle | Next::PoolExhausted => {}
+            }
+            // No picture will come: nothing waits for the first one.
+            if self.decoder.uncarried_format().is_some() {
+                self.shared.picture_known(self.generation);
             }
         }
         if let Some(message) = self.pending.take() {
@@ -763,6 +772,11 @@ impl Pump {
         }
         if shared.audio_error != self.audio_error {
             shared.audio_error.clone_from(&self.audio_error);
+        }
+        if shared.uncarried_format.is_none()
+            && let Some(name) = self.decoder.uncarried_format()
+        {
+            shared.uncarried_format = Some(name.to_owned());
         }
         if shared.read_error != self.read_error {
             shared.read_error.clone_from(&self.read_error);
@@ -1016,6 +1030,20 @@ impl SoftwareBackend {
             display_period_ns: None,
             dropped: 0,
         }
+    }
+
+    /// FFmpeg's name of the pixel format of the pictures when it is one that is not carried
+    /// ([`PipelineStats::uncarried_format`]). Cheap enough to ask with every pass.
+    #[must_use]
+    pub fn uncarried_format(&self) -> Option<String> {
+        self.playing
+            .as_ref()?
+            .shared
+            .stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .uncarried_format
+            .clone()
     }
 
     /// The counters of the pipeline; the defaults while no file is open.

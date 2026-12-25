@@ -31,7 +31,8 @@ use takt_ipc::ProtocolError;
 use takt_ipc::ring::PendingRecord;
 
 use crate::proto::{
-    Ending, FRAME_TAIL, FrameHead, Layout, MAX_TAIL, WireFormat, error_text, parse_ending,
+    Ending, FRAME_TAIL, FrameHead, Layout, MAX_TAIL, UNCARRIED_FORMAT, WireFormat, error_text,
+    parse_ending,
 };
 
 /// Where the bytes of a record are copied from.
@@ -88,6 +89,8 @@ pub struct DecodeStats {
     pub frames: u64,
     /// Packets the decoder could not decode (the stream went on).
     pub errors: u64,
+    /// Pictures in a pixel format the protocol does not carry ([`Intake::uncarried_format`]).
+    pub uncarried: u64,
     /// Records from before a flush that were thrown away.
     pub stale: u64,
     /// Pictures from before the target of a jump that were not copied ([`Intake::skip_before`]).
@@ -159,6 +162,7 @@ pub struct Intake {
     container_detail: (u8, HdrMetadata),
     stats: DecodeStats,
     last_error: Option<(i32, String)>,
+    uncarried: Option<String>,
     /// One row of each chroma plane on its way to being interleaved; at most a row of the largest
     /// picture each, and kept.
     rows: Vec<u8>,
@@ -185,6 +189,7 @@ impl Intake {
             container_detail: (0, HdrMetadata::default()),
             stats: DecodeStats::default(),
             last_error: None,
+            uncarried: None,
             rows: Vec::new(),
         }
     }
@@ -262,6 +267,14 @@ impl Intake {
         self.last_error.as_ref()
     }
 
+    /// FFmpeg's name of the first pixel format of this stream that the protocol does not carry:
+    /// no picture in it comes. `None` while there was none. The name is text of the helper, cut
+    /// to what such a name consists of.
+    #[must_use]
+    pub fn uncarried_format(&self) -> Option<&str> {
+        self.uncarried.as_deref()
+    }
+
     /// Whether a frame is at hand for the next picture. `false` when every frame of the pool is
     /// out: the record then stays where it is, and the stall is counted. Before the first picture
     /// there is no pool to run dry.
@@ -320,6 +333,16 @@ impl Intake {
             Ending::End => {
                 self.ended = Some(consumed);
                 Ok(Taken::End)
+            }
+            Ending::Error {
+                code: UNCARRIED_FORMAT,
+                ..
+            } => {
+                self.stats.uncarried += 1;
+                if self.uncarried.is_none() {
+                    self.uncarried = error.map(|(_, text)| format_name(&text));
+                }
+                Ok(Taken::Nothing)
             }
             Ending::Error { .. } => {
                 self.stats.errors += 1;
@@ -488,6 +511,21 @@ pub fn copy_planes<S: Source + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// The name of a pixel format out of the text of a record: small letters, digits and underscores,
+/// 32 at most; `unknown` when nothing is left.
+fn format_name(text: &str) -> String {
+    let name: String = text
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+        .take(32)
+        .collect();
+    if name.is_empty() {
+        "unknown".to_owned()
+    } else {
+        name
+    }
 }
 
 /// `cb` and `cr` side by side, sample by sample: the chroma plane of NV12.
@@ -962,11 +1000,7 @@ mod tests {
             record.extend_from_slice(&error_tail(0, 1, -5));
             records.push(record);
         }
-        for format in [
-            WireFormat::Yuv420P8,
-            WireFormat::Yuv420P10,
-            WireFormat::Yuv444P8,
-        ] {
+        for format in WireFormat::ALL {
             records.push(picture(format, 5, 3, 0, 1));
         }
         for record in &records {
@@ -977,6 +1011,38 @@ mod tests {
                 assert!(reads.iter().all(|n| *n <= 1), "{reads:?}");
                 assert_eq!(reads.last(), Some(&1));
             }
+        }
+    }
+
+    #[test]
+    fn a_format_that_is_not_carried_is_named_once_and_is_no_error_of_a_packet() {
+        let refused = |text: &str, consumed| {
+            let mut record = text.as_bytes().to_vec();
+            record.extend_from_slice(&error_tail(0, consumed, UNCARRIED_FORMAT));
+            record
+        };
+        let mut intake = Intake::new(BASE, Layout::Planar, 1);
+        assert_eq!(intake.uncarried_format(), None);
+        for (at, name) in ["gray", "gray", "gbrp"].into_iter().enumerate() {
+            intake.sent();
+            let taken = intake.accept(&refused(name, at as u64 + 1)[..]).unwrap();
+            assert!(matches!(taken, Taken::Nothing));
+        }
+        assert_eq!(intake.uncarried_format(), Some("gray"));
+        assert_eq!((intake.stats().uncarried, intake.stats().errors), (3, 0));
+        assert_eq!(intake.last_error(), None);
+        // The name is foreign text, and it ends up in front of a person.
+        let long = "x".repeat(100);
+        for (text, name) in [
+            ("yuva420p10le", "yuva420p10le"),
+            ("<b>Click HERE!", "blick"),
+            ("", "unknown"),
+            (&long[..], &long[..32]),
+        ] {
+            let mut intake = Intake::new(BASE, Layout::Planar, 1);
+            intake.sent();
+            intake.accept(&refused(text, 1)[..]).unwrap();
+            assert_eq!(intake.uncarried_format(), Some(name), "{text}");
         }
     }
 

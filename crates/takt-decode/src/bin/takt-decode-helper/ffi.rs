@@ -44,7 +44,8 @@ use std::ptr::{self, NonNull};
 use takt_demux::hdr;
 
 use takt_decode::proto::{
-    self, Config, FrameHead, MAX_DIMENSION, MAX_STRIDE_PADDING, WireFormat, WirePacket,
+    self, Config, FrameHead, MAX_DIMENSION, MAX_STRIDE_PADDING, UNCARRIED_FORMAT, WireFormat,
+    WirePacket,
 };
 
 /// The major versions this module is written for (FFmpeg 9.0).
@@ -585,7 +586,7 @@ impl Video {
     /// # Errors
     /// A text when the picture is nothing the protocol carries (its format, its size, the way
     /// its rows lie).
-    pub(crate) fn picture(&self) -> Result<Picture<'_>, String> {
+    pub(crate) fn picture(&self) -> Result<Picture<'_>, AvError> {
         // SAFETY: the frame belongs to this `Video` and nothing writes it while `&self` is held
         // (the library only does inside calls that take `&mut self`).
         let frame = unsafe { self.frame.as_ref() };
@@ -599,7 +600,7 @@ impl Video {
                 .into_owned()
         };
         let Some((format, full_range)) = WireFormat::from_ffmpeg_name(&name) else {
-            return Err(format!("pixel format {name} is not carried"));
+            return Err((UNCARRIED_FORMAT, name));
         };
         let dimension = |value: c_int| {
             u32::try_from(value)
@@ -607,7 +608,7 @@ impl Video {
                 .filter(|v| (1..=MAX_DIMENSION).contains(v))
         };
         let (Some(width), Some(height)) = (dimension(frame.width), dimension(frame.height)) else {
-            return Err(format!("picture size {}x{}", frame.width, frame.height));
+            return Err((-1, format!("picture size {}x{}", frame.width, frame.height)));
         };
         let mut stride = [0u32; 3];
         let mut planes: [&[u8]; 3] = [&[]; 3];
@@ -619,9 +620,12 @@ impl Video {
                 || line - row > MAX_STRIDE_PADDING as usize
                 || rows == 0
             {
-                return Err(format!(
-                    "plane {plane} with a row of {row} bytes has a line of {} bytes",
-                    frame.linesize[plane]
+                return Err((
+                    -1,
+                    format!(
+                        "plane {plane} with a row of {row} bytes has a line of {} bytes",
+                        frame.linesize[plane]
+                    ),
                 ));
             }
             // At most `MAX_DIMENSION * 2 + MAX_STRIDE_PADDING`.

@@ -92,7 +92,13 @@ fn record(intake: &mut Intake, bytes: &[u8]) -> Option<Taken> {
             meta.format,
             PixelFormat::Yuv420P
                 | PixelFormat::Yuv420P10
+                | PixelFormat::Yuv420P12
+                | PixelFormat::Yuv422P
+                | PixelFormat::Yuv422P10
+                | PixelFormat::Yuv422P12
                 | PixelFormat::Yuv444P
+                | PixelFormat::Yuv444P10
+                | PixelFormat::Yuv444P12
                 | PixelFormat::Nv12
                 | PixelFormat::P010
         ));
@@ -621,6 +627,15 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
             out.extend_from_slice(&sample_audio(0, 1, Some(200), 300));
             out
         }),
+        (
+            "frame-422-12",
+            with(1, &sample_frame(WireFormat::Yuv422P12, 0, 1)),
+        ),
+        ("format-uncarried", {
+            let mut out = b"gray".to_vec();
+            out.extend_from_slice(&error_tail(0, 1, crate::proto::UNCARRIED_FORMAT));
+            with(0, &out)
+        }),
     ]);
     all
 }
@@ -633,7 +648,7 @@ mod tests {
     #[test]
     fn the_seeds_are_read_and_accepted() {
         let seeds = seeds();
-        assert_eq!(seeds.len(), 22);
+        assert_eq!(seeds.len(), 24);
         for (name, bytes) in &seeds {
             assert!(bytes.len() > 1, "{name}");
             read_untrusted(bytes);
@@ -662,7 +677,16 @@ mod tests {
         assert!(AudioConfig::parse(&seeds[18].1[1..]).is_ok());
         let packet = audio_proto::parse_packet(&seeds[19].1[1..]).unwrap();
         assert_eq!((packet.skip.start, packet.packet.data.len()), (1024, 16));
-        for (name, bytes) in &seeds[20..] {
+        let mut wide = intake(Layout::SemiPlanar);
+        assert_eq!(seeds[22].0, "frame-422-12");
+        let Some(Taken::Frame(picture)) = record(&mut wide, &seeds[22].1[1..]) else {
+            panic!("no picture");
+        };
+        assert_eq!(picture.frame.get().meta().format, PixelFormat::Yuv422P12);
+        let mut gray = intake(Layout::Planar);
+        assert!(record(&mut gray, &seeds[23].1[1..]).is_some());
+        assert_eq!(gray.uncarried_format(), Some("gray"));
+        for (name, bytes) in &seeds[20..22] {
             let mut intake = audio_intake();
             assert!(
                 matches!(

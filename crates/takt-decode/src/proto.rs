@@ -81,6 +81,11 @@ pub mod kind {
     pub const DRAIN: u16 = APP + 4;
 }
 
+/// The code of an error record that says no more than: the picture is in a pixel format the
+/// protocol does not carry ([`WireFormat`]). Its text is FFmpeg's name of the format. The numbers
+/// of the library are negative, so this is none of them.
+pub const UNCARRIED_FORMAT: i32 = 1;
+
 /// Codes of the faults the helper reports.
 pub mod fault {
     /// The decoder could not be opened for this stream (no such codec in the library, a
@@ -428,9 +433,34 @@ pub enum WireFormat {
     Yuv420P10,
     /// Three planes, 8 bit, 4:4:4 (`yuv444p` and `yuvj444p`).
     Yuv444P8,
+    /// Three planes, 12 bit in 16-bit words of little endian, 4:2:0 (`yuv420p12le`).
+    Yuv420P12,
+    /// Three planes, 8 bit, 4:2:2 (`yuv422p` and `yuvj422p`).
+    Yuv422P8,
+    /// Three planes, 10 bit in 16-bit words of little endian, 4:2:2 (`yuv422p10le`).
+    Yuv422P10,
+    /// Three planes, 12 bit in 16-bit words of little endian, 4:2:2 (`yuv422p12le`).
+    Yuv422P12,
+    /// Three planes, 10 bit in 16-bit words of little endian, 4:4:4 (`yuv444p10le`).
+    Yuv444P10,
+    /// Three planes, 12 bit in 16-bit words of little endian, 4:4:4 (`yuv444p12le`).
+    Yuv444P12,
 }
 
 impl WireFormat {
+    /// Every format the protocol carries.
+    pub const ALL: [Self; 9] = [
+        Self::Yuv420P8,
+        Self::Yuv420P10,
+        Self::Yuv444P8,
+        Self::Yuv420P12,
+        Self::Yuv422P8,
+        Self::Yuv422P10,
+        Self::Yuv422P12,
+        Self::Yuv444P10,
+        Self::Yuv444P12,
+    ];
+
     /// The number on the wire.
     #[must_use]
     pub const fn code(self) -> u8 {
@@ -438,6 +468,12 @@ impl WireFormat {
             Self::Yuv420P8 => 1,
             Self::Yuv420P10 => 2,
             Self::Yuv444P8 => 3,
+            Self::Yuv420P12 => 4,
+            Self::Yuv422P8 => 5,
+            Self::Yuv422P10 => 6,
+            Self::Yuv422P12 => 7,
+            Self::Yuv444P10 => 8,
+            Self::Yuv444P12 => 9,
         }
     }
 
@@ -446,6 +482,12 @@ impl WireFormat {
             1 => Self::Yuv420P8,
             2 => Self::Yuv420P10,
             3 => Self::Yuv444P8,
+            4 => Self::Yuv420P12,
+            5 => Self::Yuv422P8,
+            6 => Self::Yuv422P10,
+            7 => Self::Yuv422P12,
+            8 => Self::Yuv444P10,
+            9 => Self::Yuv444P12,
             _ => return None,
         })
     }
@@ -460,6 +502,13 @@ impl WireFormat {
             "yuv420p10le" => (Self::Yuv420P10, false),
             "yuv444p" => (Self::Yuv444P8, false),
             "yuvj444p" => (Self::Yuv444P8, true),
+            "yuvj422p" => (Self::Yuv422P8, true),
+            "yuv420p12le" => (Self::Yuv420P12, false),
+            "yuv422p" => (Self::Yuv422P8, false),
+            "yuv422p10le" => (Self::Yuv422P10, false),
+            "yuv422p12le" => (Self::Yuv422P12, false),
+            "yuv444p10le" => (Self::Yuv444P10, false),
+            "yuv444p12le" => (Self::Yuv444P12, false),
             _ => return None,
         })
     }
@@ -468,23 +517,29 @@ impl WireFormat {
     #[must_use]
     pub const fn sample_bytes(self) -> usize {
         match self {
-            Self::Yuv420P8 | Self::Yuv444P8 => 1,
-            Self::Yuv420P10 => 2,
+            Self::Yuv420P8 | Self::Yuv422P8 | Self::Yuv444P8 => 1,
+            Self::Yuv420P10
+            | Self::Yuv420P12
+            | Self::Yuv422P10
+            | Self::Yuv422P12
+            | Self::Yuv444P10
+            | Self::Yuv444P12 => 2,
         }
     }
 
-    /// Whether chroma has half the width and half the height of luma.
+    /// What the width and the height of chroma are divided by.
     #[must_use]
-    pub const fn is_420(self) -> bool {
-        matches!(self, Self::Yuv420P8 | Self::Yuv420P10)
+    pub const fn chroma_divisors(self) -> (u32, u32) {
+        self.pixel_format(Layout::Planar).chroma_divisors()
     }
 
     /// Bytes of a row and number of rows of plane `plane` (0 luma, 1 and 2 chroma) of a picture
     /// of `width` by `height` pixels.
     #[must_use]
     pub const fn plane(self, plane: usize, width: u32, height: u32) -> (usize, usize) {
-        let (w, h) = if plane > 0 && self.is_420() {
-            (width.div_ceil(2), height.div_ceil(2))
+        let (w, h) = if plane > 0 {
+            let (across, down) = self.chroma_divisors();
+            (width.div_ceil(across), height.div_ceil(down))
         } else {
             (width, height)
         };
@@ -492,8 +547,8 @@ impl WireFormat {
     }
 
     /// The frame format a picture of this format is kept in: as the decoder made it
-    /// ([`Layout::Planar`]) or with the chroma planes interleaved ([`Layout::SemiPlanar`], which
-    /// 4:4:4 has no form of and keeps its three planes).
+    /// ([`Layout::Planar`]) or with the chroma planes interleaved ([`Layout::SemiPlanar`], a form
+    /// only 4:2:0 in 8 and 10 bit has; every other format keeps its three planes).
     #[must_use]
     pub const fn pixel_format(self, layout: Layout) -> PixelFormat {
         match (self, layout) {
@@ -502,6 +557,12 @@ impl WireFormat {
             (Self::Yuv420P10, Layout::Planar) => PixelFormat::Yuv420P10,
             (Self::Yuv420P10, Layout::SemiPlanar) => PixelFormat::P010,
             (Self::Yuv444P8, _) => PixelFormat::Yuv444P,
+            (Self::Yuv420P12, _) => PixelFormat::Yuv420P12,
+            (Self::Yuv422P8, _) => PixelFormat::Yuv422P,
+            (Self::Yuv422P10, _) => PixelFormat::Yuv422P10,
+            (Self::Yuv422P12, _) => PixelFormat::Yuv422P12,
+            (Self::Yuv444P10, _) => PixelFormat::Yuv444P10,
+            (Self::Yuv444P12, _) => PixelFormat::Yuv444P12,
         }
     }
 }
@@ -509,7 +570,7 @@ impl WireFormat {
 /// How the pictures are laid out in the frames of the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Layout {
-    /// Three planes, as the decoder made them (`Yuv420P`, `Yuv420P10`, `Yuv444P`).
+    /// Three planes, as the decoder made them.
     #[default]
     Planar,
     /// Luma and one plane of interleaved chroma (`Nv12`, `P010`), the layout of every hardware
@@ -948,10 +1009,12 @@ mod tests {
         refused(&|h| h.height = 4, "length of the planes");
         refused(&|h| h.format = WireFormat::Yuv420P10, "stride of a frame");
         refused(&|h| h.format = WireFormat::Yuv444P8, "stride of a frame");
+        // The rows of 4:2:2 are as long as those of 4:2:0, there are twice as many.
+        refused(&|h| h.format = WireFormat::Yuv422P8, "length of the planes");
 
         let mut record = frame(&good);
         let at = record.len() - FRAME_TAIL;
-        record[at + 56] = 9;
+        record[at + 56] = 10;
         assert_eq!(
             parse_record(&record),
             Err(ProtocolError::Invalid("frame format"))
@@ -1157,10 +1220,33 @@ mod tests {
             WireFormat::from_ffmpeg_name("yuvj420p"),
             Some((Yuv420P8, true))
         );
-        assert_eq!(WireFormat::from_ffmpeg_name("yuv422p"), None);
-        for format in [Yuv420P8, Yuv420P10, Yuv444P8] {
-            assert_eq!(WireFormat::from_code(format.code()), Some(format));
+        assert_eq!(
+            WireFormat::from_ffmpeg_name("yuvj422p"),
+            Some((WireFormat::Yuv422P8, true))
+        );
+        for name in ["", "gray", "gbrp", "yuva420p", "yuv440p", "yuv422p10be"] {
+            assert_eq!(WireFormat::from_ffmpeg_name(name), None, "{name}");
         }
+        // 4:2:2 halves the width of its chroma and not the height.
+        assert_eq!(WireFormat::Yuv422P8.plane(1, 1921, 1081), (961, 1081));
+        assert_eq!(WireFormat::Yuv422P12.plane(2, 1921, 1081), (961 * 2, 1081));
+        assert_eq!(WireFormat::Yuv420P12.plane(1, 1921, 1081), (961 * 2, 541));
+        assert_eq!(WireFormat::Yuv444P10.plane(1, 1921, 1081), (1921 * 2, 1081));
+        for (at, format) in WireFormat::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(format.code()), at + 1);
+            assert_eq!(WireFormat::from_code(format.code()), Some(format));
+            // The frame of the pool has room for the samples as they are.
+            for layout in [Layout::Planar, Layout::SemiPlanar] {
+                let kept = format.pixel_format(layout);
+                assert_eq!(kept.chroma_divisors(), format.chroma_divisors());
+                assert_eq!(
+                    usize::from(kept.bit_depth().div_ceil(8)),
+                    format.sample_bytes()
+                );
+            }
+        }
+        assert_eq!(WireFormat::from_code(0), None);
+        assert_eq!(WireFormat::from_code(10), None);
         assert_eq!(primaries_of(9), ColorPrimaries::Bt2020);
         assert_eq!(primaries_of(2), ColorPrimaries::Unknown);
         assert_eq!(transfer_of(16), TransferFunction::Pq);

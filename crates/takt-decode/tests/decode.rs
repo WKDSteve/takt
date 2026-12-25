@@ -176,14 +176,28 @@ mod with_ffmpeg {
 
     const WAIT: Duration = Duration::from_secs(30);
 
-    /// The six clips: name, decoder, width, height, bytes per sample.
-    const CLIPS: [(&str, &str, u32, u32, usize); 6] = [
-        ("decode-h264.mp4", "h264", 160, 90, 1),
-        ("decode-hevc.mp4", "hevc", 160, 90, 1),
-        ("decode-av1.mkv", "libdav1d", 160, 90, 1),
-        ("decode-hevc-10bit.mp4", "hevc", 130, 74, 2),
-        ("decode-av1-10bit.mkv", "libdav1d", 130, 74, 2),
-        ("decode-vp9.webm", "vp9", 160, 90, 1),
+    use PixelFormat as P;
+
+    /// The clips: name, decoder, width, height, the format of the pictures.
+    const CLIPS: [(&str, &str, u32, u32, PixelFormat); 12] = [
+        ("decode-h264.mp4", "h264", 160, 90, P::Yuv420P),
+        ("decode-hevc.mp4", "hevc", 160, 90, P::Yuv420P),
+        ("decode-av1.mkv", "libdav1d", 160, 90, P::Yuv420P),
+        ("decode-hevc-10bit.mp4", "hevc", 130, 74, P::Yuv420P10),
+        ("decode-av1-10bit.mkv", "libdav1d", 130, 74, P::Yuv420P10),
+        ("decode-vp9.webm", "vp9", 160, 90, P::Yuv420P),
+        ("decode-h264-422-10bit.mp4", "h264", 130, 74, P::Yuv422P10),
+        ("decode-hevc-422.mp4", "hevc", 130, 74, P::Yuv422P),
+        ("decode-hevc-422-12bit.mp4", "hevc", 130, 74, P::Yuv422P12),
+        ("decode-hevc-12bit.mp4", "hevc", 130, 74, P::Yuv420P12),
+        (
+            "decode-av1-444-10bit.mkv",
+            "libdav1d",
+            130,
+            74,
+            P::Yuv444P10,
+        ),
+        ("decode-vp9-444-12bit.webm", "vp9", 130, 74, P::Yuv444P12),
     ];
     /// Pictures in every clip: two seconds at 25 a second.
     const FRAMES: usize = 50;
@@ -214,17 +228,23 @@ mod with_ffmpeg {
 
     /// The pictures of `file` as the `ffmpeg` program of the helper's FFmpeg decodes them: each
     /// one its three planes, row after row without padding.
-    fn reference(file: &Path, width: u32, height: u32, sample: usize) -> Vec<Vec<u8>> {
+    fn reference(file: &Path, width: u32, height: u32, format: PixelFormat) -> Vec<Vec<u8>> {
         let raw = raw_reference(file);
-        let picture = picture_len(width, height, sample);
+        let picture = picture_len(width, height, format);
         assert_eq!(raw.len() % picture, 0, "whole pictures");
         raw.chunks(picture).map(<[u8]>::to_vec).collect()
     }
 
-    /// Bytes of a 4:2:0 picture without padding.
-    fn picture_len(width: u32, height: u32, sample: usize) -> usize {
-        let (w, h) = (width as usize, height as usize);
-        (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * sample
+    /// Bytes of a picture of three planes without padding.
+    fn picture_len(width: u32, height: u32, format: PixelFormat) -> usize {
+        let (across, down) = match format {
+            P::Yuv420P | P::Yuv420P10 | P::Yuv420P12 => (2, 2),
+            P::Yuv422P | P::Yuv422P10 | P::Yuv422P12 => (2, 1),
+            _ => (1, 1),
+        };
+        let sample = if format.bit_depth() > 8 { 2 } else { 1 };
+        let chroma = width.div_ceil(across) * height.div_ceil(down);
+        (width * height + 2 * chroma) as usize * sample
     }
 
     /// The pictures of `file` one after the other, each in its own size.
@@ -355,8 +375,8 @@ mod with_ffmpeg {
 
     #[test]
     fn h264_hevc_and_av1_decode_to_the_bytes_ffmpeg_decodes() {
-        for (name, decoder, width, height, sample) in CLIPS {
-            let wanted = reference(&clip(name), width, height, sample);
+        for (name, decoder, width, height, format) in CLIPS {
+            let wanted = reference(&clip(name), width, height, format);
             assert_eq!(wanted.len(), FRAMES, "{name}");
             let mut run = Run::open(name, &options());
             assert_eq!(run.decoder.decoder_name(), decoder, "{name}");
@@ -366,11 +386,6 @@ mod with_ffmpeg {
                 let frame = decoded.frame.get();
                 let meta = frame.meta();
                 assert_eq!((meta.width, meta.height), (width, height), "{name}");
-                let format = if sample == 2 {
-                    PixelFormat::Yuv420P10
-                } else {
-                    PixelFormat::Yuv420P
-                };
                 assert_eq!(meta.format, format, "{name}");
                 // The clips name all four: in the bitstream (H.264, HEVC) or in the
                 // container alone (AV1, VP9), and the frames carry them either way.
@@ -407,6 +422,18 @@ mod with_ffmpeg {
             assert_eq!(run.decoder.close(), Some(0), "{name}");
             assert_eq!(run.demuxer.close(), Some(0), "{name}");
         }
+    }
+
+    /// A format that is not carried is said once by its name, and the stream goes to its end.
+    #[test]
+    fn a_format_that_is_not_carried_is_named_and_no_picture_comes() {
+        let mut run = Run::open("decode-hevc-gray.mp4", &options());
+        assert!(run.next().is_none(), "no picture");
+        assert_eq!(run.decoder.uncarried_format(), Some("gray"));
+        let stats = run.decoder.stats();
+        assert_eq!((stats.uncarried, stats.frames), (FRAMES as u64, 0));
+        assert_eq!(stats.errors, 0, "no packet was at fault");
+        assert_eq!(run.decoder.close(), Some(0));
     }
 
     /// What the bitstream says about its brightness and its chroma comes with every picture, also
@@ -447,7 +474,10 @@ mod with_ffmpeg {
         // second sample description of the file.
         let name = "side-extradata.mp4";
         let raw = raw_reference(&clip(name));
-        let (large, small) = (picture_len(160, 90, 1), picture_len(128, 72, 1));
+        let (large, small) = (
+            picture_len(160, 90, P::Yuv420P),
+            picture_len(128, 72, P::Yuv420P),
+        );
         assert_eq!(raw.len(), 10 * large + 25 * small);
         let (first, second) = raw.split_at(10 * large);
         let wanted: Vec<&[u8]> = first.chunks(large).chain(second.chunks(small)).collect();
@@ -485,8 +515,8 @@ mod with_ffmpeg {
 
     #[test]
     fn the_same_pictures_arrive_as_nv12_and_p010() {
-        for (name, _, width, height, sample) in [CLIPS[0], CLIPS[2], CLIPS[3], CLIPS[4]] {
-            let wanted = reference(&clip(name), width, height, sample);
+        for (name, _, width, height, format) in [CLIPS[0], CLIPS[2], CLIPS[3], CLIPS[4]] {
+            let wanted = reference(&clip(name), width, height, format);
             let mut run = Run::open(
                 name,
                 &Options {
@@ -494,6 +524,7 @@ mod with_ffmpeg {
                     ..options()
                 },
             );
+            let sample = if format == P::Yuv420P { 1 } else { 2 };
             let (w, h) = (width as usize, height as usize);
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
             let mut count = 0;
@@ -532,8 +563,8 @@ mod with_ffmpeg {
 
     #[test]
     fn an_empty_pool_stalls_the_decoder_and_nothing_is_lost_or_allocated() {
-        let (name, _, width, height, sample) = CLIPS[0];
-        let wanted = reference(&clip(name), width, height, sample);
+        let (name, _, width, height, format) = CLIPS[0];
+        let wanted = reference(&clip(name), width, height, format);
         // A ring for three pictures and a decoder without threads of its own: so few pictures
         // and packets are on their way that the stall can be followed back to the packets.
         let mut run = Run::open(
@@ -618,8 +649,8 @@ mod with_ffmpeg {
 
     #[test]
     fn a_flush_drops_what_was_on_its_way_and_the_new_position_plays() {
-        for (name, _, width, height, sample) in [CLIPS[0], CLIPS[1], CLIPS[2]] {
-            let wanted = reference(&clip(name), width, height, sample);
+        for (name, _, width, height, format) in [CLIPS[0], CLIPS[1], CLIPS[2]] {
+            let wanted = reference(&clip(name), width, height, format);
             let mut run = Run::open(name, &options());
             // A few pictures from the start, with more on their way in the ring.
             for wanted in wanted.iter().take(5) {
@@ -839,8 +870,8 @@ mod with_ffmpeg {
 
     #[test]
     fn the_backend_plays_every_picture_of_a_file_on_a_clock_that_does_not_drop() {
-        for (name, decoder, width, height, sample) in CLIPS {
-            let wanted = reference(&clip(name), width, height, sample);
+        for (name, decoder, width, height, format) in CLIPS {
+            let wanted = reference(&clip(name), width, height, format);
             let mut backend = backend();
             let info = backend.open(clip(name).to_str().unwrap()).unwrap();
             assert_eq!(info.frame_rate, Rational::new(25, 1), "{name}");
@@ -887,8 +918,8 @@ mod with_ffmpeg {
 
     #[test]
     fn the_backend_jumps_exactly_and_shows_the_picture_of_the_jump_at_once() {
-        let (name, _, width, height, sample) = CLIPS[1];
-        let wanted = reference(&clip(name), width, height, sample);
+        let (name, _, width, height, format) = CLIPS[1];
+        let wanted = reference(&clip(name), width, height, format);
         let mut backend = backend();
         backend.open(clip(name).to_str().unwrap()).unwrap();
         let clock = Still(std::sync::atomic::AtomicI64::new(0));

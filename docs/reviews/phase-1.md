@@ -596,8 +596,9 @@ Daten):
   kamen. Wer sie später als Index benutzt, muss sie begrenzen.
 * Die Farbe eines Bildes sagt der Bitstrom; wo er nichts sagt, die Stream-Tabelle des Containers.
 * Fehlertexte von libavcodec werden gekürzt und von Steuerzeichen befreit.
-* Ein Bild, das nicht in den Ring passt, ein Pixelformat, das das Protokoll nicht trägt (4:2:2, 12 bit), und ein
-  Paket, das der Decoder ablehnt, sind Fehler-Records: gezählt, der Strom läuft weiter
+* Ein Bild, das nicht in den Ring passt, und ein Paket, das der Decoder ablehnt, sind Fehler-Records: gezählt, der
+  Strom läuft weiter. Ein Pixelformat, das das Protokoll nicht trägt, hat eine eigene Nummer und zählt nicht als
+  Fehler; sein Name ist fremder Text und wird auf Kleinbuchstaben, Ziffern und `_` gekürzt, bevor ihn die Leiste zeigt
   (`a_picture_that_does_not_fit_the_ring_is_an_error_not_a_hang`, `damaged_packets_are_counted_and_the_decoder_goes_on`:
   jedes dritte Paket Rauschen, eines leer, eines halbiert; der Hilfsprozess überlebt alle drei Codecs und geht
   ordentlich).
@@ -712,11 +713,16 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    Hilfsprozess, nicht Teil des Software-Pfads für Bilder (`takt/eigene-pipeline-ton`).
 10. **Zwei Kopien je Bild** (eine im Hilfsprozess, eine im Hauptprozess; bis 2026-12-22 waren es drei, siehe
     Performance).
-11. **Der Pumpen-Thread läuft mit normaler Priorität.** Die Vorgabe aus Phase 0 (der Decoder-Thread übernimmt die
-    Echtzeitpriorität des Füll-Threads) ist nicht umgesetzt: `takt-decode` bindet `audio_thread_priority` nicht
-    ein, und unter Nebenlast ist der Pfad nicht gemessen (`takt/eigene-pipeline-timing-und-cpu-last-messen`).
-12. **Formate**: 4:2:0 in 8 und 10 bit und 4:4:4 in 8 bit. 4:2:2, 12 bit und Alpha meldet der Hilfsprozess als
-    Fehler (`takt/takt-decode-weitere-pixelformate`).
+11. **Der Pumpen-Thread läuft mit normaler Priorität** (erledigt am 2026-12-25 für Windows, siehe
+    [Timing und CPU-Last](#timing-und-cpu-last-der-eigenen-pipeline-2026-12-25)): der Player fordert für ihn
+    Echtzeitpriorität an. Linux und macOS bleiben bei normaler Priorität.
+12. **Formate** (erledigt am 2026-12-25, `takt/takt-decode-weitere-pixelformate`): 4:2:0, 4:2:2 und 4:4:4, je in 8, 10
+    und 12 bit. Der Hilfsprozess reicht durch, was der Decoder liefert, und wandelt nicht: das Bild bleibt bitgleich,
+    `libswscale` kommt nicht in den Hilfsprozess, und Tiefe und Chroma-Raster rechnet der Shader aus derselben Matrix
+    wie bisher. Belegt mit je einem Clip für jedes der sechs neuen Formate, Byte für Byte gegen `ffmpeg`, und mit
+    allen neun auf der GPU (WARP) gegen die CPU-Referenz; 4:4:4 in 8 bit hat wie bisher keinen Clip. Weiter ohne
+    Bild: nur Luma, RGB (`gbrp`), Alpha, 4:4:0 und mehr als 12 bit; die Leiste sagt das einmal je Datei, der Ton
+    spielt.
 13. **Eine Installation bringt die Hilfsprogramme nicht mit** (`scripts/build-install.ps1`, das Rolling-Zip): die
     eigene Pipeline spielt aus dem Checkout. Das Zip ist ohnehin ohne FFmpeg gebaut
     (`takt/installation-bringt-hilfsprogramme-mit`).
