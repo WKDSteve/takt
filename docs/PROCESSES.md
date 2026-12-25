@@ -119,6 +119,19 @@ still reads the file it was handed (`a_confined_helper_still_reads_the_file_it_w
 at a time: a helper that keeps the borrowed token reads, creates and makes a socket; without the
 restricted token or without the limits of the job the report lacks that layer and the test fails.
 
+A known limit of the borrowed token under Windows: only the first thread of a helper has it. A thread that
+a library starts while it is loaded, before the helper confines itself, runs with the token of the process
+from its first instruction, and what it opens by a name is refused: a file or a key of the registry with
+"access denied" (error 5), a library with `0xC0000022`. A helper whose first thread has no borrowed token
+at all ends before `main` with that code (measured); a late thread of a library was not measured, because
+the three helpers have none: with FFmpeg 9.0 they load and play (`the_helpers_of_a_film_with_sound_are_confined`).
+A new library in a helper that fails this way needs its work done on the first thread, or loaded before the
+thread starts.
+
+The tests of this layer run on private machines and in the hosted CI, not on a managed machine with
+endpoint protection: a process created suspended with a restricted token, whose thread is given another
+token from outside, is the shape such software watches for.
+
 An install does not carry the helpers yet (`scripts/build-install.ps1`, the rolling zip): the own
 pipeline plays from a checkout, where cargo puts all three programs into one directory.
 
