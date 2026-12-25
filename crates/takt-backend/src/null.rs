@@ -18,7 +18,7 @@
 //!    Chroma-Fehler im GPU-Pfad ab Phase 1 sofort sichtbar.
 
 use takt_clock::Clock;
-use takt_core::{Error, FrameMeta, FramePool, PooledFrame, Rational, Timestamp};
+use takt_core::{Error, FrameMeta, FramePool, PooledFrame, Rational, Source, Timestamp};
 
 use crate::{BackendStats, MediaInfo, SeekMode, VideoBackend};
 
@@ -169,7 +169,12 @@ impl VideoBackend for NullBackend {
         "null"
     }
 
-    fn open(&mut self, _source: &str) -> takt_core::Result<MediaInfo> {
+    /// Opens any file and any name: the pictures are the same. A live source is refused, or its
+    /// player would believe it plays.
+    fn open(&mut self, source: &Source) -> takt_core::Result<MediaInfo> {
+        if let Source::Live(_) = source {
+            return Err(Error::Unsupported("a live source"));
+        }
         self.next_index = 0;
         self.stats = BackendStats::default();
         Ok(MediaInfo {
@@ -180,6 +185,8 @@ impl VideoBackend for NullBackend {
             source_color: Some(self.meta.color()),
             sample_rate: Some(48_000),
             seekable: true,
+            growing: false,
+            seekable_range: None,
         })
     }
 
@@ -255,7 +262,10 @@ mod tests {
     use std::sync::Arc;
 
     use takt_clock::{AudioMasterClock, ManualMonotonic, MonotonicSource, TimelineClock};
-    use takt_core::{ColorPrimaries, ColorRange, PixelFormat, TransferFunction};
+    use takt_core::{
+        BearerToken, ColorPrimaries, ColorRange, LiveSource, LoopbackUrl, PixelFormat,
+        TransferFunction,
+    };
 
     use super::*;
 
@@ -304,9 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn a_live_source_is_refused_and_a_file_is_not() {
+        let mut b = backend(Pattern::Flat);
+        let live = Source::Live(LiveSource {
+            url: LoopbackUrl::parse("http://127.0.0.1:9/live").unwrap(),
+            token: BearerToken::new("secret").unwrap(),
+        });
+        assert_eq!(b.open(&live), Err(Error::Unsupported("a live source")));
+        let info = b.open(&Source::file("film.mkv")).unwrap();
+        assert!(!info.growing);
+        assert_eq!(info.seekable_range, None);
+    }
+
+    #[test]
     fn die_quelle_nennt_dieselbe_farbe_wie_ihre_frames() {
         let mut b = backend(Pattern::Flat);
-        let info = b.open("test").unwrap();
+        let info = b.open(&Source::named("test")).unwrap();
         assert_eq!(info.source_color, Some(meta().color()));
         assert_eq!(info.source_color, info.video.map(|video| video.color()));
     }
@@ -324,7 +347,7 @@ mod tests {
         w.report(0, 0);
 
         let mut b = backend(Pattern::Flat);
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
 
         // Frame 0 liegt bei 0 ms und ist sofort faellig.
         assert!(b.next_frame(&clock).unwrap().is_some());
@@ -347,7 +370,7 @@ mod tests {
         );
         let w = clock.writer().unwrap();
         let mut b = backend(Pattern::Flat);
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
 
         // Die Uhr springt auf 400 ms: Frames 0..9 sind ueberholt.
         src.set(0);
@@ -375,7 +398,7 @@ mod tests {
         clock.seek(Timestamp::from_millis(400));
 
         let mut b = backend(Pattern::Flat);
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
 
         // Trotz weit vorgerueckter Position kommt Frame 0 zuerst.
         let f = b.next_frame(&clock).unwrap().unwrap();
@@ -386,7 +409,7 @@ mod tests {
     #[test]
     fn seek_setzt_den_frameindex() {
         let mut b = backend(Pattern::Flat);
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
 
         b.seek(Timestamp::from_millis(400), SeekMode::Exact)
             .unwrap();
@@ -417,7 +440,7 @@ mod tests {
             Pattern::Flat,
             2,
         );
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
 
         // Frames festhalten, statt sie fallen zu lassen: der Renderer haelt
         // sie noch, waehrend der Decoder das naechste anfordert. Genau so
@@ -446,7 +469,7 @@ mod tests {
 
         for pattern in [Pattern::Flat, Pattern::Bars, Pattern::Motion] {
             let mut b = backend(pattern);
-            b.open("test").unwrap();
+            b.open(&Source::named("test")).unwrap();
             let f = b.next_frame(&clock).unwrap().unwrap();
             let luma = f.get().plane(0).unwrap();
             assert!(!luma.is_empty());
@@ -491,7 +514,7 @@ mod tests {
         );
         let w = clock.writer().unwrap();
         let mut b = backend(Pattern::Flat);
-        b.open("test").unwrap();
+        b.open(&Source::named("test")).unwrap();
         b.set_display_period(Some(8_333_333));
         w.report(0, 0);
         assert!(b.next_frame(&clock).unwrap().is_some(), "frame 0 at 0 ms");

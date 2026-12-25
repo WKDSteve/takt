@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 
 use takt_backend::{BackendStats, MediaInfo, SeekMode, VideoBackend};
 use takt_clock::Clock;
-use takt_core::{ColorDescription, FrameMeta, PooledFrame, Rational, Timestamp};
+use takt_core::{ColorDescription, FrameMeta, PooledFrame, Rational, Source, Timestamp};
 use takt_demux::{Demuxer, Event, Packet, StreamInfo, StreamKind};
 use takt_ipc::ring::pause;
 
@@ -1221,11 +1221,17 @@ impl VideoBackend for SoftwareBackend {
         "takt-sw"
     }
 
-    fn open(&mut self, source: &str) -> takt_core::Result<MediaInfo> {
+    fn open(&mut self, source: &Source) -> takt_core::Result<MediaInfo> {
+        // What played goes on when the kind of source is refused.
+        let Source::File(path) = source else {
+            return Err(takt_core::Error::Unsupported(
+                "a source that is no file, in the own pipeline",
+            ));
+        };
         // The file that played ends first: its thread and its two helpers.
         self.playing = None;
         self.dropped = 0;
-        let demuxer = Demuxer::open_path(source, &self.options.demux)?;
+        let demuxer = Demuxer::open_path(path, &self.options.demux)?;
         let stream = pick_stream(&demuxer.info().streams)?.clone();
         let audio_streams: Vec<StreamInfo> = demuxer
             .info()
@@ -1259,6 +1265,8 @@ impl VideoBackend for SoftwareBackend {
             source_color: Some(color),
             sample_rate: None,
             seekable: true,
+            growing: false,
+            seekable_range: None,
         };
         // One tick at least: pictures without a timestamp must not stand on one spot.
         let frame_ticks = info
@@ -1598,6 +1606,11 @@ mod tests {
                 .is_err()
         );
         // A helper that does not exist is an error, not a panic.
-        assert!(backend.open("nothing.mkv").is_err());
+        assert!(backend.open(&Source::file("nothing.mkv")).is_err());
+        // What is no file is refused as such, before any helper is asked.
+        assert!(matches!(
+            backend.open(&Source::named("null://motion")),
+            Err(takt_core::Error::Unsupported(_))
+        ));
     }
 }

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use takt_backend::{NullBackend, Pattern, Presentation, Scheduler, VideoBackend};
 use takt_clock::{Clock, SystemMonotonic};
 use takt_core::{
-    ColorPrimaries, ColorRange, FrameMeta, PixelFormat, Rational, Timestamp, TransferFunction,
+    ColorPrimaries, ColorRange, FrameMeta, PixelFormat, Rational, Source, Timestamp,
+    TransferFunction,
 };
 
 use crate::audio::{self, DeviceSummary};
@@ -311,7 +312,7 @@ fn run_null(options: &Options) {
     let (clock, audio) = audio::start(&source);
 
     let mut backend = NullBackend::new(meta, fps, duration, Pattern::Motion, 6);
-    let info = match backend.open("null://motion") {
+    let info = match backend.open(&Source::named("null://motion")) {
         Ok(info) => info,
         Err(e) => {
             eprintln!("Quelle konnte nicht geoeffnet werden: {e}");
@@ -592,7 +593,7 @@ mod tests {
         let source = Arc::new(SystemMonotonic::new());
         let (clock, audio) = audio::simulated(&source, "test");
         let mut backend = NullBackend::new(meta, fps, duration, Pattern::Motion, 6);
-        backend.open("null://motion").unwrap();
+        backend.open(&Source::named("null://motion")).unwrap();
         let mut scheduler = Scheduler::new();
         let presented = present(&mut backend, &mut scheduler, &clock, 16_666_666);
         audio.stop();

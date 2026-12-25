@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use takt_backend::{SeekMode, VideoBackend};
 use takt_clock::{Clock, ClockKind, SystemMonotonic};
-use takt_core::{PixelFormat, Rational, Timestamp, VideoFrame};
+use takt_core::{PixelFormat, Rational, Source, Timestamp, VideoFrame};
 use takt_decode::{BackendOptions, SoftwareBackend};
 
 use crate::mpv::{Config, Early, MpvBackend, Sound, Sources};
@@ -249,7 +249,7 @@ fn own_pictures(name: &str) -> Vec<(i64, Vec<u8>)> {
 /// planes.
 fn own_decoded(name: &str) -> Vec<(i64, Yuv)> {
     let mut backend = SoftwareBackend::new(BackendOptions::in_dir(&helpers()));
-    backend.open(&clip(name)).unwrap();
+    backend.open(&Source::file(clip(name))).unwrap();
     let mut pictures = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !backend.is_eof() {
@@ -275,7 +275,7 @@ fn mpv_pictures(name: &str, pictures: &[i64]) -> Vec<(i64, Vec<u8>)> {
         early: Early::HalfDisplayPeriod,
     };
     let mut backend = MpvBackend::new(config, Arc::new(SystemMonotonic::new())).unwrap();
-    backend.open(&clip(name)).unwrap();
+    backend.open(&Source::file(clip(name))).unwrap();
     // Held: the position read is where the jump landed, and the picture is the one of it.
     backend.set_paused(true).unwrap();
     let clock = backend.clock();
@@ -495,7 +495,9 @@ fn an_hdr10_file_comes_out_as_mpv_shows_it() {
     }
     let first = || {
         let mut backend = SoftwareBackend::new(BackendOptions::in_dir(&helpers()));
-        backend.open(&clip("hdr10-metadata.mkv")).unwrap();
+        backend
+            .open(&Source::file(clip("hdr10-metadata.mkv")))
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(Instant::now() < deadline, "the own pipeline hangs");
