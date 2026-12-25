@@ -4,9 +4,12 @@
 
 A test with a short deadline can be green on a quiet machine and red on a busy one: the helper of
 takt-ipc missed its heartbeat in 18 of 20 runs under load and never without it. This script makes the
-load (one endless loop per worker, twice as many workers as cores) and runs the command `--repeat` times:
+load (one endless loop per worker, eight workers per core) and runs the command `--repeat` times:
 
     python scripts/load-test.py --repeat 20 -- cargo test -p takt-ipc --test helper
+
+Eight, because two per core did not show that fault once put back in: 0 of 20 runs red on a hosted
+machine and 0 of 8 on a desktop, against 7 of 20 and 8 of 8 with eight and six per core.
 
 The command runs once without load first, so that nothing is built under load and a test that is red
 anyway is not taken for a matter of load.
@@ -112,7 +115,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repeat", type=positive, default=20, help="runs under load (default 20)")
     parser.add_argument(
-        "--workers", type=positive, default=2 * (os.cpu_count() or 1), help="endless loops (default: twice the cores)"
+        "--workers", type=positive, default=8 * (os.cpu_count() or 1), help="endless loops (default: 8 per core)"
     )
     parser.add_argument("--timeout", type=positive, default=600, help="seconds one run may take (default 600)")
     parser.add_argument("command", nargs="+", metavar="-- command")
