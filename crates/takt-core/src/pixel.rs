@@ -24,8 +24,21 @@ pub enum PixelFormat {
     Yuv420P,
     /// Drei getrennte Ebenen, 10 Bit.
     Yuv420P10,
+    /// Drei getrennte Ebenen, 12 Bit in den unteren Bits von 16-Bit-Woertern, 4:2:0.
+    Yuv420P12,
+    /// Drei getrennte Ebenen, 8 Bit, 4:2:2: Chroma halb so breit, aber so hoch
+    /// wie Luma. Kameras und Schnittmaterial.
+    Yuv422P,
+    /// Wie [`PixelFormat::Yuv422P`], 10 Bit in den unteren Bits von 16-Bit-Woertern.
+    Yuv422P10,
+    /// Wie [`PixelFormat::Yuv422P`], 12 Bit in den unteren Bits von 16-Bit-Woertern.
+    Yuv422P12,
     /// Drei getrennte Ebenen ohne Chroma-Unterabtastung.
     Yuv444P,
+    /// Wie [`PixelFormat::Yuv444P`], 10 Bit in den unteren Bits von 16-Bit-Woertern.
+    Yuv444P10,
+    /// Wie [`PixelFormat::Yuv444P`], 12 Bit in den unteren Bits von 16-Bit-Woertern.
+    Yuv444P12,
     /// 8 Bit pro Kanal, RGBA verschachtelt. Ziel der Compositing-Stufe.
     Rgba8,
     /// 8 Bit pro Kanal, vier Bytes je Pixel in der Reihenfolge R, G, B, X.
@@ -47,7 +60,15 @@ impl PixelFormat {
     pub const fn planes(self) -> usize {
         match self {
             Self::Nv12 | Self::P010 => 2,
-            Self::Yuv420P | Self::Yuv420P10 | Self::Yuv444P => 3,
+            Self::Yuv420P
+            | Self::Yuv420P10
+            | Self::Yuv420P12
+            | Self::Yuv422P
+            | Self::Yuv422P10
+            | Self::Yuv422P12
+            | Self::Yuv444P
+            | Self::Yuv444P10
+            | Self::Yuv444P12 => 3,
             Self::Rgba8 | Self::Rgb0 | Self::Rgba16F => 1,
         }
     }
@@ -56,8 +77,14 @@ impl PixelFormat {
     #[must_use]
     pub const fn bit_depth(self) -> u8 {
         match self {
-            Self::Nv12 | Self::Yuv420P | Self::Yuv444P | Self::Rgba8 | Self::Rgb0 => 8,
-            Self::P010 | Self::Yuv420P10 => 10,
+            Self::Nv12
+            | Self::Yuv420P
+            | Self::Yuv422P
+            | Self::Yuv444P
+            | Self::Rgba8
+            | Self::Rgb0 => 8,
+            Self::P010 | Self::Yuv420P10 | Self::Yuv422P10 | Self::Yuv444P10 => 10,
+            Self::Yuv420P12 | Self::Yuv422P12 | Self::Yuv444P12 => 12,
             Self::Rgba16F => 16,
         }
     }
@@ -65,10 +92,23 @@ impl PixelFormat {
     /// Ob das Format Chroma horizontal und vertikal halbiert (4:2:0).
     #[must_use]
     pub const fn is_subsampled_420(self) -> bool {
-        matches!(
-            self,
-            Self::Nv12 | Self::P010 | Self::Yuv420P | Self::Yuv420P10
-        )
+        matches!(self.chroma_divisors(), (2, 2))
+    }
+
+    /// Durch wie viel Breite und Hoehe der Chroma-Ebenen geteilt sind:
+    /// `(2, 2)` bei 4:2:0, `(2, 1)` bei 4:2:2, sonst `(1, 1)`.
+    #[must_use]
+    pub const fn chroma_divisors(self) -> (u32, u32) {
+        match self {
+            Self::Nv12 | Self::P010 | Self::Yuv420P | Self::Yuv420P10 | Self::Yuv420P12 => (2, 2),
+            Self::Yuv422P | Self::Yuv422P10 | Self::Yuv422P12 => (2, 1),
+            Self::Yuv444P
+            | Self::Yuv444P10
+            | Self::Yuv444P12
+            | Self::Rgba8
+            | Self::Rgb0
+            | Self::Rgba16F => (1, 1),
+        }
     }
 
     /// Ob das Format bereits im RGB-Raum liegt.
@@ -334,6 +374,21 @@ mod tests {
         assert_eq!(PixelFormat::Yuv420P.planes(), 3);
         assert_eq!(PixelFormat::Rgba8.planes(), 1);
         assert_eq!(PixelFormat::P010.bit_depth(), 10);
+        for (format, bits, chroma) in [
+            (PixelFormat::Yuv420P12, 12, (2, 2)),
+            (PixelFormat::Yuv422P, 8, (2, 1)),
+            (PixelFormat::Yuv422P10, 10, (2, 1)),
+            (PixelFormat::Yuv422P12, 12, (2, 1)),
+            (PixelFormat::Yuv444P, 8, (1, 1)),
+            (PixelFormat::Yuv444P10, 10, (1, 1)),
+            (PixelFormat::Yuv444P12, 12, (1, 1)),
+        ] {
+            assert_eq!(format.planes(), 3, "{format:?}");
+            assert_eq!(format.bit_depth(), bits, "{format:?}");
+            assert_eq!(format.chroma_divisors(), chroma, "{format:?}");
+            assert_eq!(format.is_subsampled_420(), chroma == (2, 2), "{format:?}");
+            assert!(!format.is_rgb());
+        }
     }
 
     #[test]

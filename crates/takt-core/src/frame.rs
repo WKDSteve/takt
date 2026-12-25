@@ -223,16 +223,18 @@ fn plane_dims(
     width: usize,
     height: usize,
 ) -> Option<(usize, usize)> {
-    let sub = format.is_subsampled_420();
-    Some(match (format, plane) {
+    if plane >= format.planes() {
+        return None;
+    }
+    let (across, down) = format.chroma_divisors();
+    Some(match plane {
         // Luma-Ebene: volle Auflaesung.
-        (_, 0) => (width, height),
-        // NV12/P010: eine verschachtelte Chroma-Ebene, halbe Groesse.
-        (PixelFormat::Nv12 | PixelFormat::P010, 1) => (width.div_ceil(2), height.div_ceil(2)),
-        // Planares YUV: zwei Chroma-Ebenen.
-        (_, 1 | 2) if sub => (width.div_ceil(2), height.div_ceil(2)),
-        (PixelFormat::Yuv444P, 1 | 2) => (width, height),
-        _ => return None,
+        0 => (width, height),
+        // Chroma, verschachtelt (NV12, P010) oder in zwei Ebenen.
+        _ => (
+            width.div_ceil(across as usize),
+            height.div_ceil(down as usize),
+        ),
     })
 }
 
@@ -518,5 +520,25 @@ mod tests {
         drop(b);
         drop(c);
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn chroma_bei_4_2_2_ist_halb_so_breit_und_voll_hoch() {
+        let size = |format| {
+            let mut m = meta(format);
+            (m.width, m.height) = (5, 3);
+            let f = VideoFrame::alloc(m).unwrap();
+            [0, 1, 2].map(|p| {
+                let row = f.row_bytes(p).unwrap();
+                (
+                    row,
+                    f.plane(p).unwrap().len().div_ceil(f.stride(p).unwrap()),
+                )
+            })
+        };
+        assert_eq!(size(PixelFormat::Yuv422P), [(5, 3), (3, 3), (3, 3)]);
+        assert_eq!(size(PixelFormat::Yuv422P10), [(10, 3), (6, 3), (6, 3)]);
+        assert_eq!(size(PixelFormat::Yuv420P12), [(10, 3), (6, 2), (6, 2)]);
+        assert_eq!(size(PixelFormat::Yuv444P12), [(10, 3); 3]);
     }
 }
