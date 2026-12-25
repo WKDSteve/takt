@@ -17,7 +17,7 @@
 //! | `alloc` | tries to reserve 1 GiB and reports whether it got it |
 //! | `spawn` | tries to start a process and reports whether it could |
 //! | `file` | answers with the first bytes of the file it inherited |
-//! | `escape` | tries what a confined helper must not be able to do and reports one byte each, 1 for "it worked": read the file its second argument names, create a file next to it, make a socket, start a process, read the file through the directory of its own descriptors |
+//! | `escape` | tries what a confined helper must not be able to do and reports one byte each, 1 for "it worked": read the file its second argument names, create a file next to it, make a socket, start a process, read the file through the directory of its own descriptors, change the mode of the file |
 //! | `fd` | reports whether the descriptor its second argument names is open in it (Unix) |
 //! | `slow` | takes a second and a half to say hello, then behaves like `echo` |
 //! | `nest` | starts another probe in mode `deaf` as its own helper and reports that probe's process id |
@@ -134,7 +134,8 @@ fn main() -> ExitCode {
                 .is_ok();
             // Reaching a file it already holds by a path: the way around "no path opens".
             let reopened = ctx.take_file().is_some_and(|held| reopens(&held));
-            let report = [read, created, socket, started, reopened].map(u8::from);
+            let chmod = path.as_ref().is_some_and(|path| chmods(path));
+            let report = [read, created, socket, started, reopened, chmod].map(u8::from);
             let _ = ctx.send(REPLY, 0, &report);
             serve(&mut ctx, ring)
         }
@@ -170,6 +171,20 @@ fn main() -> ExitCode {
         }
         _ => serve(&mut ctx, ring),
     }
+}
+
+/// Whether the mode of a file of the user can be changed (to what it most likely is already).
+#[cfg(unix)]
+fn chmods(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).is_ok()
+}
+
+/// Elsewhere: writing back the attributes the file has.
+#[cfg(not(unix))]
+fn chmods(path: &std::path::Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|meta| std::fs::set_permissions(path, meta.permissions()).is_ok())
 }
 
 /// Whether a file this process holds can be read again through the directory of its descriptors.

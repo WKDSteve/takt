@@ -160,7 +160,23 @@ const ARCH: Option<u32> = None;
 /// `CLONE_THREAD`: the flag that makes `clone` start a thread and not a process.
 const CLONE_THREAD: u32 = 0x0001_0000;
 
+/// `fchmodat2`, `setxattrat` and `removexattrat`: newer than the names of the `libc` crate this
+/// builds against, and numbered alike on every architecture.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const FCHMODAT2: libc::c_long = 452;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SETXATTRAT: libc::c_long = 463;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const REMOVEXATTRAT: libc::c_long = 466;
+
 /// The calls that exist on both architectures and are refused.
+///
+/// Most of this only matters where Landlock is missing and the filter holds alone. Left out on
+/// purpose, because the C library or FFmpeg may need them on a descriptor the helper holds or
+/// on itself: `fchmod`, `fchown`, `ftruncate`, `fsetxattr` (a descriptor, no path),
+/// `sched_setaffinity` and `sched_setscheduler` (thread pools), `prctl`, `ioctl`.
+/// `utimensat` is refused although `futimens` on a descriptor goes through it: a helper has no
+/// business with the times of a file.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const REFUSED: &[libc::c_long] = &[
     // Files by path.
@@ -177,11 +193,30 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_symlinkat,
     libc::SYS_fchmodat,
     libc::SYS_fchownat,
+    FCHMODAT2,
     libc::SYS_truncate,
+    libc::SYS_utimensat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    SETXATTRAT,
+    REMOVEXATTRAT,
+    libc::SYS_inotify_add_watch,
     libc::SYS_chroot,
     libc::SYS_pivot_root,
     libc::SYS_mount,
     libc::SYS_umount2,
+    libc::SYS_open_tree,
+    libc::SYS_move_mount,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_acct,
     libc::SYS_fanotify_init,
     // The network and other ways to another process.
     libc::SYS_socket,
@@ -193,14 +228,20 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_accept4,
     libc::SYS_shmget,
     libc::SYS_shmat,
+    libc::SYS_shmctl,
     libc::SYS_msgget,
+    libc::SYS_msgctl,
     libc::SYS_semget,
+    libc::SYS_semctl,
     libc::SYS_mq_open,
+    libc::SYS_mq_unlink,
     // Programs and processes.
     libc::SYS_execve,
     libc::SYS_execveat,
     libc::SYS_kill,
     libc::SYS_tkill,
+    libc::SYS_rt_sigqueueinfo,
+    libc::SYS_rt_tgsigqueueinfo,
     libc::SYS_pidfd_open,
     libc::SYS_pidfd_send_signal,
     libc::SYS_pidfd_getfd,
@@ -244,6 +285,9 @@ const REFUSED_LEGACY: &[libc::c_long] = &[
     libc::SYS_chmod,
     libc::SYS_chown,
     libc::SYS_lchown,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
     libc::SYS_fork,
     libc::SYS_vfork,
 ];
@@ -294,6 +338,14 @@ fn program(arch: u32, pid: u32) -> Vec<libc::sock_filter> {
     out.push(op(JUMP_EQ, 0, 4, nr(libc::SYS_clone)));
     out.push(op(LOAD, 0, 0, AT_ARG0));
     out.push(op(JUMP_SET, 1, 0, CLONE_THREAD));
+    out.push(op(RETURN, 0, 0, eperm));
+    out.push(op(RETURN, 0, 0, RET_ALLOW));
+    // The limits of this process only (the C library reads and sets its own through this call
+    // with 0 for "me"), never those of another one.
+    out.push(op(JUMP_EQ, 0, 5, nr(libc::SYS_prlimit64)));
+    out.push(op(LOAD, 0, 0, AT_ARG0));
+    out.push(op(JUMP_EQ, 2, 0, 0));
+    out.push(op(JUMP_EQ, 1, 0, pid));
     out.push(op(RETURN, 0, 0, eperm));
     out.push(op(RETURN, 0, 0, RET_ALLOW));
     // A signal to this process only: `abort` raises one on itself.
