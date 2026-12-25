@@ -11,8 +11,15 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use windows_sys::Win32::Foundation::{
-    HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, GetTokenInformation,
+    SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser, WinNullSid,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
@@ -26,10 +33,11 @@ use windows_sys::Win32::System::JobObjects::{
 
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: the handles a new process inherits, and no other.
@@ -220,6 +228,159 @@ impl Drop for Suspended {
     }
 }
 
+/// How many [`Token`]s are open in this process.
+static OPEN_TOKENS: AtomicUsize = AtomicUsize::new(0);
+
+/// A handle to an access token. Counted, so that a test can say that a start leaves none open:
+/// a token that stays open in this process is one more thing that could reach a helper.
+pub(crate) struct Token(OwnedHandle);
+
+impl Token {
+    /// Takes over `raw`, a token handle nobody else owns.
+    fn own(raw: HANDLE) -> Self {
+        OPEN_TOKENS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller hands over a handle it just got from the system and owns alone.
+        Self(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        OPEN_TOKENS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `SE_GROUP_INTEGRITY`: the group is the integrity level of the token, not a group to deny.
+const GROUP_INTEGRITY: u32 = 0x0000_0020;
+/// `SE_GROUP_LOGON_ID`: the group is the logon session.
+const GROUP_LOGON_ID: u32 = 0xC000_0000;
+
+/// One piece of information about `token`, in a buffer aligned for the structure it holds.
+fn token_information(token: &Token, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+    let mut size = 0u32;
+    // SAFETY: without a buffer the call only writes the size it needs.
+    unsafe { GetTokenInformation(token.raw(), class, ptr::null_mut(), 0, &raw mut size) };
+    let words = usize::try_from(size)
+        .map_err(|_| io::Error::other("size of the token information"))?
+        .div_ceil(size_of::<u64>())
+        .max(1);
+    let mut buffer = vec![0u64; words];
+    // SAFETY: `buffer` holds at least `size` bytes, valid for a write; `token` is a live token
+    // that may be queried.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            class,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &raw mut size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+/// The token of this process, to make restricted ones from.
+fn own_token() -> io::Result<Token> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: the pseudo handle of this process is always valid; `raw` is valid for a write.
+    let ok = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            &raw mut raw,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Token::own(raw))
+}
+
+/// The token a confined helper runs with: the one of this process with every privilege but the
+/// one to pass through directories taken away, the user and every group good for refusals only,
+/// and one restricting identity that owns nothing (the null SID). The system grants such a token
+/// what both its ordinary identities and its restricting ones are granted, so nothing that is
+/// opened by a name opens: no file, no key of the registry, no named object.
+// Used by the start of a helper from the next step on (the token to borrow comes with it).
+#[allow(dead_code)]
+pub(crate) fn locked_token() -> io::Result<Token> {
+    let own = own_token()?;
+    let groups = token_information(&own, TokenGroups)?;
+    let user = token_information(&own, TokenUser)?;
+    // SAFETY: the system wrote a `TOKEN_GROUPS` to the start of the buffer, which is aligned for
+    // it; the array behind it has `GroupCount` entries and lies in the same buffer.
+    let groups = unsafe {
+        let head = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        std::slice::from_raw_parts(
+            (&raw const (*head).Groups).cast::<SID_AND_ATTRIBUTES>(),
+            (*head).GroupCount as usize,
+        )
+    };
+    // SAFETY: the system wrote a `TOKEN_USER` to the start of the buffer, which is aligned for it.
+    let user = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User };
+    let deny: Vec<SID_AND_ATTRIBUTES> = groups
+        .iter()
+        // The integrity level cannot be denied, and the logon session is what the desktop and
+        // the window station of the user are granted to.
+        .filter(|group| group.Attributes & (GROUP_INTEGRITY | GROUP_LOGON_ID) == 0)
+        .chain(std::iter::once(&user))
+        .map(|entry| SID_AND_ATTRIBUTES {
+            Sid: entry.Sid,
+            Attributes: 0,
+        })
+        .collect();
+    // Large enough for any SID (`SECURITY_MAX_SID_SIZE` is 68 bytes), aligned.
+    let mut null_sid = [0u32; 17];
+    let mut null_len =
+        u32::try_from(size_of_val(&null_sid)).map_err(|_| io::Error::other("size of a SID"))?;
+    // SAFETY: the buffer is `null_len` bytes, valid for a write; no domain SID is needed.
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinNullSid,
+            ptr::null_mut(),
+            null_sid.as_mut_ptr().cast(),
+            &raw mut null_len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let restricting = [SID_AND_ATTRIBUTES {
+        Sid: null_sid.as_mut_ptr().cast(),
+        Attributes: 0,
+    }];
+    let deny_count =
+        u32::try_from(deny.len()).map_err(|_| io::Error::other("groups of the token"))?;
+    let mut raw = ptr::null_mut();
+    // SAFETY: `own` is a live token that may be duplicated; `deny` and `restricting` are arrays
+    // of the lengths given whose SIDs live in `groups`, `user` and `null_sid` across the call;
+    // no privilege is named (the flag takes them all); `raw` is valid for a write.
+    let ok = unsafe {
+        CreateRestrictedToken(
+            own.raw(),
+            DISABLE_MAX_PRIVILEGE,
+            deny_count,
+            deny.as_ptr(),
+            0,
+            ptr::null(),
+            1,
+            restricting.as_ptr(),
+            &raw mut raw,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Token::own(raw))
+}
+
 fn nul_free(text: &OsStr) -> io::Result<()> {
     if text.encode_wide().any(|unit| unit == 0) {
         return Err(io::Error::new(
@@ -308,12 +469,14 @@ fn application(program: &Path) -> Option<Vec<u16>> {
 
 /// Starts `program` suspended, without a console window. It gets `stdio` as its standard input,
 /// output and error and inherits those and `more`, and no other handle of this process, however
-/// inheritable. Every handle named must be inheritable and named once.
+/// inheritable. Every handle named must be inheritable and named once. With `token` the process
+/// runs as that token says and not as this process does.
 pub(crate) fn start_suspended(
     program: &Path,
     arguments: &[OsString],
     stdio: [RawHandle; 3],
     more: &[RawHandle],
+    token: Option<&Token>,
 ) -> io::Result<Suspended> {
     let application = application(program);
     let mut line = command_line(program, arguments)?;
@@ -359,28 +522,46 @@ pub(crate) fn start_suspended(
         startup.lpAttributeList = list;
         // SAFETY: plain data the call fills in.
         let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `application` (when given) and `line` end in a NUL and live across the call,
-        // `line` is writable as the call demands; `startup` is the extended structure the flag
-        // announces, with a live attribute list; environment and directory are those of this
-        // process (null).
+        let name = application
+            .as_ref()
+            .map_or(ptr::null(), |name| name.as_ptr());
+        let flags = CREATE_NO_WINDOW
+            | CREATE_SUSPENDED
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+        // SAFETY: for both calls: `name` (when given) and `line` end in a NUL and live across the
+        // call, `line` is writable as the call demands; `startup` is the extended structure the
+        // flag announces, with a live attribute list; environment and directory are those of
+        // this process (null); `token` is a live primary token made from the one of this
+        // process, which needs no privilege to start a process with.
         let ok = unsafe {
-            CreateProcessW(
-                application
-                    .as_ref()
-                    .map_or(ptr::null(), |name| name.as_ptr()),
-                line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                ptr::null(),
-                ptr::null(),
-                (&raw const startup).cast(),
-                &raw mut information,
-            )
+            match token {
+                Some(token) => CreateProcessAsUserW(
+                    token.raw(),
+                    name,
+                    line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    ptr::null(),
+                    ptr::null(),
+                    (&raw const startup).cast(),
+                    &raw mut information,
+                ),
+                None => CreateProcessW(
+                    name,
+                    line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    ptr::null(),
+                    ptr::null(),
+                    (&raw const startup).cast(),
+                    &raw mut information,
+                ),
+            }
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -438,6 +619,37 @@ mod tests {
             "\"echo\" a\\\"b \"t\tab\""
         );
         assert_eq!(line("\u{e9}cho", &["\u{20ac}"]), "\"\u{e9}cho\" \u{20ac}");
+    }
+
+    /// The token of a confined helper is a restricted one, a process starts with it, and neither
+    /// a start that fails nor one that works leaves a token open in this process.
+    #[test]
+    fn a_start_with_the_locked_token_leaves_no_token_open() {
+        use windows_sys::Win32::Security::IsTokenRestricted;
+
+        let before = OPEN_TOKENS.load(Ordering::Relaxed);
+        {
+            let token = locked_token().unwrap();
+            // SAFETY: a live token that may be queried.
+            assert_ne!(unsafe { IsTokenRestricted(token.raw()) }, 0);
+            assert_eq!(OPEN_TOKENS.load(Ordering::Relaxed), before + 1);
+
+            let (stdin, _stdin_ours) = pipe().unwrap();
+            let (_stdout_ours, stdout) = pipe().unwrap();
+            let (_stderr_ours, stderr) = pipe().unwrap();
+            let theirs = [&stdin, &stdout, &stderr];
+            for handle in theirs {
+                set_inheritable(handle, true).unwrap();
+            }
+            let stdio = theirs.map(AsRawHandle::as_raw_handle);
+            let missing = Path::new(r"C:\takt-ipc\no such program.exe");
+            assert!(start_suspended(missing, &[], stdio, &[], Some(&token)).is_err());
+            // This test program, which never runs an instruction: dropping it ends it.
+            let me = std::env::current_exe().unwrap();
+            let suspended = start_suspended(&me, &[], stdio, &[], Some(&token)).unwrap();
+            assert!(suspended.process().is_some());
+        }
+        assert_eq!(OPEN_TOKENS.load(Ordering::Relaxed), before);
     }
 
     #[test]

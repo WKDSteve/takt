@@ -480,6 +480,7 @@ fn start(
                 &args,
                 theirs.map(AsRawHandle::as_raw_handle),
                 &more,
+                None,
             )
         });
         crate::ffi::windows::restore_error_mode(error_mode);
