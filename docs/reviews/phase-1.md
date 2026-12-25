@@ -584,8 +584,12 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    (libmpv) muss das nicht tun. Jetzt setzt das Kind vor `exec` das Flag auf alles ab Deskriptor 3
    (`close_range` unter Linux ab 5.11, sonst einzeln bis zum Limit offener Dateien, höchstens bis 65 536) und
    nimmt es nur von den genannten wieder weg: Ring und übergebene Dateien.
-4. **Zwischen Start und Job-Zuweisung** läuft ein Hilfsprozess unter Windows einen Augenblick ohne Job; er hat
-   bis dahin nichts Fremdes gelesen (die Datei liest er erst nach dem Handshake).
+4. **Zwischen Start und Job-Zuweisung** lief ein Hilfsprozess unter Windows einen Augenblick ohne Job (erledigt am
+   2026-12-25, `takt/takt-ipc-os-sandbox`). Jetzt entsteht er angehalten, kommt unter den Job und läuft erst
+   dann los; `takt-ipc` startet ihn dafür selbst (`CreateProcessW`), weil std das auf stabilem Rust nicht kann.
+   Derselbe Start nennt die Handles, die der Hilfsprozess erbt (Pipes, Ring, übergebene Dateien): ein Handle, das
+   anderer Code im Hauptprozess vererbbar gelassen hat, erreicht ihn nicht mehr
+   (`a_helper_does_not_see_a_handle_the_parent_left_inheritable`).
 5. **Polling statt Ereignis**: ein leerer oder voller Ring wird mit Pausen bis 1 ms abgefragt. Für einen
    Demuxer, der dem Decoder vorausliest, genügt das (Durchsatz siehe Performance); die Latenz eines Pakets
    bei leerem Ring ist nicht gemessen (`takt/ruhige-messlaeufe-und-luecke-im-fenster`; mit dem Decoder im

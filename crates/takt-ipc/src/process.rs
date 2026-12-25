@@ -25,8 +25,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -193,10 +192,9 @@ impl HelperCommand {
         ring::format(&region)?;
         let region = Arc::new(region);
 
-        let mut command = Command::new(&program);
-        command
-            .args(&args)
-            .arg(format!(
+        let mut args = args;
+        args.push(
+            format!(
                 "{}{ring_raw},{len},{},{},{}",
                 crate::child::ARG_RING,
                 match role {
@@ -205,39 +203,23 @@ impl HelperCommand {
                 },
                 limits.max_record,
                 limits.max_frame,
-            ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            )
+            .into(),
+        );
         if limits.sandbox {
-            command.arg(crate::child::ARG_CONFINE);
+            args.push(crate::child::ARG_CONFINE.into());
         }
-        let (spawned, job) = {
-            // One helper is started at a time: between `prepare` and `after_spawn` the handles of
-            // this helper are inheritable (Windows), and a second helper started in that window
-            // would get them too.
-            let _one_at_a_time = lock(&SPAWNING);
-            let inherited = Inherited::prepare(&mut command, &region, files, &limits)?;
-            let spawned = command.spawn();
-            let job = inherited.after_spawn(&region, spawned.as_ref().ok(), &limits);
-            (spawned, job)
-        };
-        let mut child =
-            spawned.map_err(|e| IpcError::Spawn(format!("{}: {e}", program.display())))?;
-        let job = match job {
-            Ok(job) => job,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(IpcError::spawn("limits of the process", &err));
-            }
-        };
+        let Started {
+            process,
+            stdin,
+            stdout,
+            stderr,
+            job,
+        } = start(&program, args, &region, files, &limits)?;
 
-        let pid = child.id();
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let pid = process.id();
         let guard = Arc::new(Guard {
-            child: Mutex::new(child),
+            child: Mutex::new(process),
             reason: Mutex::new(None),
             stop: Mutex::new(false),
             wake: Condvar::new(),
@@ -245,10 +227,6 @@ impl HelperCommand {
             stderr_wake: Condvar::new(),
             exit_grace: limits.exit_grace,
         });
-        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-            guard.kill();
-            return Err(IpcError::Spawn("the pipes of the helper".to_owned()));
-        };
         let (tx, rx) = std::sync::mpsc::sync_channel(limits.max_queued_frames.max(1));
         let threads = (|| -> std::io::Result<()> {
             let g = Arc::clone(&guard);
@@ -321,14 +299,21 @@ impl HelperCommand {
     }
 }
 
-/// What the child inherits besides its pipes, and the undoing of it in the parent.
-struct Inherited {
-    /// Copies of the files, inheritable (Windows) or just kept open until the child exists (Unix).
-    #[allow(dead_code)]
-    files: Vec<File>,
-    /// The error mode of this process before the start, to be put back.
-    #[cfg(windows)]
-    error_mode: u32,
+/// A helper that exists, with the ends of its pipes this process keeps.
+struct Started {
+    process: Process,
+    stdin: Stdin,
+    stdout: Box<dyn Read + Send>,
+    stderr: Box<dyn Read + Send>,
+    job: Job,
+}
+
+type Stdin = Box<dyn Write + Send>;
+
+/// Whether a process still runs, and its exit code when it has one.
+enum State {
+    Running,
+    Exited(Option<i32>),
 }
 
 #[cfg(windows)]
@@ -337,104 +322,199 @@ type Job = Option<std::os::windows::io::OwnedHandle>;
 #[cfg(not(windows))]
 struct Job;
 
-impl Inherited {
-    #[cfg(windows)]
-    fn prepare(
-        command: &mut Command,
-        region: &Region,
-        files: Vec<File>,
-        _limits: &Limits,
-    ) -> Result<Self, IpcError> {
-        use crate::ffi::windows::{CREATE_NO_WINDOW, set_inheritable};
-        use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::CommandExt;
+/// The process of a helper.
+#[cfg(unix)]
+struct Process(std::process::Child);
 
-        command.creation_flags(CREATE_NO_WINDOW);
-        // Copies become inheritable, never the caller's own handles: those stay out of every other
-        // process this program starts.
-        let mut copies = Vec::with_capacity(files.len());
-        for file in files {
-            let copy = file
-                .try_clone()
-                .map_err(|e| IpcError::spawn("copy of the file handle", &e))?;
-            set_inheritable(&copy, true).map_err(|e| IpcError::spawn("file handle", &e))?;
-            command.arg(format!(
-                "{}{}",
-                crate::child::ARG_FILE,
-                copy.as_raw_handle().addr()
-            ));
-            copies.push(copy);
-        }
-        if let Some(memory) = region.memory() {
-            set_inheritable(memory.handle(), true)
-                .map_err(|e| IpcError::spawn("handle of the shared memory", &e))?;
-        }
-        // A helper that cannot load a library it links must fail, not sit behind a message window
-        // of the system that nobody sees. A child inherits the error mode of its parent, so the
-        // mode is set for the moment of the start (under the lock of `spawn`) and put back after.
-        let error_mode = crate::ffi::windows::quiet_error_mode();
-        Ok(Self {
-            files: copies,
-            error_mode,
+#[cfg(unix)]
+impl Process {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// Ends and reaps the process. Harmless when it is gone already.
+    fn kill(&mut self) -> Option<i32> {
+        let _ = self.0.kill();
+        self.0.wait().ok().and_then(|status| status.code())
+    }
+
+    fn state(&mut self) -> std::io::Result<State> {
+        Ok(match self.0.try_wait()? {
+            Some(status) => State::Exited(status.code()),
+            None => State::Running,
         })
     }
+}
 
-    /// Takes the inheritance back and puts the child under its job.
-    #[cfg(windows)]
-    fn after_spawn(
-        self,
-        region: &Region,
-        child: Option<&Child>,
-        limits: &Limits,
-    ) -> std::io::Result<Job> {
-        use crate::ffi::windows::{assign, job, set_inheritable};
+/// The process of a helper.
+#[cfg(windows)]
+struct Process(crate::ffi::windows::Process);
 
-        crate::ffi::windows::restore_error_mode(self.error_mode);
+#[cfg(windows)]
+impl Process {
+    const fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// Ends the process and waits until it is gone. Harmless when it is gone already.
+    // `&mut` for the same shape as under Unix.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    fn kill(&mut self) -> Option<i32> {
+        self.0.kill();
+        self.0.exited(crate::ffi::windows::FOREVER).ok().flatten()
+    }
+
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    fn state(&mut self) -> std::io::Result<State> {
+        Ok(match self.0.exited(0)? {
+            Some(code) => State::Exited(Some(code)),
+            None => State::Running,
+        })
+    }
+}
+
+/// Starts the helper: its pipes, the shared memory and `files` are what it inherits, nothing else.
+#[cfg(unix)]
+fn start(
+    program: &Path,
+    args: Vec<OsString>,
+    region: &Region,
+    files: Vec<File>,
+    limits: &Limits,
+) -> Result<Started, IpcError> {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(program);
+    command
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut keep = Vec::with_capacity(files.len() + 1);
+    if let Some(memory) = region.memory() {
+        keep.push(memory.handle().as_raw_fd());
+    }
+    for file in &files {
+        command.arg(format!("{}{}", crate::child::ARG_FILE, file.as_raw_fd()));
+        keep.push(file.as_raw_fd());
+    }
+    crate::ffi::unix::prepare(&mut command, keep, limits.memory);
+    let spawned = {
+        let _one_at_a_time = lock(&SPAWNING);
+        command.spawn()
+    };
+    // The files stay open until the child exists.
+    drop(files);
+    let mut child = spawned.map_err(|e| IpcError::Spawn(format!("{}: {e}", program.display())))?;
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let mut process = Process(child);
+    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+        process.kill();
+        return Err(IpcError::Spawn("the pipes of the helper".to_owned()));
+    };
+    Ok(Started {
+        process,
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        job: Job,
+    })
+}
+
+/// Starts the helper: its pipes, the shared memory and `files` are what it inherits, nothing else.
+///
+/// The standard library cannot do this start: it lets a child inherit every handle of the program
+/// that is inheritable at that moment (one a library or another thread made so, too), and the
+/// child runs before it can be put under its job. Here the child is created suspended with the
+/// list of its handles, put under the job, and only then let go.
+#[cfg(windows)]
+fn start(
+    program: &Path,
+    mut args: Vec<OsString>,
+    region: &Region,
+    files: Vec<File>,
+    limits: &Limits,
+) -> Result<Started, IpcError> {
+    use crate::ffi::windows::{assign, job, pipe, set_inheritable, start_suspended};
+    use std::os::windows::io::AsRawHandle;
+
+    let pipes = || -> std::io::Result<_> { Ok((pipe()?, pipe()?, pipe()?)) };
+    let ((stdin_theirs, stdin), (stdout, stdout_theirs), (stderr, stderr_theirs)) =
+        pipes().map_err(|e| IpcError::spawn("the pipes of the helper", &e))?;
+    // Copies are handed on, never the caller's own handles: those stay as they are.
+    let mut copies = Vec::with_capacity(files.len());
+    for file in files {
+        let copy = file
+            .try_clone()
+            .map_err(|e| IpcError::spawn("copy of the file handle", &e))?;
+        args.push(format!("{}{}", crate::child::ARG_FILE, copy.as_raw_handle().addr()).into());
+        copies.push(copy);
+    }
+    let theirs = [&stdin_theirs, &stdout_theirs, &stderr_theirs];
+    let mut more: Vec<_> = copies.iter().map(AsRawHandle::as_raw_handle).collect();
+    if let Some(memory) = region.memory() {
+        more.push(memory.handle().as_raw_handle());
+    }
+
+    let suspended = {
+        // One helper is started at a time: a handle on the list has to be inheritable, and for
+        // that moment a process this program starts another way (without a list) would get it.
+        let _one_at_a_time = lock(&SPAWNING);
+        let inheritable = (|| -> std::io::Result<()> {
+            for handle in theirs.into_iter().chain(&copies) {
+                set_inheritable(handle, true)?;
+            }
+            if let Some(memory) = region.memory() {
+                set_inheritable(memory.handle(), true)?;
+            }
+            Ok(())
+        })();
+        // A helper that cannot load a library it links must fail, not sit behind a message window
+        // of the system that nobody sees. A child inherits the error mode of its parent, so the
+        // mode is set for the moment of the start and put back after.
+        let error_mode = crate::ffi::windows::quiet_error_mode();
+        let suspended = inheritable.and_then(|()| {
+            start_suspended(
+                program,
+                &args,
+                theirs.map(AsRawHandle::as_raw_handle),
+                &more,
+            )
+        });
+        crate::ffi::windows::restore_error_mode(error_mode);
         if let Some(memory) = region.memory() {
-            // A failure leaves the handle inheritable: the next child of this program would get a
-            // handle to a ring it does not know the number of.
+            // A failure leaves the handle inheritable: a child this program starts another way
+            // would get a handle to a ring it does not know the number of.
             let _ = set_inheritable(memory.handle(), false);
         }
-        drop(self.files);
-        let Some(child) = child else {
-            return Ok(None);
-        };
+        suspended
+    };
+    // The ends of the child: this process must not hold them, or a pipe never ends.
+    drop((stdin_theirs, stdout_theirs, stderr_theirs, copies));
+    let suspended =
+        suspended.map_err(|e| IpcError::Spawn(format!("{}: {e}", program.display())))?;
+    // Under the job before the first instruction: there is no moment in which the helper runs
+    // without its limits. An error drops `suspended`, which ends the process.
+    let limited = (|| {
         let job = job(limits.memory, limits.child_processes)?;
-        assign(&job, child)?;
-        Ok(Some(job))
-    }
-
-    #[cfg(unix)]
-    fn prepare(
-        command: &mut Command,
-        region: &Region,
-        files: Vec<File>,
-        limits: &Limits,
-    ) -> Result<Self, IpcError> {
-        use std::os::fd::AsRawFd;
-
-        let mut keep = Vec::with_capacity(files.len() + 1);
-        if let Some(memory) = region.memory() {
-            keep.push(memory.handle().as_raw_fd());
-        }
-        for file in &files {
-            command.arg(format!("{}{}", crate::child::ARG_FILE, file.as_raw_fd()));
-            keep.push(file.as_raw_fd());
-        }
-        crate::ffi::unix::prepare(command, keep, limits.memory);
-        Ok(Self { files })
-    }
-
-    #[cfg(unix)]
-    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    fn after_spawn(
-        self,
-        _region: &Region,
-        _child: Option<&Child>,
-        _limits: &Limits,
-    ) -> std::io::Result<Job> {
-        Ok(Job)
-    }
+        let process = suspended
+            .process()
+            .ok_or_else(|| std::io::Error::other("no process"))?;
+        assign(&job, process)?;
+        Ok::<_, std::io::Error>(job)
+    })();
+    let job = limited.map_err(|e| IpcError::spawn("limits of the process", &e))?;
+    let process = suspended
+        .resume()
+        .map_err(|e| IpcError::spawn("the first thread of the helper", &e))?;
+    Ok(Started {
+        process: Process(process),
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        job: Some(job),
+    })
 }
 
 /// Held while a helper is being started (see [`HelperCommand`], `spawn`).
@@ -452,7 +532,7 @@ struct StderrState {
 
 /// What the threads of a helper share: the process and why it was ended.
 struct Guard {
-    child: Mutex<Child>,
+    child: Mutex<Process>,
     /// The first reason the helper is gone; set once.
     reason: Mutex<Option<IpcError>>,
     stop: Mutex<bool>,
@@ -471,9 +551,7 @@ impl Guard {
 
     /// Ends and reaps the process. Harmless when it is gone already.
     fn kill(&self) {
-        let mut child = lock(&self.child);
-        let _ = child.kill();
-        let _ = child.wait();
+        lock(&self.child).kill();
     }
 
     fn reason(&self) -> Option<IpcError> {
@@ -487,13 +565,10 @@ impl Guard {
         loop {
             {
                 let mut child = lock(&self.child);
-                match child.try_wait() {
-                    Ok(Some(status)) => return status.code(),
-                    Ok(None) if Instant::now() < deadline => {}
-                    _ => {
-                        let _ = child.kill();
-                        return child.wait().ok().and_then(|status| status.code());
-                    }
+                match child.state() {
+                    Ok(State::Exited(code)) => return code,
+                    Ok(State::Running) if Instant::now() < deadline => {}
+                    _ => return child.kill(),
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -609,7 +684,7 @@ fn watchdog(guard: &Guard, beat: &Heartbeat, timeout: Duration) {
 /// A running helper process. Dropping it ends the process.
 pub struct Helper {
     guard: Arc<Guard>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<Stdin>,
     rx: Receiver<Frame>,
     watchdog: Option<JoinHandle<()>>,
     limits: Limits,

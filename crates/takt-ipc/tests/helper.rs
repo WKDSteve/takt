@@ -419,6 +419,72 @@ fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {
 #[ignore = "SKIP: descriptors without close-on-exec are a matter of Unix"]
 fn a_helper_does_not_see_a_descriptor_the_parent_left_inheritable() {}
 
+/// A handle of this process that a child inherits when it is started without a list of handles:
+/// what a library leaves behind, or another thread in the moment of its own start.
+#[cfg(windows)]
+mod leak {
+    #![allow(unsafe_code)]
+
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+
+    /// Makes the handle of `file` inheritable and says whether the system agrees that it is.
+    pub fn inheritable(file: &File) -> bool {
+        let mut flags = 0u32;
+        // SAFETY: a live handle for the length of the borrow; the first call changes one flag,
+        // the second writes the flags to a valid place.
+        unsafe {
+            SetHandleInformation(
+                file.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            ) != 0
+                && GetHandleInformation(file.as_raw_handle(), &raw mut flags) != 0
+                && flags & HANDLE_FLAG_INHERIT != 0
+        }
+    }
+}
+
+// The standard library starts a child with every handle that is inheritable at that moment. A
+// helper gets the handles on its list: its pipes, its ring and the files named for it. Here the
+// helper is told the number of a handle that is not on the list, as if it had guessed it.
+#[cfg(windows)]
+#[test]
+fn a_helper_does_not_see_a_handle_the_parent_left_inheritable() {
+    use std::os::windows::io::AsRawHandle;
+
+    let path = std::env::temp_dir().join(format!("takt-ipc-leak-{}.bin", std::process::id()));
+    std::fs::write(&path, b"0123456789abcdefTAIL").unwrap();
+    let leaked = std::fs::File::open(&path).unwrap();
+    assert!(
+        leak::inheritable(&leaked),
+        "the handle is not inheritable: the test proves nothing"
+    );
+    let number = leaked.as_raw_handle().addr();
+
+    let (mut helper, _reader) = probe("file")
+        .arg(format!("--takt-ipc-file={number}"))
+        .spawn_reading()
+        .unwrap();
+    let reply = helper.recv(Duration::from_secs(20)).unwrap();
+    assert_ne!(
+        reply.payload, b"0123456789abcdef",
+        "the helper read the file behind handle {number}"
+    );
+    assert_eq!(helper.shutdown(), Some(0));
+    drop(leaked);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "SKIP: a list of the handles a child inherits is a matter of Windows"]
+fn a_helper_does_not_see_a_handle_the_parent_left_inheritable() {}
+
 /// What the probe in mode `escape` could do: read a file of the user, create one, make a socket,
 /// start a process, reopen the file it holds by a path (Linux), change the mode of the file.
 fn escapes(sandbox: bool) -> (Vec<u8>, Option<Confinement>, bool) {
