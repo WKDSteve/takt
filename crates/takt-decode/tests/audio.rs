@@ -915,6 +915,30 @@ mod with_ffmpeg {
         assert_eq!(backend.pipeline_stats().audio_decoder, "");
     }
 
+    /// All three helpers of a film with sound say what holds them, and where this workspace has
+    /// a whole way (Windows: the restricted token, low integrity, the job) all of it holds while
+    /// the film still plays: FFmpeg loads nothing late that the token would refuse.
+    #[test]
+    fn the_helpers_of_a_film_with_sound_are_confined() {
+        let file = film("backend-confined");
+        let mut options = backend_options();
+        options.sound = true;
+        let mut backend = SoftwareBackend::new(options);
+        backend.open(file.to_str().unwrap()).unwrap();
+        let played = play(&mut backend, true);
+        assert_eq!(played.failed, None);
+        assert_eq!(played.pictures, PICTURES);
+        for (name, held) in ["demuxer", "decoder", "sound"]
+            .into_iter()
+            .zip(backend.pipeline_stats().confined)
+        {
+            let held = held.unwrap_or_else(|| panic!("the {name} was not asked"));
+            if cfg!(windows) {
+                assert!(held.is_whole(), "the {name}: {held}");
+            }
+        }
+    }
+
     /// A track asked for with the file is there from the first packet on; one picked after
     /// the open has lost what the thread read before (the caller jumps to get it).
     #[test]

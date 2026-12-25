@@ -547,6 +547,41 @@ fn lent_token(own: &Token) -> io::Result<Token> {
     Ok(Token::own(raw))
 }
 
+/// Sets the integrity level of this process to low and says whether its token is a restricted
+/// one. No handle to the token stays open.
+fn lower_integrity() -> io::Result<bool> {
+    let own = own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
+    // SAFETY: `own` is the live token of this process, opened to be queried.
+    let restricted_token = unsafe { IsTokenRestricted(own.raw()) } != 0;
+    let mut low = well_known_sid(WinLowLabelSid)?;
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: low.as_mut_ptr().cast(),
+            Attributes: GROUP_INTEGRITY,
+        },
+    };
+    // SAFETY: `low` holds a valid SID the system just made.
+    let sid_len = unsafe { GetLengthSid(low.as_mut_ptr().cast()) };
+    let len = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>())
+        .ok()
+        .and_then(|len| len.checked_add(sid_len))
+        .ok_or_else(|| io::Error::other("size of the integrity label"))?;
+    // SAFETY: `own` is the live token of this process, opened to change its defaults; `label`
+    // is the structure the class names and points at a SID that lives across the call.
+    let ok = unsafe {
+        SetTokenInformation(
+            own.raw(),
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            len,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(restricted_token)
+}
+
 /// What a helper does to itself when it is asked to confine itself: the integrity level of its
 /// process goes to low (nothing of the user is written to, whatever its access list says), and
 /// the thread gives up the token it borrowed for the start. From then on the token of the
@@ -559,45 +594,14 @@ fn lent_token(own: &Token) -> io::Result<Token> {
 pub(crate) fn confine() -> io::Result<Held> {
     // Both are asked while the borrowed token still opens things.
     let job_ui = job_keeps_from_the_desktop();
-    let restricted_token = {
-        let own = own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
-        // SAFETY: `own` is the live token of this process, opened to be queried.
-        let restricted_token = unsafe { IsTokenRestricted(own.raw()) } != 0;
-        let mut low = well_known_sid(WinLowLabelSid)?;
-        let label = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: low.as_mut_ptr().cast(),
-                Attributes: GROUP_INTEGRITY,
-            },
-        };
-        // SAFETY: `low` holds a valid SID the system just made.
-        let sid_len = unsafe { GetLengthSid(low.as_mut_ptr().cast()) };
-        let len = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>())
-            .ok()
-            .and_then(|len| len.checked_add(sid_len))
-            .ok_or_else(|| io::Error::other("size of the integrity label"))?;
-        // SAFETY: `own` is the live token of this process, opened to change its defaults;
-        // `label` is the structure the class names and points at a SID that lives across the
-        // call.
-        let ok = unsafe {
-            SetTokenInformation(
-                own.raw(),
-                TokenIntegrityLevel,
-                (&raw const label).cast(),
-                len,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // `own` closes here: no handle to a token stays open in the helper.
-        restricted_token
-    };
+    let lowered = lower_integrity();
+    // Whatever happened above: the borrowed token goes.
     // SAFETY: the call takes the borrowed token off the calling thread and has no other effect;
     // without one it does nothing.
     if unsafe { RevertToSelf() } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let restricted_token = lowered?;
     // It must be gone: asking for it has to fail with "the thread has no token".
     let mut raw = ptr::null_mut();
     // SAFETY: the pseudo handle of this thread is always valid; `raw` is valid for a write.

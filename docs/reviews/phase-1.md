@@ -568,11 +568,15 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 
 ### Offen
 
-1. **Sandbox des Betriebssystems: unter Linux da, unter Windows und macOS nicht.** Seit 2026-12-25 sperrt sich
+1. **Sandbox des Betriebssystems: unter Linux und Windows da, unter macOS nicht.** Seit 2026-12-25 sperrt sich
    ein Hilfsprozess unter Linux selbst ein, bevor er ein fremdes Byte liest (`no_new_privs`, Landlock ohne Regel,
    seccomp-Filter als Verbotsliste; `docs/PROCESSES.md`), und meldet im Handshake, welche Schicht gilt. Fehlt
-   eine (älterer Kernel, Container), läuft er weiter und sagt es. Unter Windows (eingeschränktes Token) und
-   macOS läuft er weiter mit den Rechten des Benutzers (`takt/takt-ipc-os-sandbox`).
+   eine (älterer Kernel, Container), läuft er weiter und sagt es. Unter Windows läuft er seit 2026-12-25 mit
+   einem eingeschränkten Token, das nichts öffnet, was einen Namen hat, mit niedriger Integrität und unter einem
+   Job, der ihn von Zwischenablage und Desktop fernhält; für den Start leiht sich sein erster Faden ein zweites
+   Token und gibt es ab, bevor er ein fremdes Byte liest. Das Netz sperrt dort keine eigene Schicht: ein Socket
+   scheitert, weil die Socket-Bibliothek unter dem Token nicht startet (gemessen, keine Zusage des Systems).
+   Unter macOS läuft er weiter mit den Rechten des Benutzers (`takt/takt-ipc-os-sandbox`).
 2. **macOS**: kein Speicherlimit, kein Verbot eigener Prozesse; `takt-ipc` und der
    Demuxer ohne FFmpeg sind dort getestet. Der Lauf mit FFmpeg ist seit 2026-12-09 in der CI (Job `ffmpeg`, Teil 3,
    arm64): FFmpeg n9.0.2 und dav1d 1.5.5 aus dem Quelltext an gepinnten Commits (`scripts/build-ffmpeg-macos.sh`),

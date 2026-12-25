@@ -544,6 +544,61 @@ fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
     assert!(!was_made);
 }
 
+// Windows: the token of the helper opens nothing by a name, its integrity level is low, and the
+// thread gave up the token it borrowed for its start (with it, the file would open). A process
+// cannot be started although the job would let it (`child_processes`): the program does not
+// open. The socket library does not start.
+#[cfg(windows)]
+#[test]
+fn a_confined_helper_reaches_no_file_no_socket_and_no_program() {
+    let (report, confinement, was_made) = escapes(true);
+    let held = confinement.expect("the helper was asked");
+    assert!(held.is_whole(), "{held}");
+    assert_eq!(
+        report,
+        [0, 0, 0, 0, 0, 0],
+        "read, create, socket, start, reopen, change the mode under {held}"
+    );
+    assert!(!was_made);
+}
+
+// What a confined helper was handed, it still reads: the token decides what opens, not what is
+// open.
+#[test]
+fn a_confined_helper_still_reads_the_file_it_was_handed() {
+    let path = std::env::temp_dir().join(format!("takt-ipc-held-{}.bin", std::process::id()));
+    std::fs::write(&path, b"0123456789abcdefTAIL").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let limits = Limits {
+        sandbox: true,
+        ..quick()
+    };
+    let (mut helper, _reader) = probe("file")
+        .file(file)
+        .limits(limits)
+        .spawn_reading()
+        .unwrap();
+    let reply = helper.recv(Duration::from_secs(20)).unwrap();
+    assert_eq!(reply.payload, b"0123456789abcdef");
+    assert_eq!(helper.shutdown(), Some(0));
+    std::fs::remove_file(&path).unwrap();
+}
+
+// A helper that cannot be confined is not started without: the error names the confinement.
+// Here the program does not exist, which is found after the tokens were made.
+#[test]
+fn a_confined_start_that_fails_is_an_error_and_starts_nothing() {
+    let limits = Limits {
+        sandbox: true,
+        ..quick()
+    };
+    let missing = std::env::temp_dir().join("takt-ipc-no-such-helper");
+    let result = HelperCommand::new(missing, APP)
+        .limits(limits)
+        .spawn_reading();
+    assert!(result.is_err());
+}
+
 // Where this crate has no way yet, a helper that is asked says that nothing holds: the request
 // is never answered by silence.
 #[cfg(not(any(target_os = "linux", windows)))]

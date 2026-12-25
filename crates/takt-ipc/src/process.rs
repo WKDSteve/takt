@@ -58,9 +58,11 @@ pub struct Limits {
     pub child_processes: bool,
     /// Whether the helper confines itself with the means of the operating system before it reads
     /// anything foreign, and says what holds ([`Helper::confinement`]). Under Linux:
-    /// `no_new_privs`, Landlock and a seccomp filter, each as far as the kernel has it. Elsewhere
-    /// nothing holds yet, and the helper says so. A helper program that does not know the request
-    /// fails the start.
+    /// `no_new_privs`, Landlock and a seccomp filter, each as far as the kernel has it. Under
+    /// Windows: a restricted token that opens nothing by a name, low integrity and a job that
+    /// keeps the helper from the desktop; when the token cannot be made, nothing is started.
+    /// Elsewhere nothing holds yet, and the helper says so. A helper program that does not know
+    /// the request fails the start.
     pub sandbox: bool,
     /// How long the heartbeat may stand still.
     pub heartbeat: Duration,
