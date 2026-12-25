@@ -99,7 +99,7 @@ fn limit_address_space(memory: Option<u64>) -> io::Result<()> {
     Ok(())
 }
 
-/// No limit elsewhere: macOS does not enforce `RLIMIT_AS`.
+/// No limit elsewhere: macOS refuses to set `RLIMIT_AS` (`EINVAL`, measured on macOS 26.7).
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::unnecessary_wraps)]
 fn limit_address_space(_memory: Option<u64>) -> io::Result<()> {

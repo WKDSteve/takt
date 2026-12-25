@@ -314,7 +314,7 @@ fn a_file_reaches_the_helper_as_a_handle() {
     std::fs::remove_file(&path).unwrap();
 }
 
-// The memory limit is a job object under Windows and RLIMIT_AS under Linux; macOS enforces neither.
+// The memory limit is a job object under Windows and RLIMIT_AS under Linux; macOS has no such limit.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn the_memory_limit_refuses_a_large_allocation() {
@@ -337,7 +337,7 @@ fn the_memory_limit_refuses_a_large_allocation() {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 #[test]
-#[ignore = "SKIP: no memory limit for helpers on this system (macOS does not enforce RLIMIT_AS)"]
+#[ignore = "SKIP: no memory limit for helpers on this system (macOS refuses to set RLIMIT_AS)"]
 fn the_memory_limit_refuses_a_large_allocation() {}
 
 // Only the job object of Windows takes the right to start processes away.

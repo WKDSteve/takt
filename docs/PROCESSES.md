@@ -48,7 +48,7 @@ to a process that lives as long as its work):
 | Rule | How |
 |---|---|
 | A watchdog | The helper raises a counter in the shared memory while it works and while it waits. A thread of the parent ends a helper whose counter stands still for 5 s; waiting for an answer has its own deadline, and missing it ends the helper too. |
-| Byte limits | A frame on the control pipe above its limit, a record in the ring above its limit, more than 1 MiB on stderr or more than 1024 frames nobody fetched end the helper. Its memory is bounded under Windows (job object) and Linux (`RLIMIT_AS`); macOS enforces neither. |
+| Byte limits | A frame on the control pipe above its limit, a record in the ring above its limit, more than 1 MiB on stderr or more than 1024 frames nobody fetched end the helper. Its memory is bounded under Windows (job object) and Linux (`RLIMIT_AS`); macOS has no such limit. |
 | An end on every path | Dropping the handle ends and reaps the process. A helper whose parent dies sees its stdin close and exits at once (a thread does nothing but watch for it, so this holds for a helper that hangs too); under Windows a job object ends it as well. Under Windows a helper cannot start processes of its own. |
 | No name to open | Data travels through anonymous shared memory with a wait-free ring, control through the helper's stdin and stdout with a versioned protocol; files reach a helper as inherited handles. Nothing has a name in any namespace. Under Unix a helper inherits these and nothing else: the child marks every descriptor from 3 on close-on-exec before it becomes the helper and unmarks the named ones (a C library in the parent does not always open with the flag). Under Windows the helper is started with the list of its handles (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): its pipes, the ring and the named files, and no other handle, however inheritable another part of the program left it. The standard library has no such start on stable Rust, so `takt-ipc` calls `CreateProcessW` itself there. A handle on the list is inheritable for the moment of the start, and a process the program starts another way in that moment (without a list) would get it; helpers are started one at a time. |
 | No trust | The parent checks every length, counter, offset and timestamp a helper sends, as it would bytes from a file, and ends a helper that sends something impossible. |
@@ -108,7 +108,7 @@ how to ask for, so a missing layer is never missing silently.
 |---|---|---|
 | Linux | `no_new_privs`; Landlock without a rule (no path opens, is created, removed or executed; from ABI 4 no TCP socket, from ABI 6 no signal and no abstract Unix socket leaves the process); a seccomp filter that answers `EPERM` to opening by path, sockets, `execve`, `fork`, `ptrace`, `process_vm_*`, `io_uring`, `memfd_create`, signals to other processes and the calls that change the file system (`clone3` gets `ENOSYS`, `clone` only starts threads; a call in another architecture's numbering ends the process) | A kernel or container without Landlock or without seccomp leaves that layer out and the helper runs on, reporting it. The filter is a list of what is refused, not of what is allowed: FFmpeg, its threads and the C library use more calls than can be named with confidence. Architectures other than x86-64 and arm64 get no filter. |
 | Windows | A restricted token: every privilege but the one to pass through directories is gone, the user and every group count for refusals only, and the one restricting identity is the null SID, to which nothing is granted. Nothing that is opened by a name opens: no file, no key of the registry, no named object, no program. Low integrity. A job that keeps the helper from the clipboard, the windows of other processes, the global atoms, the settings of the system and other desktops. The helper reports `restricted_token`, `low_integrity` and `job_ui`. For its start its first thread borrows a second token that opens what the player opens (the libraries of the program load with it); the helper gives it up where it confines itself, the parent keeps no handle to it, and a helper that cannot give it up does not go on. Under every helper, asked or not: created suspended, put under its job (memory limit, no process of its own, ended with the parent) and only then let run, with the list of the handles it inherits. | The network is not closed by a layer of its own (no AppContainer, no rule of a firewall): a socket fails because the socket library cannot start under this token (`WSAStartup` fails with 10107, measured), which is an effect of the token and not a promise of the system. What is open stays open: the handles on the list, and anything a library opened before the helper confined itself. An object whose owner gave it no access list at all opens for every token, this one too. The helper has no console. Without the tokens (`CreateRestrictedToken` fails) no helper is started. |
-| macOS | Only what holds under every Unix: the helper inherits its pipes, its ring and the files named for it, nothing else that was open. It reports an empty set. | No sandbox profile, no memory limit, no ban on processes of its own; the reasons are below. |
+| macOS | The sandbox profile for pure computation, which the helper applies to itself (`sandbox_init`): no path opens, is created, changed or executed, no socket is made, no program is started. The helper reports `sandbox_profile`. Descriptors that are open stay usable. | No memory limit: the system refuses to set one (below). Apple marks `sandbox_init` as deprecated and still ships it; on a system where the call fails the helper runs on and reports an empty set. |
 
 Measured on WSL2 (kernel 6.18, x86-64): all three layers hold, and a probe that tries to read a file of
 the user, create one, make a socket, start a program and reopen the file it holds through
@@ -130,15 +130,15 @@ the three helpers have none: with FFmpeg 9.0 they load and play (`the_helpers_of
 A new library in a helper that fails this way needs its work done on the first thread, or loaded before the
 thread starts.
 
-macOS is open, and on purpose not built blind. There is no Mac among the machines of this project, only
-the hosted CI, so a profile would ship without anybody having seen it refuse anything by hand. What the
-system offers: `sandbox_init` with the profile for pure computation (no file, no network), which a helper
-could apply to itself where it confines itself under Linux and Windows; Apple marks the call as deprecated
-but still ships and uses it. The App Sandbox proper needs signed programs with entitlements and belongs to
-the packaging, not to `takt-ipc`. A memory limit has no working call: the system accepts `RLIMIT_AS` and
-`RLIMIT_DATA` and enforces neither. A ban on processes of its own has none either (`RLIMIT_NPROC` counts
-the processes of the user, not of the helper); the profile above would refuse `fork` and `exec` instead.
-The work is `takt/macos-hilfsprozesse-einsperren-sandbox-init-profil-fuer` in the task vault.
+Measured on the hosted Mac (macOS 26.7.3, arm64; there is no Mac among the machines of this project): the
+same probe fails to read the file, to create one, to make a socket, to start a program, to reopen the file it
+holds through `/dev/fd` and to change the mode of the file, while a helper that was not asked does the first
+four and the last, and a confined one still reads the file it was handed. The App Sandbox proper needs signed
+programs with entitlements, binds a program from its start and belongs to the packaging, not to `takt-ipc`.
+
+A memory limit has no working call there: `setrlimit` refuses `RLIMIT_AS` and `RLIMIT_DATA` of 1 GiB with
+`EINVAL`, and a process that asked for either takes 3 GiB afterwards. Processes of its own need no ban of
+their own: the profile refuses them (`RLIMIT_NPROC` would count the processes of the user, not of the helper).
 
 The tests of this layer run on private machines and in the hosted CI, not on a managed machine with
 endpoint protection: a process created suspended with a restricted token, whose thread is given another

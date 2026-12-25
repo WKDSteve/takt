@@ -191,8 +191,9 @@ Jeder KI-Dienst startet mit der Sandbox von `takt-ipc` ([PROCESSES.md](PROCESSES
 und ohne eigene Kindprozesse. Unter Windows hält ein eingeschränktes Token (nichts lässt sich über einen Namen
 öffnen: keine Datei, kein Registry-Schlüssel, kein Socket), niedrige Integrität und ein Job; unter Linux
 `no_new_privs`, Landlock und ein seccomp-Filter, soweit der Kernel sie hat. Der Dienst meldet nach dem Handshake,
-welche Schichten wirklich halten (`CONFINED`), und takt zeigt genau das. Unter macOS hält noch nichts, und der
-Zustand sagt `not confined`.
+welche Schichten wirklich halten (`CONFINED`), und takt zeigt genau das. Unter macOS hält das
+Sandbox-Profil für reines Rechnen (keine Datei über einen Pfad, kein Socket, kein Programm); ein Speicherlimit gibt es
+dort nicht.
 
 Der Dienst ohne Modell braucht nichts außerhalb der Sandbox: er bekommt keine Datei, kein Bild, keinen Ton und kein
 Netz. Ein Dienst mit Bedarf (Grafikprozessor, Modell auf der Platte, Netz) passt nicht in diese Sandbox. Wie er
