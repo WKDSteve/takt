@@ -11,6 +11,10 @@ table row per run:
     python scripts/ab-measure.py --mpv-sw             # MpvBackend (libmpv, software renderer), headless (needs libmpv)
     python scripts/ab-measure.py --mpv-sw --mpv-early 0   # the same without the lead of the backend
     python scripts/ab-measure.py --mpv                # mpv itself, display-resample and audio: needs a real screen
+    python scripts/ab-measure.py --file a.mkv --fps 60 --seconds 60 --runs 5 --raw runs.jsonl
+                                                      # a file through the own pipeline and through MpvBackend
+    python scripts/ab-measure.py --clips DIR --seconds 300 --runs 3 --raw runs.jsonl
+                                                      # the table of docs/reviews/phase-1.md in one command
 
 Paths:
 
@@ -28,18 +32,39 @@ Paths:
          and measures against the real refresh of the screen it is on; `--ao=null` keeps it silent. mpv has no
          histogram of presentation errors: its row holds the vsync jitter and its own counters instead.
 
+File mode (`--file FILE ...`, the table of docs/reviews/phase-1.md): each file runs `--runs` times through every
+path of `--paths` (default `own mpv-sw`), headless, without a window and without sound, and one row per file and path
+holds the median of the runs with the smallest and the largest value behind it.
+
+  own    `takt-player --headless --own FILE`: the own pipeline (demux and decode helpers, the session of the window,
+         the simulated sound path). Needs a player built with FFMPEG_DIR and the FFmpeg libraries in PATH.
+  mpv-sw `takt-player --headless --mpv FILE`, as above, on the file.
+
+  The row also names the processor time of the whole process tree (the player and its helper processes, sampled four
+  times a second) as a share of all logical processors, what else ran on the machine in that time, and the side load
+  asked for with `--load N` (N busy processes of this script). A number measured on a busy machine says so in its
+  row; it is no number for a gate. `--raw FILE` appends one JSON line per run, with everything the row is made of.
+  The processor time is read on Windows only; elsewhere the cells say "nicht gemessen".
+
+  `--clips DIR` is the file mode over the three clips of `scripts/ab-clips.py` (1080p60 H.264, 4K60 HEVC 10 bit,
+  4K60 AV1), made in `DIR/<seconds>s` with the ffmpeg of `--ffmpeg` when they are not there yet, `--seconds` long.
+
 The rows go to stdout, the raw `takt-ab` lines to stderr. Exit 1 when a run fails or prints no result line.
 """
 
 import argparse
+import ctypes
 import datetime
+import json
 import os
 import pathlib
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RATES = ["24000/1001", "25", "50", "60"]
@@ -148,6 +173,256 @@ def run(command, env=None):
     return result, None
 
 
+FILE_HEADER = (
+    "| Datum | Hardware | Datei | Pfad | Läufe | Mittel | p99 | wiederholt/min | erwartet/min | verworfen/min "
+    "| CPU Prozessbaum | übrige Last | Nebenlast |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+)
+
+
+class ProcessEntry(ctypes.Structure):
+    """PROCESSENTRY32W of the Windows tool help API."""
+
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("usage", ctypes.c_uint32),
+        ("pid", ctypes.c_uint32),
+        ("heap", ctypes.c_void_p),
+        ("module", ctypes.c_uint32),
+        ("threads", ctypes.c_uint32),
+        ("parent", ctypes.c_uint32),
+        ("priority", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("name", ctypes.c_wchar * 260),
+    ]
+
+
+def file_time(value):
+    """A FILETIME (two 32 bit halves) as a count of 100 ns."""
+    return (value[1] << 32) | value[0]
+
+
+class ProcessTree:
+    """The processor time of a process and of everything it started, on Windows.
+
+    A handle is kept for every process once seen, so its time stays readable after it has ended and its id is not
+    given to another process in between. `sample` has to be called while the processes live: a child that starts and
+    ends between two calls is missed.
+    """
+
+    def __init__(self, pid):
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.OpenProcess.restype = ctypes.c_void_p
+        self.kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        self.kernel.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        self.kernel.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        self.kernel.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ProcessEntry)]
+        self.kernel.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ProcessEntry)]
+        self.kernel.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+        self.kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        self.root = pid
+        self.handles = {}
+        self.born = {}
+        self.times = {}
+        self.names = {}
+
+    def descendants(self):
+        """Takes the root and every process below it that lives now into the tree."""
+        snapshot = self.kernel.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+            return
+        children, names = {}, {}
+        entry = ProcessEntry()
+        entry.size = ctypes.sizeof(ProcessEntry)
+        more = self.kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            children.setdefault(entry.parent, []).append(entry.pid)
+            names[entry.pid] = entry.name
+            more = self.kernel.Process32NextW(snapshot, ctypes.byref(entry))
+        self.kernel.CloseHandle(snapshot)
+        if self.root not in names:
+            return
+        todo = [(self.root, None)]
+        while todo:
+            pid, parent = todo.pop()
+            if not self.adopt(pid, names.get(pid, "?"), parent):
+                continue
+            todo.extend((child, pid) for child in children.get(pid, []))
+
+    def adopt(self, pid, name, parent):
+        """Takes a process into the tree; False when it is none of ours.
+
+        A process names its parent by an id, and the id of a parent that has ended is given out again: a process that
+        is older than the one that now holds the id of its parent was started by somebody else.
+        """
+        if pid in self.handles:
+            return True
+        handle = self.kernel.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        parts = [(ctypes.c_uint32 * 2)() for _ in range(4)]
+        ok = self.kernel.GetProcessTimes(handle, *parts)
+        born = file_time(parts[0])
+        if not ok or (parent is not None and born < self.born[parent]):
+            self.kernel.CloseHandle(handle)
+            return False
+        self.handles[pid], self.born[pid], self.names[pid] = handle, born, name
+        return True
+
+    def sample(self):
+        self.descendants()
+        for pid, handle in self.handles.items():
+            parts = [(ctypes.c_uint32 * 2)() for _ in range(4)]
+            if self.kernel.GetProcessTimes(handle, *parts):
+                self.times[pid] = file_time(parts[2]) + file_time(parts[3])
+
+    def seconds(self):
+        """Processor seconds of the tree so far, and the same per program name."""
+        per_name = {}
+        for pid, ticks in self.times.items():
+            per_name[self.names[pid]] = per_name.get(self.names[pid], 0) + ticks / 1e7
+        return sum(per_name.values()), per_name
+
+    def close(self):
+        for handle in self.handles.values():
+            self.kernel.CloseHandle(handle)
+        self.handles = {}
+
+
+def system_times():
+    """(busy, total) processor time of the whole machine in 100 ns, None where it is not read."""
+    if os.name != "nt":
+        return None
+    parts = [(ctypes.c_uint32 * 2)() for _ in range(3)]
+    if not ctypes.windll.kernel32.GetSystemTimes(*parts):
+        return None
+    idle, kernel, user = (file_time(part) for part in parts)
+    # The kernel time of the system holds its idle time.
+    return kernel + user - idle, kernel + user
+
+
+def run_file(command, env):
+    """One run on a file: (result with the load figures, None) or (None, why)."""
+    print("+ " + " ".join(str(part) for part in command), file=sys.stderr)
+    before = system_times()
+    started = time.monotonic()
+    child = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env
+    )
+    tree = ProcessTree(child.pid) if os.name == "nt" else None
+    while child.poll() is None:
+        if tree:
+            tree.sample()
+        time.sleep(0.25)
+    out, err = child.communicate()
+    wall = time.monotonic() - started
+    after = system_times()
+    result = result_line(out)
+    if child.returncode != 0 or result is None:
+        if tree:
+            tree.close()
+        return None, f"exit {child.returncode}, no takt-ab line: {out[-400:]}{err[-400:]}"
+    print("takt-ab " + " ".join(f"{key}={value}" for key, value in result.items()), file=sys.stderr)
+    cores = os.cpu_count() or 1
+    if tree and before and after and after[1] > before[1]:
+        tree.sample()
+        seconds, per_name = tree.seconds()
+        tree.close()
+        # Shares of all logical processors over the life of the player, start and report included.
+        result["tree_cpu_percent"] = round(seconds * 100 / (wall * cores), 2)
+        result["tree_cpu_seconds"] = {name: round(value, 2) for name, value in sorted(per_name.items())}
+        busy = (after[0] - before[0]) * 100 / (after[1] - before[1])
+        result["system_busy_percent"] = round(busy, 2)
+        result["other_load_percent"] = round(max(busy - result["tree_cpu_percent"], 0), 2)
+    result["wall_seconds"] = round(wall, 2)
+    result["cores"] = cores
+    return result, None
+
+
+def spread(values, digits=1, unit=""):
+    """The median of the runs, with the smallest and the largest behind it when they differ."""
+    if not values:
+        return "–"
+    def text(value):
+        return comma(f"{value:.{digits}f}")
+    middle, low, high = statistics.median(values), min(values), max(values)
+    if len(values) == 1 or text(low) == text(high):
+        return f"{text(middle)}{unit}"
+    return f"{text(middle)}{unit} ({text(low)} bis {text(high)})"
+
+
+def file_row(runs, date, hardware, name, path, load):
+    """One table row for the runs of one file through one path."""
+    def numbers(key, scale=1.0):
+        return [float(run[key]) * scale for run in runs if run.get(key, "-") != "-"]
+    def rate(key):
+        return [float(run[key]) * 60000 / float(run["elapsed_ms"]) for run in runs if run.get(key, "-") != "-"]
+    first = runs[0]
+    fps, hz = fraction(first["fps"]), fraction(first["hz"])
+    expected = max(hz - fps, 0) * 60
+    loop = "Schleife mit Echtzeitpriorität" if first.get("priority") == "rt" else "Schleife normal"
+    if path == "own":
+        label = f"eigene Pipeline, kopflos (Uhr simuliert, {loop})"
+    else:
+        label = f"MpvBackend, kopflos (Vorlauf {millis(first.get('offset_us', '0'))}, {loop})"
+    measured = "tree_cpu_percent" in first
+    cpu = spread(numbers("tree_cpu_percent"), 1, " %") if measured else "nicht gemessen"
+    other = spread(numbers("other_load_percent"), 1, " %") if measured else "nicht gemessen"
+    side = "keine" if load == 0 else f"{load} Prozesse"
+    return (
+        f"| {date} | {hardware} | {name}, {comma(f'{fps:.3f}')} fps, {first['seconds']} s | {label} "
+        f"| {len(runs)} | {spread(numbers('mean_us', 0.001), 2, ' ms')} | {spread(numbers('p99_us', 0.001), 2, ' ms')} "
+        f"| {spread(rate('repeated'))} | {comma(f'{expected:.1f}')} | {spread(rate('dropped'))} "
+        f"| {cpu} | {other} | {side} |"
+    )
+
+
+def measure_files(args, date):
+    """The file mode: every file through every path, `--runs` times; True when a run failed."""
+    if len(args.fps) not in (1, len(args.file)):
+        raise SystemExit("--file: --fps takes one rate for all files or one per file")
+    rates = args.fps * len(args.file) if len(args.fps) == 1 else args.fps
+    busy = [
+        subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(args.load)
+    ]
+    failed = False
+    try:
+        if args.load:
+            time.sleep(1)
+        if not args.no_header:
+            print(FILE_HEADER, flush=True)
+        for file, fps in zip(args.file, rates):
+            for path in args.paths:
+                option = "--own" if path == "own" else "--mpv"
+                command = [args.player, "--headless", option, file, "--fps", fps, "--hz", args.hz[0]]
+                command += ["--seconds", str(args.seconds)]
+                if path == "mpv-sw" and args.mpv_early is not None:
+                    command += ["--mpv-early", str(args.mpv_early)]
+                runs = []
+                for number in range(args.runs):
+                    result, why = run_file(command, dict(os.environ))
+                    if result is None:
+                        print(f"ab-measure: {path} {file} run {number + 1}: {why}", file=sys.stderr)
+                        failed = True
+                        continue
+                    runs.append(result)
+                    if args.raw:
+                        record = {"date": date, "hardware": args.hardware, "file": file, "path": path}
+                        record.update({"run": number + 1, "side_load": args.load, "result": result})
+                        # Empty: what the player does by itself.
+                        record["pump_priority"] = os.environ.get("TAKT_PUMP_PRIORITY", "")
+                        with open(args.raw, "a", encoding="utf-8") as raw:
+                            raw.write(json.dumps(record, ensure_ascii=False) + "\n")
+                if runs:
+                    name = pathlib.Path(file).name
+                    print(file_row(runs, date, args.hardware, name, path, args.load), flush=True)
+    finally:
+        # Only the processes this script started, by their handles.
+        for process in busy:
+            process.kill()
+    return failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seconds", type=int, default=300, help="length of each run (default 300)")
@@ -165,6 +440,15 @@ def main():
     )
     parser.add_argument("--mpv-path", default="mpv", help="mpv binary (default: from PATH)")
     parser.add_argument("--no-header", action="store_true", help="rows only")
+    parser.add_argument("--file", nargs="+", help="file mode: measure these files instead of the test pattern")
+    parser.add_argument(
+        "--paths", nargs="+", default=["own", "mpv-sw"], choices=["own", "mpv-sw"], help="file mode: the paths to run"
+    )
+    parser.add_argument("--clips", type=pathlib.Path, help="file mode over the clips of ab-clips.py in this folder")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="--clips: ffmpeg binary that makes them (default: from PATH)")
+    parser.add_argument("--runs", type=int, default=3, help="file mode: runs per file and path (default 3)")
+    parser.add_argument("--load", type=int, default=0, help="file mode: busy processes next to every run (default 0)")
+    parser.add_argument("--raw", help="file mode: append one JSON line per run to this file")
     args = parser.parse_args()
     if not all(re.fullmatch(r"\d+(/\d+)?", rate) for rate in args.fps + args.hz):
         parser.error("--fps and --hz take rates as N or N/D")
@@ -173,6 +457,22 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     date = datetime.date.today().isoformat()
     failed = False
+    if args.clips:
+        if args.file:
+            parser.error("--clips and --file: one of them names the files")
+        folder = args.clips / f"{args.seconds}s"
+        maker = [sys.executable, str(ROOT / "scripts" / "ab-clips.py"), str(folder)]
+        made = subprocess.run(maker + ["--seconds", str(args.seconds), "--ffmpeg", args.ffmpeg], stdout=sys.stderr)
+        if made.returncode != 0:
+            return 1
+        args.file = [str(folder / name) for name in ("1080p60-h264.mkv", "2160p60-hevc10.mkv", "2160p60-av1.mkv")]
+        args.fps = ["60"]
+    if args.file:
+        if args.fps == RATES:
+            parser.error("--file needs --fps, the rate of the files")
+        if args.runs < 1 or args.load < 0:
+            parser.error("--runs is at least 1, --load at least 0")
+        return 1 if measure_files(args, date) else 0
     if not args.no_header:
         print(HEADER, flush=True)
     if args.mpv:
