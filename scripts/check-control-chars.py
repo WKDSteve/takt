@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Taken from tasks-desktop (tools/check-control-chars.py), same author.
 """Fail when a tracked text file holds a control character.
 
 A tab and a backspace in the path of a README (an install folder) went by
 unseen; a bidirectional override in source hides what the code does (the
 "Trojan Source" trick). This reads every file `git ls-files` lists, skips
-binary files (a NUL byte), and rejects invalid UTF-8 (a stray Latin-1 byte
-makes editors refuse the file) and:
+binary files (a NUL byte in a file that is not named like text), and rejects
+invalid UTF-8 (a stray Latin-1 byte makes editors refuse the file) and:
 
   * C0 controls except line feed and carriage return, and DEL; a TAB too, except in the files
     whose format needs it (Makefile, *.mk, *.tsv, .gitmodules);
@@ -18,7 +16,7 @@ makes editors refuse the file) and:
     and the byte order mark (U+FEFF; one at the very start of a file is a
     BOM and passes).
 
-    python scripts/check-control-chars.py [--allow PATH ...]
+    python tools/check-control-chars.py [--allow PATH ...]
 
 A file that holds such a character on purpose (a test corpus of hostile
 text) is named in ALLOWED below, with the reason; write the character as an
@@ -58,10 +56,16 @@ BAD = re.compile(
 # Files that carry such characters on purpose.
 ALLOWED: dict[str, str] = {}
 
-# A TAB belongs to the format of these files (rule NREL-14); everywhere else it is refused, since
-# a tab in a text is nearly always a lost backslash-t (rule APP-02).
+# A TAB belongs to the format of these files; everywhere else it is refused, since
+# a tab in a text is nearly always a lost backslash-t.
 TAB_FILE_NAMES = ("Makefile", "GNUmakefile", ".gitmodules")
 TAB_FILE_SUFFIXES = (".mk", ".tsv")
+
+# Files with these suffixes are text even when they hold a NUL byte, which is then a finding.
+TEXT_SUFFIXES = (
+    ".c", ".cpp", ".css", ".h", ".hpp", ".html", ".js", ".json", ".lock", ".lua", ".md", ".mjs",
+    ".ps1", ".py", ".rs", ".sh", ".svelte", ".toml", ".ts", ".txt", ".yaml", ".yml",
+)
 
 
 def tracked_files():
@@ -82,7 +86,9 @@ def name_problems(path):
 
 def problems(path, data):
     """The (line, code point) pairs of the bad characters of one file's bytes."""
-    if b"\0" in data:
+    # A NUL byte marks a binary file, except in a file whose name says it is text: there it must not
+    # blind this check to the rest of the file (a NUL planted in a source file hides what follows).
+    if b"\0" in data and not path.endswith(TEXT_SUFFIXES):
         return []
     try:
         text = data.decode("utf-8")

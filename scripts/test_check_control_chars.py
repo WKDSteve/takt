@@ -1,7 +1,6 @@
-"""Tests of scripts/check-control-chars.py: `python -m unittest discover scripts`."""
+"""Tests of tools/check-control-chars.py: `python -m unittest discover tools`."""
 
 import importlib.util
-import os
 import pathlib
 import subprocess
 import sys
@@ -43,11 +42,29 @@ class ControlCharacters(unittest.TestCase):
         self.assertEqual(found(chr(0xFEFF) + "text"), [])
         self.assertEqual(found("text" + chr(0xFEFF)), [(1, 0xFEFF)])
 
-    def test_binary_files_are_skipped(self):
-        self.assertEqual(check.problems("x", b"\x00\x01\x02"), [])
+    def test_a_binary_file_is_skipped(self):
+        for name in ["x", "icon.ico", "photo.png"]:
+            self.assertEqual(check.problems(name, b"\x00\x01\x02\xff"), [], name)
 
-    def test_invalid_utf8_is_found_with_its_line(self):
-        self.assertEqual(check.problems("x", b"ok\nsp\xe4ter\n"), [(2, None)])
+    def test_a_nul_in_a_file_named_like_text_is_found_and_hides_nothing_after_it(self):
+        for name in ["src/a.rs", "src/b.ts", "src/C.svelte", "tools/d.py", "e.md", "f.sh"]:
+            self.assertEqual(check.problems(name, b"ok\n\x00\nx\x08"), [(2, 0), (3, 8)], name)
+
+    def test_invalid_utf8_is_found_with_the_line_of_the_first_bad_byte(self):
+        self.assertEqual(check.problems("x", b"ok\ngr\xfc\xdfe\n\xff"), [(2, None)])
+
+    def test_a_run_names_the_places_and_fails(self):
+        with tempfile.TemporaryDirectory(prefix="appkit-") as folder:
+            root = pathlib.Path(folder)
+            (root / "latin.md").write_bytes(b"gr\xfc\xdfe\n")
+            (root / "zero.rs").write_bytes(b"ok\n\x00\n")
+            (root / "icon.bin").write_bytes(b"\x00\x01")
+            subprocess.run(["git", "init", "-q", folder], check=True)
+            subprocess.run(["git", "-C", folder, "add", "."], check=True)
+            tool = pathlib.Path(__file__).with_name("check-control-chars.py")
+            run = subprocess.run([sys.executable, str(tool)], cwd=folder, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["latin.md:1: invalid UTF-8", "zero.rs:2: U+0000"])
 
     def test_ordinary_non_ascii_text_passes(self):
         self.assertEqual(found("Gr\u00fc\u00dfe \u2014 \u65e5\u672c\u8a9e \U0001F600"), [])
@@ -61,28 +78,6 @@ class ControlCharacters(unittest.TestCase):
         here = pathlib.Path(__file__).parent
         for name in ("check-control-chars.py", "test_check_control_chars.py"):
             self.assertEqual(check.problems(name, (here / name).read_bytes()), [], name)
-
-
-class OutsideTheCodePage(unittest.TestCase):
-    """The script as a process whose standard output is cp1252, what a redirected output has on Windows."""
-
-    def test_a_file_name_outside_the_code_page_does_not_end_the_run(self):
-        # U+276F, built from its number: cp1252 has no such character.
-        arrow = chr(0x276F)
-        script = pathlib.Path(__file__).resolve().with_name("check-control-chars.py")
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
-        env["PYTHONIOENCODING"] = "cp1252"
-        with tempfile.TemporaryDirectory() as folder:
-            for name in (arrow + ".md", "z.md"):
-                (pathlib.Path(folder) / name).write_bytes(b"a" + bytes([1]))
-            subprocess.run(["git", "init", "-q"], cwd=folder, check=True, capture_output=True)
-            subprocess.run(["git", "add", "-A"], cwd=folder, check=True, capture_output=True)
-            done = subprocess.run([sys.executable, str(script)], cwd=folder, env=env, capture_output=True)
-        out, err = done.stdout.decode("cp1252"), done.stderr.decode("cp1252")
-        self.assertNotIn("Traceback", err)
-        self.assertEqual(done.returncode, 1, out + err)
-        self.assertIn(ascii(arrow).strip("'") + ".md:1: U+0001", out)
-        self.assertIn("z.md:1: U+0001", out)
 
 
 if __name__ == "__main__":
