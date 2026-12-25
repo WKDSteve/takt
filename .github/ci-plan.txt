@@ -19,5 +19,7 @@ licenses = @common,crates,apps
 # takt-core, takt-clock, takt-audio, takt-ipc, takt-ai (parts 1 to 5) alone and free of copyleft.
 zone1 x5 = @common,crates,deny-zone1.toml
 msrv = @common,crates,apps
+# The fuzz targets, only compiled: their own workspace, the crates with a harness and what those are built from.
+fuzz = @common,fuzz,@ffmpeg,crates/takt-ai
 # No paths: text runs for every new tree (it is the cheap one, and it reads the whole tree).
 text =
