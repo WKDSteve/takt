@@ -176,6 +176,9 @@ jobs:
       - name: Nebenlast des Messskripts endet mit ihm
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_ab_measure.py"
+      - name: Test des Lastlaufs (load.yml)
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p "test_load_test.py"
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py
