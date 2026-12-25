@@ -173,6 +173,9 @@ jobs:
       - name: Installationsseiten ohne Bypass und Unblock-File (NREL-19)
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_install_pages.py"
+      - name: Test des Lastlaufs (load.yml)
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p "test_load_test.py"
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py

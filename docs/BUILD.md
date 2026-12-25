@@ -17,6 +17,7 @@ Takt baut ohne Medien-Bibliothek: Ohne libmpv und FFmpeg läuft `takt-player` ü
     - [Das Fenster](#das-fenster)
     - [Priorität des Audio-Threads](#priorität-des-audio-threads)
   - [macOS](#macos)
+  - [Unter Last](#unter-last)
   - [Warum nicht vcpkg](#warum-nicht-vcpkg)
 
 ---
@@ -233,6 +234,18 @@ python3 scripts/check-layout-offsets.py   # die von Hand geschriebenen Offsets g
 ```
 
 Das Ergebnis ist ein LGPL-Build (`--enable-version3`, ohne `--enable-gpl`, geteilt gelinkt, die Bibliotheken tragen den Installationspfad als Namen, `DYLD_LIBRARY_PATH` ist nicht nötig). Die Offsets des Layout-Probes (`crates/takt-demux/layout/README.md`) sind damit auch für `aarch64-apple-darwin` gegen die Header geprüft.
+
+---
+
+## Unter Last
+
+Einige Tests haben Fristen (Herzschlag und Handshake der Hilfsprozesse, die Zeit eines Bildes von libmpv). Auf einer ruhigen Maschine sind sie grün, auch wenn eine Frist zu knapp ist. `scripts/load-test.py` belegt alle Kerne und wiederholt einen Testbefehl:
+
+```sh
+python scripts/load-test.py --repeat 20 -- cargo test -p takt-ipc --test helper
+```
+
+Es zählt die roten Läufe je Test und druckt die Ausgabe des ersten. Der Rechner ist so lange kaum zu benutzen. Der Workflow `load` macht das jede Woche für `takt-ipc` (Linux und Windows) und für das mpv-Backend (Linux), von Hand mit `gh workflow run load.yml`. Wer einen Test mit einer Frist schreibt, lässt ihn einmal so laufen.
 
 ---
 
