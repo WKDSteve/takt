@@ -161,7 +161,8 @@ fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
 /// environment says `TAKT_PUMP_PRIORITY=normal` (for a measurement of the difference).
 ///
 /// The thread hands the pictures to the render thread, which has that priority: next to
-/// twelve busy processes a 1080p60 film lost 120 pictures a minute with it and 588 without
+/// twelve busy processes a 4K60 AV1 film had 244 passes a minute without a new picture with
+/// it and 462 without; a film the decoder is too slow for gains nothing
 /// (`docs/reviews/phase-1.md`, „Timing und CPU-Last der eigenen Pipeline“).
 fn pump_is_raised(asked: Option<&str>) -> bool {
     !asked.is_some_and(|value| value.eq_ignore_ascii_case("normal"))

@@ -412,40 +412,39 @@ python scripts/ab-measure.py --clips <Ordner> --seconds 300 --runs 3 --raw laeuf
 ```
 
 **Diese Zahlen entstanden auf einer voll belegten Maschine und sagen nichts über Gate 1.** STEVESPC (i5-12400F, 6
-Kerne, 12 Threads, Windows 11, FFmpeg 9.0 von BtbN, libmpv 0.42) war während aller Läufe zu 80 bis 98 % mit anderer
+Kerne, 12 Threads, Windows 11, FFmpeg 9.0 von BtbN, libmpv 0.42) war während aller Läufe zu 79 bis 98 % mit anderer
 Arbeit belegt (Spalte „übrige Last“: die Prozessorzeit der ganzen Maschine ohne den gemessenen Prozessbaum). Das Gate
 verlangt eine ruhige Maschine und fünf Minuten je Lauf; hier waren es drei Läufe von 30 s. Die Zeilen zeigen, dass der
 Messweg steht, und wie sich beide Pfade unter Last verhalten.
 
 Clips aus `scripts/ab-clips.py` (Testbild `testsrc2` und ein Sinuston, je 30 s, 60 Bilder/s, `-g 120`):
 1080p H.264 mit libopenh264 (8 Mbit/s), 4K HEVC 10 bit mit hevc_nvenc (20 Mbit/s), 4K AV1 mit SVT-AV1 (12 Mbit/s). Die
-Anzeige ist mit 60 Hz simuliert, „erwartet“ ist darum 0. Diese erste Reihe lief noch mit dem Pumpen-Thread in
-normaler Priorität (heute `TAKT_PUMP_PRIORITY=normal`); seither ist Echtzeitpriorität der Standard, und eine
-Wiederholung ohne die Variable misst mit ihr.
+Anzeige ist mit 60 Hz simuliert, „erwartet“ ist darum 0. Der Pumpen-Thread läuft
+mit Echtzeitpriorität, dem Standard seit diesem Tag.
 
 | Datei | Pfad | Läufe | Mittel | p99 | wiederholt/min | erwartet/min | verworfen/min | CPU Prozessbaum | übrige Last | Nebenlast |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 3,09 ms (2,52 bis 8,34) | 9,56 ms (3,54 bis 15,39) | 20,0 (12,0 bis 118,0) | 0,0 | 24,0 (14,0 bis 118,0) | 1,8 % (1,6 bis 1,8) | 97,8 % (95,5 bis 98,3) | keine |
-| 1080p60-h264 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 1,10 ms (0,32 bis 7,29) | 1,85 ms (1,66 bis 11,24) | 162,0 (152,0 bis 882,0) | 0,0 | 0,0 | 3,2 % (3,0 bis 4,8) | 94,1 % (94,1 bis 95,3) | keine |
-| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 14,89 ms (14,07 bis 45,45) | 263,81 ms (240,23 bis 499,12) | 380,0 (342,0 bis 734,0) | 0,0 | 380,0 (344,0 bis 734,0) | 15,4 % (15,3 bis 16,2) | 84,3 % (83,7 bis 84,7) | keine |
-| 2160p60-hevc10 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 4,31 ms (3,32 bis 6,71) | 66,55 ms (51,45 bis 150,86) | 1158,0 (1120,0 bis 1344,0) | 0,0 | 0,0 | 20,0 % (19,8 bis 20,6) | 80,0 % (79,2 bis 80,0) | keine |
-| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 5,55 ms (4,74 bis 9,48) | 7,02 ms (6,08 bis 10,83) | 34,0 (32,0 bis 48,0) | 0,0 | 34,0 (32,0 bis 48,0) | 7,1 % (6,9 bis 7,5) | 91,5 % (91,2 bis 91,6) | keine |
-| 2160p60-av1 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 2,65 ms (2,34 bis 2,75) | 50,04 ms (36,24 bis 66,20) | 832,0 (814,0 bis 896,0) | 0,0 | 0,0 | 13,1 % (12,7 bis 14,8) | 85,1 % (80,0 bis 86,3) | keine |
+| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 2,75 ms (2,23 bis 3,18) | 4,29 ms (3,71 bis 12,62) | 18,0 (14,0 bis 54,0) | 0,0 | 12,0 (10,0 bis 50,0) | 1,8 % (1,7 bis 1,9) | 98,1 % (98,1 bis 98,3) | keine |
+| 1080p60-h264 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 0,33 ms (0,30 bis 0,84) | 2,13 ms (1,70 bis 2,26) | 122,0 (108,0 bis 132,0) | 0,0 | 0,0 | 2,9 % (2,5 bis 5,4) | 97,2 % (94,6 bis 97,5) | keine |
+| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 19,66 ms (13,14 bis 85,48) | 347,96 ms (111,38 bis 2115,06) | 410,0 (156,0 bis 796,0) | 0,0 | 332,0 (122,0 bis 466,0) | 15,8 % (15,1 bis 16,2) | 84,2 % (83,8 bis 85,0) | keine |
+| 2160p60-hevc10 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 7,23 ms (3,59 bis 11,22) | 45,73 ms (34,71 bis 46,74) | 1184,0 (906,0 bis 1192,0) | 0,0 | 0,0 (0,0 bis 164,0) | 20,4 % (19,7 bis 21,0) | 79,6 % (79,0 bis 80,3) | keine |
+| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität) | 3 | 5,87 ms (1,36 bis 9,13) | 7,54 ms (6,98 bis 10,73) | 40,0 (28,0 bis 56,0) | 0,0 | 40,0 (22,0 bis 50,0) | 7,6 % (7,5 bis 7,6) | 92,4 % (92,4 bis 92,5) | keine |
+| 2160p60-av1 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 3,44 ms (3,20 bis 4,44) | 50,63 ms (36,90 bis 66,58) | 1004,0 (962,0 bis 1142,0) | 0,0 | 0,0 (0,0 bis 146,0) | 15,2 % (14,9 bis 15,7) | 84,8 % (84,3 bis 85,1) | keine |
 
 Mit zwölf zusätzlichen Lastprozessen (`--load 12`, einer je logischem Prozessor), die eigene Pipeline einmal mit dem
 Pumpen-Thread in normaler Priorität (`TAKT_PUMP_PRIORITY=normal`) und einmal mit Echtzeitpriorität:
 
 | Datei | Pfad | Läufe | Mittel | p99 | wiederholt/min | erwartet/min | verworfen/min | CPU Prozessbaum | übrige Last | Nebenlast |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 28,30 ms (21,56 bis 47,73) | 471,10 ms (450,98 bis 1053,42) | 588,0 (406,0 bis 650,0) | 0,0 | 588,0 (406,0 bis 648,0) | 1,5 % (1,4 bis 1,6) | 98,5 % (98,4 bis 98,6) | 12 Prozesse |
-| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 12,13 ms (8,31 bis 1167,25) | 50,52 ms (15,48 bis 4483,65) | 110,0 (106,4 bis 1554,0) | 0,0 | 120,5 (110,0 bis 1248,0) | 1,4 % (1,4 bis 1,5) | 98,6 % (98,5 bis 98,6) | 12 Prozesse |
-| 1080p60-h264 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 2,51 ms (1,71 bis 8,72) | 2,67 ms (2,15 bis 10,01) | 414,0 (274,0 bis 556,0) | 0,0 | 0,0 (0,0 bis 354,0) | 3,2 % (2,0 bis 3,8) | 96,8 % (96,2 bis 98,0) | 12 Prozesse |
-| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 7267,70 ms (3006,44 bis 9673,05) | 13063,42 ms (8635,75 bis 13817,77) | 2590,0 (2384,0 bis 2646,0) | 0,0 | 1010,0 (980,0 bis 1330,0) | 8,6 % (7,9 bis 10,0) | 91,4 % (90,0 bis 92,1) | 12 Prozesse |
-| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 6547,84 ms (6260,04 bis 9187,06) | 11447,88 ms (11233,60 bis 17940,71) | 2610,0 (2574,0 bis 2944,0) | 0,0 | 1214,0 (806,0 bis 1220,0) | 8,9 % (6,0 bis 9,6) | 91,1 % (90,4 bis 94,0) | 12 Prozesse |
-| 2160p60-hevc10 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 424,54 ms (246,82 bis 2438,03) | 2148,43 ms (1265,16 bis 3477,71) | 3134,0 (3002,0 bis 3338,0) | 0,0 | 2470,0 (2382,0 bis 2516,0) | 11,3 % (9,7 bis 12,2) | 88,7 % (87,8 bis 90,3) | 12 Prozesse |
-| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 17,82 ms (13,16 bis 18,59) | 307,73 ms (261,52 bis 440,06) | 436,0 (410,0 bis 684,0) | 0,0 | 436,0 (410,0 bis 684,0) | 6,2 % (6,0 bis 6,3) | 93,8 % (93,7 bis 94,0) | 12 Prozesse |
-| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 12,34 ms (11,01 bis 14,72) | 160,73 ms (15,88 bis 261,56) | 278,5 (166,0 bis 506,0) | 0,0 | 284,5 (160,0 bis 504,0) | 6,2 % (5,9 bis 6,6) | 93,8 % (93,4 bis 94,1) | 12 Prozesse |
-| 2160p60-av1 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 7,53 ms (7,32 bis 12,11) | 136,14 ms (120,24 bis 169,40) | 1486,0 (1394,0 bis 1660,0) | 0,0 | 0,0 | 12,6 % (12,5 bis 12,9) | 87,4 % (87,1 bis 87,5) | 12 Prozesse |
+| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 8,52 ms (2,67 bis 9,70) | 43,33 ms (15,10 bis 161,56) | 232,0 (122,0 bis 314,0) | 0,0 | 230,0 (118,0 bis 296,0) | 1,5 % (1,3 bis 1,7) | 98,5 % (98,3 bis 98,7) | 12 Prozesse |
+| 1080p60-h264 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 6,78 ms (5,79 bis 11,35) | 16,83 ms (16,33 bis 151,06) | 254,6 (34,0 bis 394,0) | 0,0 | 262,6 (36,0 bis 390,0) | 1,5 % (1,5 bis 1,7) | 98,5 % (98,3 bis 98,5) | 12 Prozesse |
+| 1080p60-h264 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 1,19 ms (0,58 bis 1,95) | 1,83 ms (1,02 bis 2,44) | 291,2 (229,5 bis 336,0) | 0,0 | 0,0 | 2,5 % (1,7 bis 3,9) | 97,5 % (96,1 bis 98,3) | 12 Prozesse |
+| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 744,38 ms (275,24 bis 1019,05) | 2625,29 ms (1155,58 bis 3311,25) | 1808,0 (1760,0 bis 2068,0) | 0,0 | 1584,0 (1430,0 bis 1650,0) | 13,6 % (13,1 bis 13,9) | 86,4 % (86,1 bis 87,0) | 12 Prozesse |
+| 2160p60-hevc10 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 4109,13 ms (2864,32 bis 5756,18) | 8094,27 ms (6914,96 bis 11436,79) | 2464,0 (2348,0 bis 2662,0) | 0,0 | 1420,0 (1162,0 bis 1428,0) | 11,1 % (9,0 bis 11,5) | 88,9 % (88,5 bis 91,0) | 12 Prozesse |
+| 2160p60-hevc10 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 848,05 ms (294,58 bis 1250,26) | 3173,72 ms (1605,56 bis 4994,92) | 3288,0 (2752,0 bis 3290,0) | 0,0 | 2084,0 (1844,0 bis 2960,0) | 11,1 % (8,9 bis 12,7) | 88,9 % (87,3 bis 91,1) | 12 Prozesse |
+| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe normal) | 3 | 11,59 ms (6,62 bis 13,81) | 243,92 ms (56,94 bis 337,35) | 462,0 (386,0 bis 504,0) | 0,0 | 458,0 (378,0 bis 490,0) | 6,4 % (6,3 bis 6,7) | 93,6 % (93,3 bis 93,7) | 12 Prozesse |
+| 2160p60-av1 | eigene Pipeline, kopflos (Uhr simuliert, Schleife mit Echtzeitpriorität, Pumpe Echtzeit) | 3 | 6,78 ms (4,57 bis 9,92) | 16,23 ms (13,17 bis 67,17) | 244,0 (118,0 bis 290,0) | 0,0 | 236,0 (112,0 bis 282,0) | 6,9 % (6,7 bis 6,9) | 93,1 % (93,1 bis 93,3) | 12 Prozesse |
+| 2160p60-av1 | MpvBackend, kopflos (Vorlauf 8,33 ms, Schleife mit Echtzeitpriorität) | 3 | 7,71 ms (6,78 bis 8,18) | 119,27 ms (86,43 bis 120,46) | 1526,0 (1402,0 bis 1564,0) | 0,0 | 0,0 | 13,0 % (13,0 bis 14,6) | 87,0 % (85,4 bis 87,0) | 12 Prozesse |
 
 Wie die Spalten zu lesen sind:
 
@@ -454,8 +453,8 @@ Wie die Spalten zu lesen sind:
   Pipeline, sobald es fällig ist: die Mittel sind darum nur innerhalb eines Pfads vergleichbar, bis die eigene
   Pipeline denselben Vorlauf hat.
 - **Verworfen und wiederholt zählen je Pfad anders.** Die eigene Pipeline verwirft ein Bild, das zu spät fertig wurde,
-  und der Durchgang dafür zählt als wiederholt; in jedem Lauf ohne Nebenlast gilt dargestellt + verworfen = 1800, sie
-  hat also jedes Bild dekodiert. mpv meldet als verworfen nur, was seine Ausgabe oder sein Decoder fallen ließ; ein
+  und der Durchgang dafür zählt als wiederholt; was am Ende des Laufs noch zurückliegt,
+  zählt nicht als verworfen. mpv meldet als verworfen nur, was seine Ausgabe oder sein Decoder fallen ließ; ein
   Durchgang ohne neues Bild zählt als wiederholt. Vergleichbar ist die Zahl der Durchgänge ohne neues Bild
   (wiederholt/min).
 - **CPU Prozessbaum** ist die Prozessorzeit des Players und seiner Hilfsprozesse (viermal je Sekunde abgetastet, nur
@@ -466,22 +465,28 @@ Wie die Spalten zu lesen sind:
 
 Was die Läufe zeigen, alles unter Last:
 
-- **Die Schleife der Anzeige braucht die Echtzeitpriorität, die der Render-Thread des Fensters hat.** Der erste
+- **Die Uhr lief vor dem ersten Bild los; das ist behoben.** Der Ton startete, sobald 50 ms davon dekodiert waren,
+  das erste Bild von 4K braucht aber rund ein Drittel einer Sekunde: jeder Start und jeder Sprung verlor die Bilder
+  dazwischen. Jetzt wartet der Ton auf das erste Bild (höchstens 1 s, `sound::PICTURE_WAIT`), und ohne Tonspur
+  startet das Bild die Uhr. Verworfen in der ersten Sekunde, je drei Läufe vorher und nachher: 1080p H.264 1 bis 10,
+  jetzt 0; 4K HEVC 14 bis 21, jetzt 0 bis 5; 4K AV1 19 bis 22, jetzt 2 bis 4. Die Tabellen oben sind danach gemessen.
+- **Die Schleife der Anzeige braucht die Echtzeitpriorität, die der Render-Thread des Fensters hat.** Der allererste
   Durchgang der Messung lief ohne sie: die Schleife bekam dann 930 bis 1450 von 1800 Durchgängen, in beiden Pfaden,
   und jeder verpasste war bei der eigenen Pipeline ein verworfenes Bild (900 bis 1750 je Minute). Beide Messschleifen
-  fragen jetzt wie das Fenster danach (nur unter Windows, `ui::raise_priority`); damit kamen 1798 bis 1800 von 1800.
+  fragen jetzt wie das Fenster danach (nur unter Windows, `ui::raise_priority`).
 - **Unter derselben Fremdlast hatte die eigene Pipeline weniger Durchgänge ohne neues Bild als das `MpvBackend`**
-  (Median 20 gegen 162, 380 gegen 1158 und 34 gegen 832 je Minute). Das `MpvBackend` rendert dabei jedes Bild in
-  Software; ein Urteil über das Gate ist das nicht.
-- **4K HEVC 10 bit hält unter zwölf Lastprozessen kein Pfad**: die eigene Pipeline fällt um Sekunden zurück (der
-  Decoder-Hilfsprozess bekommt die Prozessorzeit nicht, er läuft mit normaler Priorität), das `MpvBackend` um
-  Zehntelsekunden bis Sekunden.
+  (Median 18 gegen 122, 410 gegen 1184 und 40 gegen 1004 je Minute), aber bei 4K HEVC den größeren Verzug (p99 348
+  gegen 46 ms). Das `MpvBackend` rendert dabei jedes Bild in Software; ein Urteil über das Gate ist das nicht.
+- **4K HEVC 10 bit hält unter zwölf Lastprozessen kein Pfad**: beide fallen um Zehntelsekunden bis Sekunden zurück.
 - **Der Pumpen-Thread fragt jetzt nach Echtzeitpriorität** (`BackendOptions::pump_around`, der Player setzt es;
-  `TAKT_PUMP_PRIORITY=normal` schaltet es für eine Messung ab). Mit ihr verwarf 1080p H.264 unter Nebenlast im Median
-  120 statt 588 Bilder je Minute und 4K AV1 285 statt 436; bei 4K HEVC änderte sie nichts, und ein Lauf von dreien
-  mit 1080p war mit ihr schlechter als alle ohne (1248 je Minute). Die Reihen liefen nacheinander, drei Läufe je
-  Fall, unter wechselnder fremder Last: das belegt die Richtung, nicht die Größe. Die Vorgabe aus Phase 0 (der Decoder-Thread übernimmt die Priorität des Füll-Threads)
-  ist damit für den Thread im Hauptprozess erfüllt; die Hilfsprozesse bleiben bei normaler Priorität.
+  `TAKT_PUMP_PRIORITY=normal` schaltet es für eine Messung ab). Belegt ist der Gewinn bei 4K AV1: Durchgänge ohne
+  neues Bild unter Nebenlast im Median 244 statt 462 je Minute (118 bis 290 gegen 386 bis 504), eine Reihe vor dem
+  Fix der Uhr zeigte dieselbe Richtung. Für die zwei anderen Clips liefen beide Einstellungen abwechselnd, je fünf
+  Paare: 1080p H.264 164 statt 230, besser nur in drei von fünf Paaren; 4K HEVC 2546 statt 2382, also kein Gewinn,
+  und in der Reihe oben war sie dort schlechter (vermutlich fehlt dem Decoder-Hilfsprozess die Prozessorzeit, er
+  läuft mit normaler Priorität). Entschieden für die
+  Echtzeitpriorität, weil sie einem Pfad hilft, der den Film schafft, und die Vorgabe aus Phase 0 ist (der
+  Decoder-Thread übernimmt die Priorität des Füll-Threads); auf einer ruhigen Maschine mit `--load 12` zu bestätigen.
 
 Nicht gemessen: eine ruhige Maschine, fünf Minuten je Lauf, das Fenster (Rendern, GPU, echter Bildschirm), `mpv` selbst
 (`--mpv` öffnet ein Fenster), ein Ausgabegerät, das alte Testgerät, Linux und macOS (dort misst das Skript keine
