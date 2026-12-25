@@ -7,7 +7,8 @@
 //! (`MpvBackend`) in a build that links it (`TAKT_LIBMPV_DIR`,
 //! `docs/BUILD.md`); files and folders named on the command line are the
 //! playlist it starts with, and `--start=<time>` or `film.mkv#t=<time>` says
-//! where the first one starts (`start_at`). `--headless` runs the measuring loop of Phase 0
+//! where the first one starts (`start_at`). `--reuse-window` gives them to the
+//! window that is open already (`handover`). `--headless` runs the measuring loop of Phase 0
 //! without a window instead.
 //!
 //! For the test picture, sound goes to the default output device
@@ -37,6 +38,7 @@ mod compare;
 mod console;
 mod cut;
 mod diagnostics;
+mod handover;
 mod headless;
 #[cfg(windows)]
 mod install;
@@ -169,6 +171,17 @@ fn run() -> ExitCode {
     let ai_null = args.iter().any(|arg| arg == "--ai-null");
     // `--start=<time>`: where the first file starts, as `film.mkv#t=<time>` does (`start_at`).
     let asked = start_at::asked(files(&args[1..]), start_at::option(&args[1..]));
+    // `--reuse-window`: the window that is open already plays it (`handover`). A measuring run is its own window.
+    if handover::wanted(&args[1..])
+        && seconds.is_none()
+        && let Some(folder) = handover::folder()
+    {
+        match handover::give(&folder, &asked) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(why) => eprintln!("takt-player: {why}; this call opens its own"),
+        }
+    }
     match ui::run(seconds, overlay, imported, ai_null, asked) {
         // The window closed because its GPU device was lost; it said why (`render::loss`).
         Ok(()) if render::loss::recorded().is_some() => ExitCode::FAILURE,

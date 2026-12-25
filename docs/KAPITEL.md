@@ -16,7 +16,8 @@ takt-player "film.mkv#t=312"
 - Bei mehreren Dateien gilt die Startzeit für die erste. `--start=` geht `#t=` vor.
 - Eine Zeit, die keine ist, oder eine hinter dem Ende: Der Film spielt von vorn, und die Leiste sagt warum.
 
-Jeder Aufruf öffnet ein eigenes Fenster.
+Jeder Aufruf öffnet ein eigenes Fenster. Mit `--reuse-window` geht der Film an das Fenster, das schon offen ist
+([AUFRUF.md](AUFRUF.md), auch für Programme, die takt starten).
 
 ## Kapitel
 

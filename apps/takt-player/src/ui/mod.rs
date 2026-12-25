@@ -65,6 +65,7 @@ use crate::app::{
     seek_target,
 };
 use crate::diagnostics::{self, AudioCounters, ProcessMeter, Snapshot};
+use crate::handover::{self, Listener};
 use crate::playlist::{self, Playlist};
 use crate::refresh::RefreshMeter;
 use crate::render::{self, Picture, Shown};
@@ -142,6 +143,11 @@ struct PlayerApp {
     importer: Option<Result<render::import::Importer, String>>,
     /// `--ai-null`: the AI service of this run. `None` without the option: nothing is started.
     ai: Option<crate::ai::Ai>,
+    /// What other calls give to this window (`--reuse-window`). `None` in a measuring run.
+    handover: Option<Listener>,
+    /// The `HWND` of the window, to bring it back while it is minimized.
+    #[cfg(windows)]
+    window: Option<isize>,
 }
 
 impl PlayerApp {
@@ -178,7 +184,34 @@ impl PlayerApp {
             importer,
         );
         app.take_asked(asked);
+        if seconds.is_none() {
+            app.handover = handover::folder().and_then(Listener::start);
+        }
+        #[cfg(windows)]
+        {
+            app.window = window_of(cc);
+        }
         app
+    }
+
+    /// Plays what other calls gave to this window. True when there was one: the window comes to the front.
+    fn take_handed(&mut self, ctx: &egui::Context) -> bool {
+        let handed = self.handover.as_ref().map(Listener::take);
+        let handed = handed.unwrap_or_default();
+        let any = !handed.is_empty();
+        for asked in handed {
+            // A call without a file only wants to see the window; its start time is nobody's.
+            if asked.files.is_empty() {
+                self.notice = asked.problem.or(self.notice.take());
+                continue;
+            }
+            self.take_asked(asked);
+            // It asks for a film to play, also when the one before was paused.
+            if !self.state.playing() {
+                self.run(ctx, Command::TogglePlay);
+            }
+        }
+        any
     }
 
     /// Plays what the command line asks for. The start time is that of the first entry: when that one does not
@@ -238,6 +271,9 @@ impl PlayerApp {
             #[cfg(windows)]
             importer,
             ai: None,
+            handover: None,
+            #[cfg(windows)]
+            window: None,
         }
     }
 
@@ -248,6 +284,13 @@ impl PlayerApp {
     /// keeps its pace and the picture is there when the window is), and the end of an
     /// entry goes on to the next one. Nothing is measured and nothing is drawn.
     fn idle_pass(&mut self) {
+        // The window has to be there to take a film: brought back, it makes passes again and takes it.
+        #[cfg(windows)]
+        if self.handover.as_ref().is_some_and(Listener::is_waiting)
+            && let Some(window) = self.window
+        {
+            crate::console::restore(window);
+        }
         self.take_opened();
         if !self.session.is_file() && !self.session.opening() {
             // The test picture needs nobody.
@@ -1128,6 +1171,9 @@ impl eframe::App for PlayerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.take_drops(ctx);
+        if self.take_handed(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.take_due_frame();
         if self.state.overlay() {
             self.overlay(ctx);
@@ -1279,6 +1325,16 @@ fn histogram(ui: &mut egui::Ui, classes: &[u32; 16]) {
                 ui.end_row();
             }
         });
+}
+
+/// The `HWND` of the window that is being made.
+#[cfg(windows)]
+fn window_of(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
 }
 
 /// How long the interface makes no pass before the thread of [`Tended`] makes one.
@@ -1671,6 +1727,58 @@ mod tests {
         assert!(
             said.starts_with("a limit of the pipeline; no start time"),
             "{said}"
+        );
+    }
+
+    /// What a second call gives (`--reuse-window`) plays here at its second, also when the film before was paused;
+    /// a call without a file changes nothing that plays.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn a_film_of_another_call_plays_in_this_window() {
+        let _one_at_a_time = crate::session::OWN_PIPELINE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fn hand(app: &mut PlayerApp, folder: &Path, asked: Asked) {
+            let call = {
+                let folder = folder.to_path_buf();
+                std::thread::spawn(move || {
+                    // Until the window listens there is none to give it to.
+                    while !handover::give(&folder, &asked).unwrap() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                })
+            };
+            let since = Instant::now();
+            while !app.take_handed(&egui::Context::default()) {
+                assert!(since.elapsed() < Duration::from_secs(15), "nothing came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            call.join().unwrap();
+        }
+        let film = Film::new("start-handed");
+        let folder = film.0.join("window");
+        let mut app = paused_player(Pipeline::Own);
+        app.handover = Listener::start(folder.clone());
+        hand(&mut app, &folder, film.at("1.5"));
+        assert!(app.state.playing());
+        lands(&mut app, 1_500);
+
+        app.run(&egui::Context::default(), Command::TogglePlay);
+        hand(&mut app, &folder, start_at::asked(Vec::new(), Some("0.5")));
+        assert!(!app.state.playing() && !app.session.opening());
+        assert_eq!((app.start, app.playlist.entries().len()), (None, 1));
+
+        // Something that is no request is said in the bar.
+        std::fs::write(folder.join("1.request"), "calc.exe").unwrap();
+        let since = Instant::now();
+        while !app.take_handed(&egui::Context::default()) {
+            assert!(since.elapsed() < Duration::from_secs(15), "not seen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|line| line.contains("cannot read"))
         );
     }
 

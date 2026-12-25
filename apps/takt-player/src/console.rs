@@ -4,8 +4,9 @@
 //! A release build for Windows is a window program (`windows_subsystem` in `main.rs`): started
 //! from the Start menu it gets no console window. Started from a terminal it would then write
 //! `--keys`, the lines of `--headless` and its errors nowhere, so it attaches itself to the
-//! console of its parent first. This is the one call of the Windows API the player makes itself;
-//! it is declared here instead of pulling in a crate for it.
+//! console of its parent first. The few calls of the Windows API the player makes itself are
+//! declared here instead of pulling in a crate for them: this one, the message window and
+//! bringing back a minimized window.
 #![allow(unsafe_code)]
 
 /// `ATTACH_PARENT_PROCESS`: the console of the process that started this one.
@@ -32,6 +33,25 @@ unsafe extern "system" {
         caption: *const u16,
         kind: u32,
     ) -> i32;
+    fn IsIconic(window: *mut core::ffi::c_void) -> i32;
+    fn ShowWindowAsync(window: *mut core::ffi::c_void, command: i32) -> i32;
+}
+
+/// `SW_RESTORE`: a minimized window as it was before, also maximized.
+#[cfg(windows)]
+const SW_RESTORE: i32 = 9;
+
+/// Brings a minimized window back; one that is not minimized stays as it is. `window` is its `HWND`.
+#[cfg(windows)]
+pub fn restore(window: isize) {
+    let window = core::ptr::with_exposed_provenance_mut(window.cast_unsigned());
+    // SAFETY: both calls take a window handle as a value and check it: one that is no window any
+    // more fails harmlessly. ShowWindowAsync only posts to the thread of the window.
+    unsafe {
+        if IsIconic(window) != 0 {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+    }
 }
 
 /// Whether the process has a console to write to: its own (a debug build) or the one of the
@@ -105,5 +125,12 @@ mod tests {
     fn attaching_twice_or_without_a_parent_console_is_harmless() {
         super::attach_parent();
         super::attach_parent();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restoring_what_is_no_window_is_harmless() {
+        super::restore(0);
+        super::restore(-1);
     }
 }

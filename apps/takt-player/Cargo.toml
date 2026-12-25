@@ -34,8 +34,9 @@ egui = "0.33"
 # Its default features turn on the wgpu backends (DX12, Vulkan, Metal, GL); without them wgpu has none.
 egui-wgpu = "0.33"
 # What the default of eframe would bring for winit on Linux: load libwayland at run time (no build
-# dependency) and draw its own window decorations where Wayland gives none (GNOME).
-winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+# dependency) and draw its own window decorations where Wayland gives none (GNOME). `rwh_06` (on through egui-winit
+# anyway) names the HWND of the window, to bring it back while it is minimized (src/ui/mod.rs).
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita", "rwh_06"] }
 # The guard of the audio callback: without `disable_release`, so it aborts in release builds too.
 assert_no_alloc = { version = "1.1", default-features = false }
 # Real-time priority for the feeder of the audio ring, as cpal asks it for the callback: under load a feeder of
