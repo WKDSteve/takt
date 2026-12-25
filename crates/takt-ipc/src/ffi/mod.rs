@@ -30,8 +30,17 @@ pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
     }
     #[cfg(windows)]
     {
-        windows::confine()?;
-        Ok(crate::message::Confinement::NONE)
+        use crate::message::Confinement;
+
+        let held = windows::confine()?;
+        let mut layers = Confinement::LOW_INTEGRITY;
+        if held.restricted_token {
+            layers = layers.with(Confinement::RESTRICTED_TOKEN);
+        }
+        if held.job_ui {
+            layers = layers.with(Confinement::JOB_UI);
+        }
+        Ok(layers)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {

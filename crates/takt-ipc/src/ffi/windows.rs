@@ -19,11 +19,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
-    GetLengthSid, GetTokenInformation, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS,
-    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
-    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE,
-    WinLowLabelSid, WinNullSid,
+    GetLengthSid, GetTokenInformation, IsTokenRestricted, RevertToSelf, SID_AND_ATTRIBUTES,
+    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenImpersonation,
+    TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE, WinLowLabelSid, WinNullSid,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
@@ -31,7 +31,11 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject,
 };
 
@@ -81,8 +85,9 @@ pub(crate) fn set_inheritable(handle: &impl AsRawHandle, inherit: bool) -> io::R
 
 /// A job for one helper: when the last handle to the job closes (this process ends, however), the
 /// system ends the helper. `memory` limits the memory the helper may commit; without
-/// `child_processes` it cannot start a process of its own.
-pub(crate) fn job(memory: Option<u64>, child_processes: bool) -> io::Result<OwnedHandle> {
+/// `child_processes` it cannot start a process of its own. With `ui` the helper is kept from
+/// what a process reaches without opening anything by a name ([`UI_LIMITS`]).
+pub(crate) fn job(memory: Option<u64>, child_processes: bool, ui: bool) -> io::Result<OwnedHandle> {
     // SAFETY: no security attributes, no name: neither pointer is read.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if raw.is_null() {
@@ -116,7 +121,70 @@ pub(crate) fn job(memory: Option<u64>, child_processes: bool) -> io::Result<Owne
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    if ui {
+        let limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: UI_LIMITS,
+        };
+        let size = u32::try_from(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>())
+            .map_err(|_| io::Error::other("size of the job limits"))?;
+        // SAFETY: `job` is a live job handle; `limits` is the structure the class names, `size`
+        // its size, and it lives across the call.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicUIRestrictions,
+                (&raw const limits).cast(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(job)
+}
+
+/// What the job of a confined helper keeps it from: the clipboard, the handles of windows and
+/// other objects of the desktop that processes outside the job made, the global atoms, the
+/// settings of the system and of the display, other desktops, and ending the session.
+const UI_LIMITS: u32 = JOB_OBJECT_UILIMIT_HANDLES
+    | JOB_OBJECT_UILIMIT_READCLIPBOARD
+    | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+    | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+    | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+    | JOB_OBJECT_UILIMIT_DESKTOP
+    | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+
+/// Whether the job this process is in has every one of [`UI_LIMITS`].
+fn job_keeps_from_the_desktop() -> bool {
+    let mut limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: 0,
+    };
+    let Ok(size) = u32::try_from(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>()) else {
+        return false;
+    };
+    // SAFETY: no handle means the job of the calling process; `limits` is the structure the
+    // class names, valid for a write of `size` bytes; the length written is not asked for.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            ptr::null_mut(),
+            JobObjectBasicUIRestrictions,
+            (&raw mut limits).cast(),
+            size,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0 && limits.UIRestrictionsClass & UI_LIMITS == UI_LIMITS
+}
+
+/// What a helper found to hold when it confined itself ([`confine`]); that its integrity level
+/// is low holds whenever `confine` returns one.
+pub(crate) struct Held {
+    /// The token of the process is a restricted one.
+    pub(crate) restricted_token: bool,
+    /// The job of the process has the limits of [`UI_LIMITS`].
+    pub(crate) job_ui: bool,
 }
 
 /// Puts a process into a job.
@@ -486,10 +554,15 @@ fn lent_token(own: &Token) -> io::Result<Token> {
 /// token of the process is opened as the borrowed one allows.
 ///
 /// To be called on the first thread, the only one that borrowed. An error means the helper is
-/// not confined and must not go on.
-pub(crate) fn confine() -> io::Result<()> {
-    {
-        let own = own_token(TOKEN_ADJUST_DEFAULT)?;
+/// not confined and must not go on. What the parent did not set up (no restricted token, no
+/// limits in the job) is no error: it is missing from what is returned.
+pub(crate) fn confine() -> io::Result<Held> {
+    // Both are asked while the borrowed token still opens things.
+    let job_ui = job_keeps_from_the_desktop();
+    let restricted_token = {
+        let own = own_token(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY)?;
+        // SAFETY: `own` is the live token of this process, opened to be queried.
+        let restricted_token = unsafe { IsTokenRestricted(own.raw()) } != 0;
         let mut low = well_known_sid(WinLowLabelSid)?;
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
@@ -518,7 +591,8 @@ pub(crate) fn confine() -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
         // `own` closes here: no handle to a token stays open in the helper.
-    }
+        restricted_token
+    };
     // SAFETY: the call takes the borrowed token off the calling thread and has no other effect;
     // without one it does nothing.
     if unsafe { RevertToSelf() } == 0 {
@@ -539,7 +613,10 @@ pub(crate) fn confine() -> io::Result<()> {
             i32::try_from(error).unwrap_or(i32::MAX),
         ));
     }
-    Ok(())
+    Ok(Held {
+        restricted_token,
+        job_ui,
+    })
 }
 
 fn nul_free(text: &OsStr) -> io::Result<()> {
@@ -792,8 +869,6 @@ mod tests {
     /// a start that fails nor one that works leaves a token open in this process.
     #[test]
     fn a_start_with_the_locked_token_leaves_no_token_open() {
-        use windows_sys::Win32::Security::IsTokenRestricted;
-
         let before = OPEN_TOKENS.load(Ordering::Relaxed);
         {
             let Tokens {

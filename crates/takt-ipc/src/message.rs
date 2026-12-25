@@ -136,8 +136,17 @@ impl Confinement {
     /// Linux: a seccomp filter refuses opening by path, sockets, starting programs and
     /// processes, reading other processes and more.
     pub const SECCOMP: Self = Self(1 << 2);
+    /// Windows: the token of the process is a restricted one and the thread gave up the token it
+    /// borrowed for its start. Nothing that is opened by a name opens: no file, no key of the
+    /// registry, no named object.
+    pub const RESTRICTED_TOKEN: Self = Self(1 << 3);
+    /// Windows: the integrity level of the process is low. Nothing of the user is written to.
+    pub const LOW_INTEGRITY: Self = Self(1 << 4);
+    /// Windows: the job of the process keeps it from the clipboard, the desktop, the handles of
+    /// other processes' windows, the global atoms and the settings of the system.
+    pub const JOB_UI: Self = Self(1 << 5);
     /// Every layer this build knows a name for.
-    const KNOWN: u32 = 0b111;
+    const KNOWN: u32 = 0b11_1111;
 
     /// These layers and those of `other`.
     #[must_use]
@@ -152,13 +161,18 @@ impl Confinement {
     }
 
     /// Whether everything holds that this crate knows how to ask for on this system. Never true
-    /// where it has no way yet (Windows, macOS).
+    /// where it has no way yet (macOS).
     #[must_use]
     pub const fn is_whole(self) -> bool {
-        cfg!(target_os = "linux")
-            && self.has(Self::NO_NEW_PRIVS)
-            && self.has(Self::LANDLOCK)
-            && self.has(Self::SECCOMP)
+        if cfg!(target_os = "linux") {
+            self.has(Self::NO_NEW_PRIVS) && self.has(Self::LANDLOCK) && self.has(Self::SECCOMP)
+        } else if cfg!(windows) {
+            self.has(Self::RESTRICTED_TOKEN)
+                && self.has(Self::LOW_INTEGRITY)
+                && self.has(Self::JOB_UI)
+        } else {
+            false
+        }
     }
 
     /// Whether no layer holds.
@@ -199,6 +213,9 @@ impl std::fmt::Display for Confinement {
             (Self::NO_NEW_PRIVS, "no_new_privs"),
             (Self::LANDLOCK, "landlock"),
             (Self::SECCOMP, "seccomp"),
+            (Self::RESTRICTED_TOKEN, "restricted_token"),
+            (Self::LOW_INTEGRITY, "low_integrity"),
+            (Self::JOB_UI, "job_ui"),
         ];
         let mut first = true;
         for (layer, name) in names {
@@ -302,7 +319,21 @@ mod tests {
             Confinement::parse(&Confinement::NONE.encode()),
             Ok(Confinement::NONE)
         );
+        let windows = Confinement::RESTRICTED_TOKEN
+            .with(Confinement::LOW_INTEGRITY)
+            .with(Confinement::JOB_UI);
+        assert_eq!(Confinement::parse(&windows.encode()), Ok(windows));
+        assert_eq!(
+            windows.to_string(),
+            "restricted_token, low_integrity, job_ui"
+        );
+        assert_eq!(windows.is_whole(), cfg!(windows));
+        assert!(!Confinement::RESTRICTED_TOKEN.is_whole());
         // A layer this build has no name for is not taken for one that holds.
+        assert_eq!(
+            Confinement::parse(&[0b0100_0000, 0, 0, 0]),
+            Err(ProtocolError::Invalid("confinement"))
+        );
         assert_eq!(
             Confinement::parse(&[0, 1, 0, 0]),
             Err(ProtocolError::Invalid("confinement"))

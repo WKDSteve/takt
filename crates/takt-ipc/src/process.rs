@@ -507,7 +507,7 @@ fn start(
     // Under the job before the first instruction: there is no moment in which the helper runs
     // without its limits. An error drops `suspended`, which ends the process.
     let limited = (|| {
-        let job = job(limits.memory, limits.child_processes)?;
+        let job = job(limits.memory, limits.child_processes, limits.sandbox)?;
         let process = suspended
             .process()
             .ok_or_else(|| std::io::Error::other("no process"))?;
