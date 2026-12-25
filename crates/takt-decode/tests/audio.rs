@@ -1141,6 +1141,11 @@ mod with_ffmpeg {
         backend.open(file.to_str().unwrap()).unwrap();
         let index = backend.audio_tracks()[0].index;
         backend.select_audio(Some(index)).unwrap();
+        // The thread has read ahead since the open, and a track picked afterwards has lost that
+        // (`select_audio`): the jump brings both back to the start.
+        backend
+            .seek(Timestamp::from_millis(0), takt_backend::SeekMode::Exact)
+            .unwrap();
         let mut samples = Vec::new();
         let deadline = Instant::now() + WAIT;
         loop {
