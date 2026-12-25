@@ -39,7 +39,7 @@ fn quick() -> Limits {
 /// heartbeat of [`quick`], and the parent would end it before it got to answer.
 fn patient() -> Limits {
     Limits {
-        heartbeat: Duration::from_secs(60),
+        heartbeat: Duration::from_millis(500),
         handshake: Duration::from_secs(60),
         ..Limits::default()
     }
