@@ -1,26 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 <#
 .SYNOPSIS
-Test package-release.ps1, the zip it makes and its install and uninstall, without a build and without
-a real install.
+Test package-release.ps1, the zip it makes, and with a real player its install and uninstall in
+throw-away places.
 
 .DESCRIPTION
 Packs the zip from a stand-in (a copy of cmd.exe: nothing is built, nothing of it is started) and
 checks:
 
-- the zip holds exactly takt-player.exe, install.ps1, uninstall.ps1, LICENSE, README.md and VERSION,
-  with the bytes of the sources, and VERSION says <version>+<short commit>;
+- the zip holds exactly takt-player.exe, LICENSE, README.md and VERSION, with the bytes of the
+  sources, and VERSION says <version>+<short commit>;
 - SHA256SUMS names the zip with its real SHA-256, and packing twice gives the same bytes;
 - what is refused: a commit that is no hex, a missing program;
-- the unpacked zip installed into temp places (a throw-away registry root, temp Start menu, desktop
-  and install folder; the account's own are never touched), under PowerShell 7 and Windows PowerShell
-  5.1: the files, the Start menu entry and the desktop shortcut with the icon of the program, the
-  Settings > Apps entry; an update over it; a payload that is no release and a folder of somebody
-  else's refused; a Claude session refused; then the installed uninstall.ps1, twice;
-- with -AppExe (or -BuildDir), the entry of Settings > Apps itself: its command names no PowerShell,
-  and run as it stands (plus --yes, so no window asks) the real takt-player.exe removes the temp
-  install in its own process. That is the one way the real program is started here (and once as
-  --headless, to be the program that still runs).
+- with -AppExe (or -BuildDir), the player itself: from the unpacked zip it installs itself into temp
+  places (a throw-away registry root, temp Start menu, desktop and install folder; the account's own
+  are never touched), over an install of the time of the scripts; the files, the shortcuts, the
+  Settings > Apps entry; an update over it, also while the player runs; what it refuses (a Claude
+  session, a zip with a script, a folder of somebody else's, another hive); then the entry of
+  Settings > Apps, run as it stands (plus --yes, so no window asks), removes it all; and
+  build-install.ps1 and uninstall.ps1 of the checkout under Windows PowerShell 5.1. Without -AppExe
+  this part is skipped, and says so. The player refuses in a Claude session: do not run it there.
 
 With -Zip the zip of a real build is checked too, against the takt-player.exe of -BuildDir (the
 rolling workflow checks the zip it is about to publish this way), and that program must be a window
@@ -36,7 +35,8 @@ A zip made by package-release.ps1 from -BuildDir, checked as well.
 The folder with the takt-player.exe the -Zip was made from.
 
 .PARAMETER AppExe
-A real takt-player.exe (default: the one of -BuildDir). With it the entry of Settings > Apps is run.
+A real takt-player.exe (default: the one of -BuildDir). With it the install and the
+uninstall are run.
 
 .PARAMETER Label
 The version label the -Zip must say (X.Y.Z+<short commit>).
@@ -57,7 +57,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $packager = Join-Path $PSScriptRoot 'package-release.ps1'
-$expected = @('LICENSE', 'README.md', 'VERSION', 'install.ps1', 'takt-player.exe', 'uninstall-entry.ps1', 'uninstall.ps1')
+$expected = @('LICENSE', 'README.md', 'VERSION', 'takt-player.exe')
 $script:failed = 0
 
 function Write-Check([bool] $Passed, [string] $Name) {
@@ -99,6 +99,12 @@ function Invoke-Entry([string] $Command) {
     return [pscustomobject]@{ Code = $r.Code; Output = $r.Text }
 }
 
+# The player $Exe with $Arguments (the words of its command line), in the same way.
+function Invoke-Player([string] $Exe, [string] $Arguments) {
+    $r = Invoke-UninstallEntry -Command "`"$Exe`" $Arguments" -Temp $script:appTemp -Extra @('--allow-elevated')
+    return [pscustomobject]@{ Code = $r.Code; Output = $r.Text }
+}
+
 # The entries of a zip, sorted, and the folder it was unpacked into.
 function Expand-Zip([string] $Path) {
     $dir = Join-Path $work ('unpacked-' + [Guid]::NewGuid().ToString('N'))
@@ -117,8 +123,9 @@ function Test-Zip([string] $Path, [string] $Exe, [string] $WantLabel, [string] $
     $dir = Expand-Zip $Path
     Write-Check ((Get-Names $dir) -join ',' -ceq ($expected -join ',')) "${Title}: the zip holds exactly $($expected -join ', ')"
     Write-Check ((Get-Sha (Join-Path $dir 'takt-player.exe')) -eq (Get-Sha $Exe)) "${Title}: takt-player.exe has the bytes of the build"
-    foreach ($name in 'install.ps1', 'uninstall-entry.ps1', 'uninstall.ps1') {
-        Write-Check ((Get-Sha (Join-Path $dir $name)) -eq (Get-Sha (Join-Path $PSScriptRoot $name))) "${Title}: $name has the bytes of scripts\$name"
+    foreach ($source in @('LICENSE', 'LICENSES\GPL-3.0-or-later.txt'), @('README.md', 'scripts\release-readme.md')) {
+        $from = Join-Path (Split-Path -Parent $PSScriptRoot) $source[1]
+        Write-Check ((Get-Sha (Join-Path $dir $source[0])) -eq (Get-Sha $from)) "${Title}: $($source[0]) has the bytes of $($source[1])"
     }
     $label = [IO.File]::ReadAllText((Join-Path $dir 'VERSION'))
     Write-Check ($label -ceq "$WantLabel`n") "${Title}: VERSION says $WantLabel"
@@ -161,122 +168,97 @@ try {
     try { $null = & $packager -BuildDir (Join-Path $work 'empty') -OutDir (Join-Path $work 'y') -Sha $sha } catch { $refused = $true }
     Write-Check $refused 'a missing program is refused'
 
-    foreach ($shell in 'pwsh', 'powershell') {
-        $install = Join-Path $work "$shell-install\takt\bin"
-        $startMenu = Join-Path $work "$shell-startmenu"
-        $desktop = Join-Path $work "$shell-desktop"
-        # The hosted runners run elevated; the places are temp places, so that is allowed here.
-        $places = @('-InstallDir', $install, '-StartMenuDir', $startMenu, '-DesktopDir', $desktop, '-RegistryRoot', $regRoot, '-AllowElevated')
-        $r = Invoke-Child (Join-Path $payload 'install.ps1') ($places + '-DesktopShortcut') $shell
-        Write-Check ($r.Code -eq 0) "${shell}: install exits 0"
-        if ($r.Code -ne 0) { Write-Output $r.Output }
-        $installed = Get-Names $install
-        Write-Check (($installed -join ',') -ceq 'LICENSE,README.md,VERSION,takt-player.exe,uninstall.ps1') "${shell}: the install folder holds the release without install.ps1"
-        $app = Join-Path ([IO.Path]::GetFullPath($install)) 'takt-player.exe'
-        $wsh = New-Object -ComObject WScript.Shell
-        foreach ($linkDir in $startMenu, $desktop) {
-            $lnk = Join-Path $linkDir 'Takt.lnk'
-            $ok = (Test-Path -LiteralPath $lnk) -and ($wsh.CreateShortcut($lnk).TargetPath -ieq $app) -and ($wsh.CreateShortcut($lnk).IconLocation -ieq "$app,0")
-            Write-Check $ok "${shell}: $(Split-Path -Leaf $linkDir) has Takt.lnk with the program and its icon"
-        }
-        $key = "$regRoot\Microsoft\Windows\CurrentVersion\Uninstall\takt"
-        $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-        $entryCommand = "`"$app`" --uninstall --start-menu-dir `"$startMenu`" --desktop-dir `"$desktop`" --registry-root `"$regRoot`""
-        Write-Check ($null -ne $entry -and $entry.DisplayVersion -ceq "$version+0123456" -and $entry.UninstallString -ceq $entryCommand) "${shell}: the Settings > Apps entry names the version, and its command is the installed player with --uninstall and the places of this install"
-        if ($null -ne $entry -and $entry.UninstallString -cne $entryCommand) { Write-Output "  it says: $($entry.UninstallString)" }
-        Write-Check ($null -ne $entry -and $entry.UninstallString -notmatch '(powershell|pwsh|cmd)\.exe|\.ps1|-File') "${shell}: the command names no PowerShell, no shell and no script"
-        $problems = @(Test-UninstallEntry -RegistryRoot $regRoot -Name 'takt' -DisplayName 'Takt' -Version "$version+0123456" `
-                -InstallDir ([IO.Path]::GetFullPath($install)) -App $app -StartMenuDir $startMenu -DesktopDir $desktop)
-        Write-Check ($problems.Count -eq 0) "${shell}: the entry is the one of the release kit"
-        if ($problems.Count) { $problems | ForEach-Object { Write-Output "  $_" } }
-
-        $r = Invoke-Child (Join-Path $payload 'install.ps1') $places $shell
-        Write-Check ($r.Code -eq 0 -and -not (Get-ChildItem -LiteralPath $install -Filter '*.old')) "${shell}: an update over the install leaves no .old"
-
-        $r = Invoke-Child (Join-Path $install 'uninstall.ps1') $places $shell
-        Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath (Join-Path $startMenu 'Takt.lnk')) -and
-            -not (Test-Path -LiteralPath (Join-Path $desktop 'Takt.lnk')) -and -not (Test-Path -LiteralPath $key)) "${shell}: uninstall removes files, links and the entry"
-        $r = Invoke-Child (Join-Path $PSScriptRoot 'uninstall.ps1') $places $shell
-        Write-Check ($r.Code -eq 0 -and $r.Output -match 'nothing to remove') "${shell}: a second uninstall finds nothing and says so"
-    }
-
-    # libmpv of a build from the checkout (build-install.ps1 passes TAKT_LIBMPV_DIR as -LibmpvDir): next to
-    # the program, replaced by an update, removed by an install without it and by uninstall.ps1.
-    $mpvDir = Join-Path $work 'libmpv one'
-    $mpvDir2 = Join-Path $work 'libmpv two'
-    New-Item -ItemType Directory -Force -Path $mpvDir, $mpvDir2 | Out-Null
-    Set-Content -LiteralPath (Join-Path $mpvDir 'libmpv-2.dll') -Value 'first'
-    Set-Content -LiteralPath (Join-Path $mpvDir2 'libmpv-2.dll') -Value 'second'
-    $install = Join-Path $work 'mpv-install\takt\bin'
-    $startMenu = Join-Path $work 'mpv-startmenu'
-    $places = @('-InstallDir', $install, '-StartMenuDir', $startMenu, '-DesktopDir', (Join-Path $work 'mpv-desktop'), '-RegistryRoot', $regRoot, '-AllowElevated')
-    $dll = Join-Path $install 'libmpv-2.dll'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') ($places + @('-LibmpvDir', $mpvDir))
-    Write-Check ($r.Code -eq 0 -and ((Get-Names $install) -join ',') -ceq 'LICENSE,README.md,VERSION,libmpv-2.dll,takt-player.exe,uninstall.ps1' -and
-        (Get-Sha $dll) -eq (Get-Sha (Join-Path $mpvDir 'libmpv-2.dll'))) 'libmpv: -LibmpvDir puts libmpv-2.dll next to the program'
-    if ($r.Code -ne 0) { Write-Output $r.Output }
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') ($places + @('-LibmpvDir', $mpvDir2))
-    Write-Check ($r.Code -eq 0 -and (Get-Sha $dll) -eq (Get-Sha (Join-Path $mpvDir2 'libmpv-2.dll')) -and -not (Get-ChildItem -LiteralPath $install -Filter '*.old')) 'libmpv: an update replaces the DLL and leaves no .old'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') ($places + @('-LibmpvDir', (Join-Path $work 'no libmpv here')))
-    Write-Check ($r.Code -ne 0 -and $r.Output -match 'no libmpv-2.dll' -and (Get-Sha $dll) -eq (Get-Sha (Join-Path $mpvDir2 'libmpv-2.dll'))) 'libmpv: a -LibmpvDir without the DLL is refused, the install is unchanged'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') $places
-    Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $dll)) 'libmpv: an install without -LibmpvDir removes the DLL of the one before'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') ($places + @('-LibmpvDir', $mpvDir))
-    $r = Invoke-Child (Join-Path $install 'uninstall.ps1') $places
-    Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $install)) 'libmpv: uninstall.ps1 removes the DLL and the folder with it'
-    $extra = Join-Path $work 'extra-mpv'
-    Copy-Item -LiteralPath $payload -Destination $extra -Recurse
-    Copy-Item -LiteralPath (Join-Path $mpvDir 'libmpv-2.dll') -Destination $extra
-    $r = Invoke-Child (Join-Path $extra 'install.ps1') @('-InstallDir', (Join-Path $work 'extra-mpv-install'), '-StartMenuDir', $startMenu, '-RegistryRoot', $regRoot, '-AllowElevated')
-    Write-Check ($r.Code -ne 0 -and $r.Output -match 'libmpv-2.dll' -and -not (Test-Path -LiteralPath (Join-Path $work 'extra-mpv-install'))) 'libmpv: a payload (zip) with the DLL in it is still refused'
-
-    $startMenu = Join-Path $work 'refuse-startmenu'
-    $foreign = Join-Path $work 'foreign'
-    New-Item -ItemType Directory -Force -Path $foreign | Out-Null
-    Set-Content -LiteralPath (Join-Path $foreign 'notes.txt') -Value 'mine'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') @('-InstallDir', $foreign, '-StartMenuDir', $startMenu, '-RegistryRoot', $regRoot, '-AllowElevated')
-    Write-Check ($r.Code -ne 0 -and $r.Output -match 'no takt install' -and (Get-Names $foreign).Count -eq 1) 'a folder of somebody else is refused and left alone'
-    $extra = Join-Path $work 'extra'
-    Copy-Item -LiteralPath $payload -Destination $extra -Recurse
-    Set-Content -LiteralPath (Join-Path $extra 'evil.dll') -Value 'x'
-    $r = Invoke-Child (Join-Path $extra 'install.ps1') @('-InstallDir', (Join-Path $work 'extra-install'), '-StartMenuDir', $startMenu, '-RegistryRoot', $regRoot, '-AllowElevated')
-    Write-Check ($r.Code -ne 0 -and $r.Output -match 'evil.dll' -and -not (Test-Path -LiteralPath (Join-Path $work 'extra-install'))) 'a payload with a file that is no release is refused'
-    $r = Invoke-Child (Join-Path $payload 'install.ps1') @('-InstallDir', (Join-Path $work 'hklm'), '-StartMenuDir', $startMenu, '-RegistryRoot', 'HKLM:\Software\x', '-AllowElevated')
-    Write-Check ($r.Code -ne 0 -and $r.Output -match 'below HKCU') 'a registry root outside HKCU is refused'
-    $savedClaude = $env:CLAUDECODE
-    $env:CLAUDECODE = '1'
-    $refused = $false
-    try { $null = & (Join-Path $payload 'install.ps1') -InstallDir (Join-Path $work 'claude') -StartMenuDir $startMenu -RegistryRoot $regRoot }
-    catch { $refused = $_.Exception.Message -match 'Claude session' }
-    finally { $env:CLAUDECODE = $savedClaude }
-    Write-Check $refused 'a Claude session is refused'
-
-    # The entry of Settings > Apps, run as it stands: the real player removes its install.
     if (-not $AppExe -and $BuildDir) { $AppExe = Join-Path $BuildDir 'takt-player.exe' }
     if (-not $AppExe) {
-        Write-Host 'skip  the entry of Settings > Apps run by the program itself (no -AppExe, no -BuildDir)'
+        Write-Host 'skip  the install and the uninstall, which the player itself does (no -AppExe, no -BuildDir)'
     }
     else {
         if (-not (Test-Path -LiteralPath $AppExe -PathType Leaf)) { throw "test-release.ps1: no such program: $AppExe" }
         $script:appTemp = Join-Path $work 'app temp'
         New-Item -ItemType Directory -Path $script:appTemp | Out-Null
-        $install = Join-Path $work 'entry install\takt\bin'
-        $startMenu = Join-Path $work 'entry startmenu'
-        $desktop = Join-Path $work 'entry desktop'
-        $places = @('-InstallDir', $install, '-StartMenuDir', $startMenu, '-DesktopDir', $desktop, '-RegistryRoot', $regRoot, '-AllowElevated', '-DesktopShortcut')
+        $install = Join-Path $work 'the install\takt\bin'
+        $startMenu = Join-Path $work 'the startmenu'
+        $desktop = Join-Path $work 'the desktop'
+        $menuAndKey = "--start-menu-dir `"$startMenu`" --desktop-dir `"$desktop`" --registry-root `"$regRoot`""
+        $places = "--install-dir `"$install`" $menuAndKey"
+        # The zip with the real player in it.
         $real = Join-Path $work 'real payload'
         Copy-Item -LiteralPath $payload -Destination $real -Recurse
         Copy-Item -LiteralPath $AppExe -Destination (Join-Path $real 'takt-player.exe') -Force
-        $r = Invoke-Child (Join-Path $real 'install.ps1') $places
-        Write-Check ($r.Code -eq 0) 'entry: an install with the real player'
-        if ($r.Code -ne 0) { Write-Output $r.Output }
+        $setup = Join-Path $real 'takt-player.exe'
         $app = Join-Path $install 'takt-player.exe'
         $key = "$regRoot\Microsoft\Windows\CurrentVersion\Uninstall\takt"
-        $command = [string](Get-ItemProperty -LiteralPath $key).UninstallString
-        $files = 'LICENSE,README.md,VERSION,takt-player.exe,uninstall.ps1'
+        $files = 'LICENSE,README.md,VERSION,takt-player.exe'
 
-        # Refused before anything goes: a player that runs from the install (the measuring loop, without a
-        # window and without a sound device), a registry root of another hive.
+        # Over an install of the time of the scripts, with an uninstall.ps1 that somebody changed: it is not one an
+        # install had, so it stays and is named.
+        New-Item -ItemType Directory -Path $install | Out-Null
+        foreach ($name in 'takt-player.exe', 'LICENSE', 'README.md', 'VERSION', 'uninstall.ps1', 'libmpv-2.dll') { Set-Content -LiteralPath (Join-Path $install $name) -Value 'old' }
+        $r = Invoke-Player $setup "--install --desktop-shortcut $places"
+        Write-Check ($r.Code -eq 0) 'install: the player in the unpacked zip installs it, over an older install'
+        if ($r.Code -ne 0) { Write-Output $r.Output }
+        Write-Check ((Test-Path -LiteralPath (Join-Path $install 'uninstall.ps1')) -and $r.Output -match 'kept .*uninstall\.ps1') 'install: an uninstall.ps1 that no install had stays, and is named'
+        Remove-Item -LiteralPath (Join-Path $install 'uninstall.ps1')
+        Write-Check (((Get-Names $install) -join ',') -ceq $files) 'install: the folder then holds exactly the zip, without the libmpv of the older one'
+        Write-Check ((Get-Sha $app) -eq (Get-Sha $AppExe)) 'install: and the player of the zip'
+        $wsh = New-Object -ComObject WScript.Shell
+        foreach ($linkDir in $startMenu, $desktop) {
+            $lnk = Join-Path $linkDir 'Takt.lnk'
+            # The shell may answer with the long form of a temp folder that is named in 8.3 form.
+            $target = if (Test-Path -LiteralPath $lnk) { $wsh.CreateShortcut($lnk).TargetPath } else { '' }
+            Write-Check ($target -and (Test-Path -LiteralPath $target) -and (Get-Item -LiteralPath $target).FullName -ieq (Get-Item -LiteralPath $app).FullName) "install: $(Split-Path -Leaf $linkDir) has Takt.lnk, which starts the installed player"
+        }
+        $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        $entryCommand = "`"$app`" --uninstall $menuAndKey"
+        Write-Check ($null -ne $entry -and $entry.DisplayVersion -ceq "$version+0123456" -and $entry.UninstallString -ceq $entryCommand) 'install: the Settings > Apps entry names the version, and its command is the installed player with --uninstall and the places of this install'
+        if ($null -ne $entry -and $entry.UninstallString -cne $entryCommand) { Write-Output "  it says: $($entry.UninstallString)" }
+        $problems = @(Test-UninstallEntry -RegistryRoot $regRoot -Name 'takt' -DisplayName 'Takt' -Version "$version+0123456" `
+                -InstallDir $install -App $app -StartMenuDir $startMenu -DesktopDir $desktop)
+        Write-Check ($problems.Count -eq 0) 'install: the entry is the one of the release kit, and names no PowerShell, no shell and no script'
+        if ($problems.Count) { $problems | ForEach-Object { Write-Output "  $_" } }
+        $command = [string]$entry.UninstallString
+
+        # What an install refuses, before it writes anything.
+        $r = Invoke-Player $app "--install $places"
+        Write-Check ($r.Code -ne 0 -and $r.Output -match 'from the unpacked zip') 'install: the installed player does not install itself'
+        $foreign = Join-Path $work 'foreign'
+        New-Item -ItemType Directory -Path $foreign | Out-Null
+        Set-Content -LiteralPath (Join-Path $foreign 'notes.txt') -Value 'mine'
+        $r = Invoke-Player $setup "--install --install-dir `"$foreign`" $menuAndKey"
+        Write-Check ($r.Code -ne 0 -and $r.Output -match 'no takt install' -and (Get-Names $foreign).Count -eq 1) 'install: a folder of somebody else is refused and left alone'
+        $new = Join-Path $work 'not made'
+        $r = Invoke-Player $setup "--install --install-dir `"$new`" --start-menu-dir `"$startMenu`" --registry-root `"HKLM:\Software\x`""
+        Write-Check ($r.Code -ne 0 -and $r.Output -match 'below HKCU' -and -not (Test-Path -LiteralPath $new)) 'install: a registry root outside HKCU is refused'
+        foreach ($extra in 'install.ps1', 'libmpv-2.dll') {
+            $file = Join-Path $real $extra
+            Set-Content -LiteralPath $file -Value 'x'
+            $r = Invoke-Player $setup "--install --install-dir `"$new`" $menuAndKey"
+            Write-Check ($r.Code -ne 0 -and $r.Output -match [regex]::Escape($extra) -and -not (Test-Path -LiteralPath $new)) "install: a zip with $extra in it is refused"
+            if ($extra -ceq 'libmpv-2.dll') {
+                $r = Invoke-Player $setup "--install --with-libmpv --install-dir `"$new`" $menuAndKey"
+                Write-Check ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $new $extra))) 'install: --with-libmpv puts it next to the player'
+                $r = Invoke-Entry ([string](Get-ItemProperty -LiteralPath $key).UninstallString)
+                Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $new)) 'install: and the uninstall takes it away again'
+                if ($r.Code -ne 0) { Write-Output $r.Output }
+            }
+            Remove-Item -LiteralPath $file
+        }
+        $savedClaude = $env:CLAUDECODE
+        $savedPreference = $ErrorActionPreference
+        try {
+            $env:CLAUDECODE = '1'
+            $ErrorActionPreference = 'Continue'
+            $text = & $setup --install --install-dir $new --start-menu-dir $startMenu --registry-root $regRoot --allow-elevated 2>&1 | Out-String
+            $code = $LASTEXITCODE
+        }
+        finally {
+            $env:CLAUDECODE = $savedClaude
+            $ErrorActionPreference = $savedPreference
+        }
+        Write-Check ($code -ne 0 -and $text -match 'Claude session' -and -not (Test-Path -LiteralPath $new)) 'install: a Claude session is refused'
+
+        # The player runs from the install (the measuring loop, without a window and without a sound device): an
+        # update goes over it, the removal is refused.
         $savedAudio = $env:TAKT_AUDIO
         $env:TAKT_AUDIO = 'sim'
         try { $running = Start-Process -FilePath $app -ArgumentList '--headless', '--seconds', '60' -WindowStyle Hidden -PassThru }
@@ -286,17 +268,22 @@ try {
             $r = Invoke-Entry $command
             Write-Check ($r.Code -ne 0 -and $r.Output -match 'running from' -and $r.Output -match "PID $($running.Id)" -and ((Get-Names $install) -join ',') -ceq $files) 'entry: refused while the player runs from the install, with its PID, and nothing goes'
             if ($r.Code -eq 0 -or $r.Output -notmatch 'running from') { Write-Output $r.Output }
+            $r = Invoke-Player $setup "--install --desktop-shortcut $places"
+            Write-Check ($r.Code -eq 0 -and $r.Output -match 'until you close it' -and -not $running.HasExited) 'install: an update goes over a player that runs, and says so'
+            if ($r.Code -ne 0) { Write-Output $r.Output }
         }
         finally {
             Stop-Process -Id $running.Id -Force -ErrorAction SilentlyContinue
             $running.WaitForExit(5000) | Out-Null
         }
         Start-Sleep -Milliseconds 300
+        $r = Invoke-Player $setup "--install --desktop-shortcut $places"
+        Write-Check ($r.Code -eq 0 -and ((Get-Names $install) -join ',') -ceq $files) 'install: the next update leaves no .old'
         $r = Invoke-Entry "`"$app`" --uninstall --start-menu-dir `"$startMenu`" --desktop-dir `"$desktop`" --registry-root `"HKLM:\Software\x`""
         Write-Check ($r.Code -ne 0 -and $r.Output -match 'below HKCU' -and ((Get-Names $install) -join ',') -ceq $files) 'entry: a registry root outside HKCU is refused'
 
         # A shortcut that leads elsewhere is not of this install and stays.
-        $foreignLink = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $startMenu 'Takt.lnk'))
+        $foreignLink = $wsh.CreateShortcut((Join-Path $startMenu 'Takt.lnk'))
         $foreignLink.TargetPath = Join-Path $env:SystemRoot 'System32\cmd.exe'
         $foreignLink.Save()
         $r = Invoke-Entry $command
@@ -307,18 +294,18 @@ try {
 
         # The whole of it: files with the rest of a cut short install, both shortcuts, the entry; and the
         # program itself, which is moved to the temp folder.
-        $r = Invoke-Child (Join-Path $real 'install.ps1') $places
+        $r = Invoke-Player $setup "--install --desktop-shortcut $places"
         Set-Content -LiteralPath (Join-Path $install 'README.md.new') -Value 'cut short'
         # The DLL of an install from the checkout goes with it (PRODUCT.files of src/uninstall.rs).
         Set-Content -LiteralPath (Join-Path $install 'libmpv-2.dll') -Value 'libmpv'
         Get-ChildItem -LiteralPath $script:appTemp -Force | Remove-Item -Force
         Set-Content -LiteralPath (Join-Path $script:appTemp 'takt-player-removed-1.exe') -Value 'left by an earlier removal'
         $r = Invoke-Entry ([string](Get-ItemProperty -LiteralPath $key).UninstallString)
-        Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $work 'entry install\takt')) -and -not (Test-Path -LiteralPath (Join-Path $startMenu 'Takt.lnk')) -and
+        Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $work 'the install\takt')) -and -not (Test-Path -LiteralPath (Join-Path $startMenu 'Takt.lnk')) -and
             -not (Test-Path -LiteralPath (Join-Path $desktop 'Takt.lnk'))) 'entry: removes it all: the files, the folder the installer made, both shortcuts'
         if ($r.Code -ne 0) { Write-Output $r.Output }
         Write-Check (-not (Test-Path -LiteralPath $key)) 'entry: and the Settings > Apps entry itself'
-        $moved = @(Get-ChildItem -LiteralPath $script:appTemp -Force)
+        $moved = @(Get-ChildItem -LiteralPath $script:appTemp -Force | Where-Object { $_.Name -like 'takt-player-removed-*' })
         Write-Check ($moved.Count -eq 1 -and $moved[0].Name -match '^takt-player-removed-[0-9]+\.exe$' -and $moved[0].Name -ne 'takt-player-removed-1.exe' -and (Get-Sha $moved[0].FullName) -eq (Get-Sha $AppExe)) 'entry: the program moved itself to the temp folder (it cannot delete its own file) and took the one an earlier removal left'
         if ($moved.Count -ne 1) { Write-Output "  the temp folder holds: $(($moved | ForEach-Object { $_.Name }) -join ', ')" }
         Write-Check ($r.Output -match 'removed the Settings > Apps entry' -and $r.Output -match 'were not touched') 'entry: says what it removed and what stays'
@@ -328,9 +315,32 @@ try {
         New-Item -ItemType Directory -Path $loose | Out-Null
         Copy-Item -LiteralPath $AppExe -Destination (Join-Path $loose 'takt-player.exe')
         Set-Content -LiteralPath (Join-Path $loose 'README.md') -Value 'mine'
-        $r = Invoke-Entry "`"$(Join-Path $loose 'takt-player.exe')`" --uninstall --start-menu-dir `"$startMenu`" --desktop-dir `"$desktop`" --registry-root `"$regRoot`""
+        $r = Invoke-Entry "`"$(Join-Path $loose 'takt-player.exe')`" --uninstall $menuAndKey"
         Write-Check ($r.Code -ne 0 -and $r.Output -match 'not an install of takt' -and ((Get-Names $loose) -join ',') -ceq 'README.md,takt-player.exe') 'entry: the program in a folder that is no install removes nothing'
         if ($r.Code -eq 0) { Write-Output $r.Output }
+
+        # From the checkout, under Windows PowerShell 5.1: build-install.ps1 with a build that is there, uninstall.ps1.
+        # The places come from the environment, as neither script takes them all.
+        $built = Join-Path $work 'built'
+        New-Item -ItemType Directory -Path $built | Out-Null
+        Copy-Item -LiteralPath $AppExe -Destination (Join-Path $built 'takt-player.exe')
+        $values = @{ TAKT_INSTALL_DIR = $install; TAKT_START_MENU_DIR = $startMenu; TAKT_DESKTOP_DIR = $desktop; TAKT_REGISTRY_ROOT = $regRoot; TAKT_LIBMPV_DIR = $null }
+        $saved = @{}
+        foreach ($name in $values.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            foreach ($name in $values.Keys) { [Environment]::SetEnvironmentVariable($name, $values[$name]) }
+            $r = Invoke-Child (Join-Path $PSScriptRoot 'build-install.ps1') @('-BuildDir', $built, '-AllowElevated') 'powershell'
+            Write-Check ($r.Code -eq 0 -and ((Get-Names $install) -join ',') -ceq $files -and (Test-Path -LiteralPath $key)) 'checkout: build-install.ps1 installs a build that is there'
+            if ($r.Code -ne 0) { Write-Output $r.Output }
+            $r = Invoke-Child (Join-Path $PSScriptRoot 'uninstall.ps1') @('-AllowElevated') 'powershell'
+            Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $key)) 'checkout: uninstall.ps1 removes it'
+            if ($r.Code -ne 0) { Write-Output $r.Output }
+            $r = Invoke-Child (Join-Path $PSScriptRoot 'uninstall.ps1') @() 'powershell'
+            Write-Check ($r.Code -eq 0 -and $r.Output -match 'nothing to remove') 'checkout: a second run finds nothing and says so'
+        }
+        finally {
+            foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
     }
 
     if ($Zip) {

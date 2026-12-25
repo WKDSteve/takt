@@ -62,6 +62,8 @@ serde_json = "1"
 # pins the commit. Zone 2 only: the zone 1 crates never see it.
 # The version is the one the kit's crates carry (the tag is the version); named so cargo deny sees no wildcard.
 appkit-uninstall = { git = "https://github.com/WKDSteve/appkit", tag = "v0.118.0", version = "0.0.0" }
+# `takt-player --install`, its counterpart (src/install.rs), of the same kit and tag.
+appkit-install = { git = "https://github.com/WKDSteve/appkit", tag = "v0.118.0", version = "0.0.0" }
 
 [lints]
 workspace = true

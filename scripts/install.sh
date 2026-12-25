@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Install takt for the current user (Linux, macOS), without administrator rights. The counterpart of
-# install.ps1; it installs the folder it sits in (the unpacked takt-<platform>.tar.gz).
+# Install takt for the current user (Linux, macOS), without administrator rights. On Windows the
+# player installs itself (takt-player.exe --install). It installs the folder it sits in (the
+# unpacked takt-<platform>.tar.gz).
 #
 #   ./install.sh [--no-desktop-entry] [--allow-root]
 #

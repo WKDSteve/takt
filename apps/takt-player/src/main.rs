@@ -19,8 +19,10 @@
 //! menu it opens no console window next to the player. Started from a
 //! terminal it writes there all the same (`console`).
 //!
-//! `takt-player --uninstall` (Windows) removes the install the program is
-//! part of; it is what the entry in Settings > Apps runs (`uninstall`).
+//! `takt-player --install` (Windows) installs the unpacked release the program
+//! lies in (`install`). `takt-player --uninstall` (Windows) removes the install
+//! the program is part of; it is what the entry in Settings > Apps runs
+//! (`uninstall`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
@@ -34,8 +36,14 @@ mod console;
 mod cut;
 mod diagnostics;
 mod headless;
+#[cfg(windows)]
+mod install;
+#[cfg(windows)]
+mod install_sys;
 #[cfg(takt_libmpv)]
 mod mpv;
+#[cfg(windows)]
+mod old_script;
 mod palette;
 mod playlist;
 mod refresh;
@@ -84,6 +92,15 @@ fn main() -> ExitCode {
     console::attach_parent();
     // A panic also goes to the log, and without a console into a message window (`startlog`).
     startlog::install_panic_hook();
+    // `--install`, as the first argument: the player puts the release it lies in in place, in this
+    // process (`install`).
+    #[cfg(windows)]
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|arg| arg == "--install")
+    {
+        return install::run(std::env::args().skip(2));
+    }
     // `--uninstall`: the entry in Settings > Apps. The program removes its own install, in this
     // process and with a question in a window (`uninstall`).
     #[cfg(windows)]
