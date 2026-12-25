@@ -4,4 +4,4 @@
 //! itself is `takt_ai::fuzzing`, where the ordinary tests run it too.
 #![no_main]
 
-libfuzzer_sys::fuzz_target!(|data: &[u8]| takt_ai::fuzzing::read_untrusted(data));
+libfuzzer_sys::fuzz_target!(|data: &[u8]| takt_ai::fuzzing::read_untrusted_gone(data));
