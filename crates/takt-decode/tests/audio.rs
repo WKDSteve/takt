@@ -21,6 +21,8 @@ fn options() -> AudioOptions {
     // A machine that runs every test at once may take longer than a second to end a process;
     // the tests ask for the exit code of a helper that left by itself.
     options.limits.exit_grace = std::time::Duration::from_secs(20);
+    // Nor is it to matter how long such a machine takes to start one.
+    options.limits.handshake = std::time::Duration::from_secs(60);
     options
 }
 
@@ -331,6 +333,7 @@ mod with_ffmpeg {
         );
         let mut options = takt_demux::Options::new(helper);
         options.limits.exit_grace = Duration::from_secs(20);
+        options.limits.handshake = Duration::from_secs(60);
         options
     }
 
