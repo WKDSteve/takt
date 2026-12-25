@@ -10,27 +10,30 @@ The player does play files, with sound, when it is built from a checkout with li
 1. Get the source (<https://github.com/WKDSteve/takt>) and a libmpv development archive, and set
    `TAKT_LIBMPV_DIR` to its folder as `docs/BUILD.md` describes.
 2. `scripts\build-install.ps1` builds and installs that player the same way this zip does.
-3. Put the folder with `libmpv-2.dll` on the `PATH` (or the DLL next to the installed
-   `takt-player.exe`): the install does not copy it.
+
+The install puts `libmpv-2.dll` next to the installed `takt-player.exe`; nothing has to be on the `PATH`.
 
 For private machines only: not for a managed work machine.
 
 ## Install
 
-1. Check the zip against `SHA256SUMS`: `(Get-FileHash takt-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()`.
-2. `Unblock-File takt-windows-x86_64.zip`, then unpack it into a new, empty folder.
-3. In that folder: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
-   (add `-DesktopShortcut` for a link on the desktop).
+1. Download `takt-windows-x86_64.zip` and `SHA256SUMS` in your browser and compare the checksum:
+   `(Get-FileHash takt-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()` must be the one in that file.
+2. Unpack the zip in Explorer into a new, empty folder.
+3. In a normal (not elevated) PowerShell in that folder: `.\takt-player.exe --install | Out-Host`
+   (add `--desktop-shortcut` before the `|` for a link on the desktop; the pipe only makes PowerShell wait).
 
 It installs for the current user into `%LOCALAPPDATA%\takt\bin`, makes the Start menu entry
 "Takt" and an entry in *Settings > Apps*, whose version is `<version>+<short commit>`. No
-administrator rights. Windows (SmartScreen) may ask before the first start: the program is unsigned.
+administrator rights. Windows (SmartScreen) may ask before the first start, which is the install: the
+program is unsigned ("More info", then "Run anyway").
 
 ## Remove
 
 *Settings > Apps > Takt > Uninstall*: the player removes its own install
 (`takt-player.exe --uninstall`). It asks first, in a window; no PowerShell and no console window
-opens. From a terminal `%LOCALAPPDATA%\takt\bin\uninstall.ps1` does the same.
+opens. In a terminal `takt-player.exe --uninstall --yes` in `%LOCALAPPDATA%\takt\bin` does the same without asking.
+The `uninstall.ps1` an earlier version put there goes with the next install; one you changed stays.
 
 Windows does not let a running program delete its own file, so *Settings > Apps* moves
 `takt-player.exe` into your folder for temporary files (`%TEMP%\takt-player-removed-<number>.exe`)

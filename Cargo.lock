@@ -194,6 +194,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "appkit-install"
+version = "0.0.0"
+source = "git+https://github.com/WKDSteve/appkit?tag=v0.118.0#cd1d78df1ef6361fd4670f2090742286b767f55c"
+
+[[package]]
 name = "appkit-uninstall"
 version = "0.0.0"
 source = "git+https://github.com/WKDSteve/appkit?tag=v0.118.0#cd1d78df1ef6361fd4670f2090742286b767f55c"
@@ -3084,6 +3089,7 @@ name = "takt-player"
 version = "0.0.1"
 dependencies = [
  "appkit-check-start",
+ "appkit-install",
  "appkit-uninstall",
  "assert_no_alloc",
  "audio_thread_priority",

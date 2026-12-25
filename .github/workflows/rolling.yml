@@ -4,7 +4,7 @@
 # on the pre-release `latest`, whose file is replaced each time. It is for looking at the newest state,
 # not a release: no version tag, not signed. A release (v0.1.0) comes with Gate 0 (rule NREL-07).
 #
-#   takt-windows-x86_64.zip   takt-player.exe, install.ps1, uninstall.ps1, LICENSE, README.md, VERSION;
+#   takt-windows-x86_64.zip   takt-player.exe (which installs itself), LICENSE, README.md, VERSION;
 #                             VERSION says <version>+<short commit>, which the install shows in Settings > Apps
 #   takt-linux-x86_64.tar.gz  takt-player, install.sh, uninstall.sh, LICENSE, README.md, VERSION
 #   takt-macos-aarch64.tar.gz the same for macOS (Apple silicon); built, never started on a real Mac

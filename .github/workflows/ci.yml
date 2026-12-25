@@ -131,10 +131,9 @@ jobs:
         env:
           TAKT_GPU_TESTS: "1"
           TAKT_GPU_ADAPTER: fallback
-      # Packing, install and uninstall of the rolling zip, with a stand-in program and throw-away places; and
-      # the entry of Settings > Apps, which is the player itself (takt-player --uninstall): the build of this
-      # job removes a temp install with it.
-      - name: Install-Skripte und Deinstallation durch das Programm (Windows)
+      # Packing of the rolling zip; then the build of this job installs itself from it into throw-away places
+      # (takt-player --install) and removes itself again, as the entry in Settings > Apps does (--uninstall).
+      - name: Zip, Installation und Deinstallation durch das Programm (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -171,6 +170,9 @@ jobs:
       - name: Test des Steuerzeichen-Guards
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_check_control_chars.py"
+      - name: Installationsseiten ohne Bypass und Unblock-File (NREL-19)
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts -p "test_install_pages.py"
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py

@@ -1,8 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Remove the takt that install.sh installed for the current user (Linux, macOS). The counterpart of
-# uninstall.ps1. Run from the installed copy (<data folder>/uninstall.sh) it removes the places the install
+# Remove the takt that install.sh installed for the current user (Linux, macOS). On Windows the
+# player removes itself (takt-player.exe --uninstall). Run from the installed copy (<data
+# folder>/uninstall.sh) it removes the places the install
 # wrote down (the file `paths` beside it); run from the unpacked archive it reads the `paths` of an install in the
 # data folder (TAKT_DATA_DIR or the default), and only without one does it remove the default places.
 # It removes only what install.sh put there: the program, the menu entry, VERSION, uninstall.sh and paths, and

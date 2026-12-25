@@ -4,12 +4,13 @@
 Pack the rolling zip of takt from a prebuilt program: takt-windows-x86_64.zip and SHA256SUMS.
 
 .DESCRIPTION
-Nothing is built here. The zip holds, in one folder, exactly what scripts\install.ps1 installs:
+Nothing is built here. The zip holds, in one folder, exactly what "takt-player.exe --install" installs:
 
-  takt-player.exe     the player (with its icon compiled in)
-  install.ps1         installs this zip's content for the current user
-  uninstall-entry.ps1 (the Settings > Apps entry install.ps1 writes; appkit's release kit),
-  uninstall.ps1, LICENSE (GPL-3.0-or-later), README.md (how to install), VERSION
+  takt-player.exe     the player (with its icon compiled in), which installs and removes itself
+  LICENSE (GPL-3.0-or-later), README.md (how to install), VERSION
+
+No script is in it: one would need the execution policy turned off, which an endpoint protection reads
+as an attack.
 
 VERSION says <version of takt-player>+<short commit>. The zip is reproducible: entries sorted, a fixed
 timestamp. SHA256SUMS ("<hash>  <file>") is written next to it for a local check; the publish action
@@ -18,8 +19,8 @@ of appkit's release-kit makes the one of the pre-release.
 A versioned release (a tag, release.yml) comes with Gate 0 (`v0.1.0`); until then there is only the
 rolling build.
 
-build-install.ps1 uses -StageDir and -NoZip: it stages the same folder from a fresh build and hands it
-to install.ps1, so the checkout install and the zip install are one code path.
+build-install.ps1 uses -StageDir and -NoZip: it stages the same folder from a fresh build and starts
+the player in it with --install, so the checkout install and the zip install are one code path.
 
 .PARAMETER BuildDir
 The folder with takt-player.exe (default target\release of this checkout).
@@ -90,12 +91,9 @@ else {
 try {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'takt-player.exe') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1') -Destination (Join-Path $stage 'install.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall.ps1') -Destination (Join-Path $stage 'uninstall.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall-entry.ps1') -Destination (Join-Path $stage 'uninstall-entry.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $root 'LICENSES\GPL-3.0-or-later.txt') -Destination (Join-Path $stage 'LICENSE') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release-readme.md') -Destination (Join-Path $stage 'README.md') -Force
-    # LF and no BOM: it is read by install.ps1 and by people.
+    # LF and no BOM: it is read by the install and by people.
     [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), "$label`n", (New-Object Text.UTF8Encoding($false)))
 
     if ($NoZip) {
