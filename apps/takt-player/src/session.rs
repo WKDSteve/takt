@@ -149,7 +149,32 @@ fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
     }
     // The session fetches the sound (`Own::pump_sound`).
     options.sound = true;
+    if pump_is_raised(std::env::var("TAKT_PUMP_PRIORITY").ok().as_deref()) {
+        options.pump_around = Some(raised_pump);
+    }
     Ok(options)
+}
+
+/// Whether the pump of the own pipeline asks for real-time priority: always, unless the
+/// environment says `TAKT_PUMP_PRIORITY=normal` (for a measurement of the difference).
+///
+/// The thread hands the pictures to the render thread, which has that priority: next to
+/// twelve busy processes a 1080p60 film lost 120 pictures a minute with it and 588 without
+/// (`docs/reviews/phase-1.md`, „Timing und CPU-Last der eigenen Pipeline“).
+fn pump_is_raised(asked: Option<&str>) -> bool {
+    !asked.is_some_and(|value| value.eq_ignore_ascii_case("normal"))
+}
+
+/// Runs the pump of the own pipeline with real-time priority and gives the priority back
+/// when its work has ended. Only Windows grants it (`crate::ui::raise_priority` says why);
+/// elsewhere the work runs as it is.
+fn raised_pump(work: &mut dyn FnMut()) {
+    let raised = crate::ui::raise_priority(std::env::consts::OS);
+    work();
+    if let Ok(handle) = raised {
+        // The thread ends here; a failed demotion changes nothing for it.
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
+    }
 }
 
 /// Packets of pictures the own pipeline may keep in a test (`BackendOptions::held_pictures`);
@@ -594,6 +619,16 @@ impl Session {
     #[must_use]
     pub fn silent(time: Arc<SystemMonotonic>) -> Self {
         Self::start(time, true)
+    }
+
+    /// A session of the own pipeline without any output device, whatever the environment
+    /// says: the measuring run (`--headless --own`). The sound of a file is decoded and
+    /// paced by the simulated sound path, and nothing is heard.
+    #[must_use]
+    pub fn measuring(time: Arc<SystemMonotonic>) -> Self {
+        let mut session = Self::start(time, true);
+        session.pipeline = Pipeline::Own;
+        session
     }
 
     fn start(time: Arc<SystemMonotonic>, silent: bool) -> Self {
@@ -1684,6 +1719,22 @@ fn own_colour_note(color: takt_core::ColorDescription, detail: takt_core::ColorD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pump_asks_for_real_time_priority_unless_told_not_to() {
+        assert!(pump_is_raised(None));
+        assert!(pump_is_raised(Some("")));
+        assert!(pump_is_raised(Some("rt")));
+        assert!(!pump_is_raised(Some("normal")));
+        assert!(!pump_is_raised(Some("NORMAL")));
+        // What the session asks the backend for follows it.
+        let asked = std::env::var("TAKT_PUMP_PRIORITY").ok();
+        let options = own_options(Some(Path::new("nowhere"))).unwrap();
+        assert_eq!(
+            options.pump_around.is_some(),
+            pump_is_raised(asked.as_deref())
+        );
+    }
 
     /// A session that opens no output device.
     fn session() -> Session {

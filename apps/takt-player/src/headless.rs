@@ -8,7 +8,9 @@
 //! rate of the simulated display and the length of the run; the A/B protocol
 //! of `docs/reviews/phase-0.md` (`scripts/ab-measure.py`) reads the last
 //! line, `takt-ab key=value ...`. `--mpv SOURCE` measures libmpv on a file
-//! instead (`crate::mpv`), in a build that links it.
+//! instead (`crate::mpv`), in a build that links it, and `--own FILE` the own
+//! pipeline (demux and decode helpers, the session of the window) on a file,
+//! without a window and without sound.
 
 // Dieses Modul formatiert ausschliesslich Messwerte fuer die Ausgabe. Zeit
 // wird hier nie gerechnet, nur angezeigt — deshalb ist Gleitkomma erlaubt.
@@ -47,6 +49,9 @@ pub struct Options {
     /// (`video-timing-offset`), at most a tenth of a second. Without the
     /// option the backend takes half the display period.
     pub mpv_early_micros: Option<u32>,
+    /// `--own FILE`: measure the own pipeline on this file instead of the
+    /// test source; `--fps` is then the rate of the file.
+    pub own: Option<String>,
 }
 
 impl Default for Options {
@@ -57,6 +62,7 @@ impl Default for Options {
             seconds: 3,
             mpv: None,
             mpv_early_micros: None,
+            own: None,
         }
     }
 }
@@ -82,6 +88,7 @@ impl Options {
                 "--fps" => options.fps = rate(arg, value()?)?,
                 "--hz" => options.hz = rate(arg, value()?)?,
                 "--mpv" => options.mpv = Some(value()?.to_owned()),
+                "--own" => options.own = Some(value()?.to_owned()),
                 "--mpv-early" => {
                     let text = value()?;
                     let micros = text
@@ -192,13 +199,177 @@ fn rate(option: &str, text: &str) -> Result<Rational, String> {
 /// A text for the user when `--mpv` cannot be measured: a build without
 /// libmpv, or a source mpv does not play.
 pub fn run(options: &Options) -> Result<(), String> {
-    match &options.mpv {
-        Some(source) => run_mpv(source, options),
-        None => {
+    match (&options.own, &options.mpv) {
+        (Some(_), Some(_)) => Err("--own and --mpv: one run measures one path".to_owned()),
+        (Some(source), None) => run_own(source, options),
+        (None, Some(source)) => run_mpv(source, options),
+        (None, None) => {
             run_null(options);
             Ok(())
         }
     }
+}
+
+/// How long the own pipeline has to open a file in a measuring run.
+const OWN_OPEN: Duration = Duration::from_secs(30);
+/// The start of a run that is left out of the errors: the clock and the
+/// first frames settle (`crate::mpv` leaves out the same).
+const OWN_SETTLE: Duration = Duration::from_secs(1);
+
+/// What a run of the own pipeline measured.
+#[derive(Debug, Default)]
+struct OwnReport {
+    /// Passes of the simulated display.
+    passes: u64,
+    /// Passes with a new frame.
+    shown: u64,
+    /// Passes without a new frame.
+    repeated: u64,
+    /// The clock of the session minus the timestamp of each frame handed out
+    /// after the first second, in microseconds: positive when the frame is
+    /// behind the clock.
+    errors_micros: Vec<i64>,
+    /// Wall time of the run.
+    elapsed: Duration,
+}
+
+impl OwnReport {
+    /// The magnitudes of the errors, sorted.
+    fn magnitudes(&self) -> Vec<u64> {
+        let mut all: Vec<u64> = self
+            .errors_micros
+            .iter()
+            .map(|e| e.unsigned_abs())
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Mean of the error magnitudes in microseconds, `None` without a frame.
+    fn mean_abs_micros(&self) -> Option<u64> {
+        let all = self.magnitudes();
+        let count = u64::try_from(all.len()).ok().filter(|&n| n > 0)?;
+        let sum: u128 = all.iter().map(|&e| u128::from(e)).sum();
+        u64::try_from(sum / u128::from(count)).ok()
+    }
+
+    /// The error magnitude that `num / den` of the frames stay at or below.
+    fn quantile_abs_micros(&self, num: usize, den: usize) -> Option<u64> {
+        let all = self.magnitudes();
+        let last = all.len().checked_sub(1)?;
+        // The smallest rank that covers the share, counted from one.
+        let rank = (all.len() * num).div_ceil(den.max(1)).max(1);
+        all.get((rank - 1).min(last)).copied()
+    }
+
+    /// The latest and the earliest frame, both as magnitudes.
+    fn worst_micros(&self) -> (i64, i64) {
+        let late = self.errors_micros.iter().copied().max().unwrap_or(0).max(0);
+        let early = self.errors_micros.iter().copied().min().unwrap_or(0).min(0);
+        (late, early.saturating_neg())
+    }
+}
+
+/// The own pipeline on a file: the session of the window, one pass per
+/// refresh of the simulated display, no window and no output device.
+fn run_own(source: &str, options: &Options) -> Result<(), String> {
+    let mut session = crate::session::Session::measuring(Arc::new(SystemMonotonic::new()));
+    session
+        .open_file(std::path::Path::new(source))
+        .map_err(|why| format!("{source}: {why}"))?;
+    let asked = Instant::now();
+    loop {
+        match session.poll_open() {
+            Some(Ok(())) => break,
+            Some(Err(why)) => return Err(format!("{source}: {why}")),
+            None if asked.elapsed() > OWN_OPEN => {
+                return Err(format!("{source}: not open after {} s", OWN_OPEN.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let opened = asked.elapsed();
+    let period_nanos = options.display_period_nanos();
+    session.set_display_period(i64::try_from(period_nanos).ok());
+
+    // As the render thread of the window does (`crate::ui`): a loop at normal priority misses
+    // refreshes on a busy machine, and every missed one is a frame the pipeline had ready.
+    let raised = crate::ui::raise_priority(std::env::consts::OS);
+    let priority = crate::ui::priority_label(&raised);
+
+    let mut report = OwnReport::default();
+    let length = Duration::from_secs(u64::try_from(options.seconds).unwrap_or(0));
+    let started = Instant::now();
+    while started.elapsed() < length {
+        let frame = session.next_frame().map_err(|e| format!("{source}: {e}"))?;
+        match frame {
+            Some(frame) => {
+                report.shown += 1;
+                // Positive: the frame comes after its time on the clock.
+                let error = -session.clock().until_nanos(frame.get().meta().pts) / 1_000;
+                if started.elapsed() >= OWN_SETTLE {
+                    report.errors_micros.push(error);
+                }
+            }
+            None if session.is_eof() => break,
+            None => report.repeated += 1,
+        }
+        report.passes += 1;
+        std::thread::sleep(until_next_refresh(started.elapsed(), period_nanos));
+    }
+    report.elapsed = started.elapsed();
+    if let Ok(handle) = raised {
+        // The report needs no priority; a failed demotion changes nothing for it.
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
+    }
+    let stats = session.stats();
+
+    let number = |n: Option<u64>| n.map_or("-".to_owned(), |n| n.to_string());
+    let (late, early) = report.worst_micros();
+    let (fps, hz, seconds) = (options.fps, options.hz, options.seconds);
+    println!("Takt Player — eigene Pipeline (kopflos)");
+    println!("  Quelle       {source}");
+    println!("  Bild         {}", session.source_line());
+    println!("  Anzeige      {hz} Hz simuliert");
+    println!("  Audio        {}", session.audio_line());
+    println!("  geoeffnet    nach {} ms", opened.as_millis());
+    println!("  Prioritaet   {priority} (Schleife der Anzeige)");
+    println!();
+    println!("Messwerte");
+    println!("  dargestellt     {}", report.shown);
+    println!("  wiederholt      {}", report.repeated);
+    println!("  verworfen       {}", stats.dropped);
+    println!("  dekodiert       {}", stats.decoded);
+    println!(
+        "  Fehler Mittel   {} us (Uhr der Session - Zeitstempel des Frames)",
+        number(report.mean_abs_micros())
+    );
+    println!(
+        "  Fehler p99      {} us",
+        number(report.quantile_abs_micros(99, 100))
+    );
+    println!("  Fehler max spaet {late} us, frueh {early} us");
+    println!();
+    println!(
+        "takt-ab backend=own fps={fps} hz={hz} seconds={seconds} elapsed_ms={} passes={} shown={} \
+         repeated={} dropped={} decoded={} mean_us={} p99_us={} late_us={late} early_us={early} \
+         audio=sim xruns=- open_ms={} priority={}",
+        report.elapsed.as_millis(),
+        report.passes,
+        report.shown,
+        report.repeated,
+        stats.dropped,
+        stats.decoded,
+        number(report.mean_abs_micros()),
+        number(report.quantile_abs_micros(99, 100)),
+        opened.as_millis(),
+        if priority == "real time" {
+            "rt"
+        } else {
+            "normal"
+        },
+    );
+    Ok(())
 }
 
 #[cfg(takt_libmpv)]
@@ -500,6 +671,42 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    #[test]
+    fn the_own_pipeline_is_measured_on_a_file_and_never_together_with_mpv() {
+        let options =
+            Options::parse(&args(&["takt-player", "--headless", "--own", "a.mkv"])).unwrap();
+        assert_eq!(options.own.as_deref(), Some("a.mkv"));
+        assert_eq!(options.mpv, None);
+        let both = Options::parse(&args(&["--own", "a.mkv", "--mpv", "b.mkv"])).unwrap();
+        assert_eq!(
+            run(&both),
+            Err("--own and --mpv: one run measures one path".to_owned())
+        );
+        assert!(Options::parse(&args(&["--own"])).is_err());
+        // A file that is not there ends the run with its name, not with a panic or a wait.
+        let missing = Options::parse(&args(&["--own", "no-such-file.mkv"])).unwrap();
+        assert_eq!(
+            run(&missing),
+            Err("no-such-file.mkv: no such file".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_errors_of_a_run_are_summed_up_without_rounding_a_frame_away() {
+        let report = OwnReport {
+            errors_micros: vec![-300, 100, 200, 4_000],
+            ..OwnReport::default()
+        };
+        assert_eq!(report.mean_abs_micros(), Some(1_150));
+        assert_eq!(report.quantile_abs_micros(1, 2), Some(200));
+        assert_eq!(report.quantile_abs_micros(99, 100), Some(4_000));
+        assert_eq!(report.worst_micros(), (4_000, 300));
+        let empty = OwnReport::default();
+        assert_eq!(empty.mean_abs_micros(), None);
+        assert_eq!(empty.quantile_abs_micros(99, 100), None);
+        assert_eq!(empty.worst_micros(), (0, 0));
     }
 
     #[test]

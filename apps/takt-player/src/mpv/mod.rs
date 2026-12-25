@@ -61,6 +61,8 @@ pub struct Report {
     pub dropped: u64,
     /// Wall time of the run.
     pub elapsed: Duration,
+    /// Whether the loop of the simulated display ran with real-time priority.
+    pub real_time: bool,
 }
 
 impl Report {
@@ -166,6 +168,11 @@ pub fn measure(
         ..Report::default()
     };
 
+    // As the render thread of the window does, and the run of the own pipeline it is compared
+    // with (`crate::headless`): at normal priority the loop misses refreshes on a busy machine.
+    let raised = crate::ui::raise_priority(std::env::consts::OS);
+    report.real_time = raised.is_ok();
+
     let clock = backend.clock();
     let length = Duration::from_secs(u64::try_from(seconds).unwrap_or(0));
     let started = Instant::now();
@@ -192,6 +199,10 @@ pub fn measure(
         ));
     }
     report.elapsed = started.elapsed();
+    if let Ok(handle) = raised {
+        // The report needs no priority; a failed demotion changes nothing for it.
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(handle);
+    }
     report.render = Some(backend.render_times());
     report.dropped = backend.refresh_stats().dropped;
     Ok(report)
@@ -237,7 +248,8 @@ pub fn print(source: &str, hz: Rational, seconds: i64, report: &Report) {
     println!(
         "takt-ab backend=mpv-sw fps={fps} hz={hz} seconds={seconds} elapsed_ms={} passes={} shown={} \
          repeated={} dropped={} mean_us={} p99_us={} late_us={late} early_us={early} audio={} \
-         xruns=- render_p50_us={} render_p99_us={} render_max_us={} offset_us={early_micros}",
+         xruns=- render_p50_us={} render_p99_us={} render_max_us={} offset_us={early_micros} \
+         priority={}",
         report.elapsed.as_millis(),
         report.passes,
         report.shown,
@@ -253,6 +265,7 @@ pub fn print(source: &str, hz: Rational, seconds: i64, report: &Report) {
         quantile(1, 2),
         quantile(99, 100),
         report.render_max_nanos() / 1_000,
+        if report.real_time { "rt" } else { "normal" },
     );
 }
 

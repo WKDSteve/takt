@@ -1296,7 +1296,7 @@ impl Drop for PlayerApp {
 /// without blocking gets `SIGXCPU`, which ends the process: a heavy pass of
 /// egui (a large playlist) would end the player. The feeder and the headless
 /// loop do microseconds of work per wake-up; the render thread does not.
-fn raise_priority(os: &str) -> Result<audio_thread_priority::RtPriorityHandle, String> {
+pub(crate) fn raise_priority(os: &str) -> Result<audio_thread_priority::RtPriorityHandle, String> {
     if os != "windows" {
         return Err(format!(
             "not asked under {os} (a long pass would end the process with SIGXCPU)"
@@ -1310,7 +1310,7 @@ fn raise_priority(os: &str) -> Result<audio_thread_priority::RtPriorityHandle, S
 }
 
 /// The render thread's priority in words.
-fn priority_label<T>(priority: &Result<T, String>) -> String {
+pub(crate) fn priority_label<T>(priority: &Result<T, String>) -> String {
     match priority {
         Ok(_) => "real time".to_owned(),
         Err(why) => format!("normal, {why}"),
