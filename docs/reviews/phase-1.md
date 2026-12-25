@@ -525,9 +525,9 @@ sprechen kann.
 | Welche Datei er liest | nur die geöffnete: er erbt ein Handle und bekommt keinen Pfad; gelesen wird über Callbacks, nicht über ein Protokoll von libavformat | `a_file_reaches_the_helper_as_a_handle`, `ffi.rs` (`read_cb`) |
 | Was libavformat von sich aus öffnen darf | nichts: die Protokoll-Whitelist nennt kein Protokoll, und nimmt die Bibliothek eine der beiden Whitelists nicht an, wird die Datei nicht gelesen | `ffi.rs` (`NO_PROTOCOL`, Prüfung nach `avformat_open_input`) |
 | Welche Parser laufen | eine feste Liste: Matroska, WebM, die MP4-Familie; jeder weitere Container ist eine Entscheidung | `a_container_that_is_not_on_the_list_is_refused` (eine korrekte WAVE-Datei) |
-| Eigene Prozesse starten | unter Windows nicht (Job-Objekt, höchstens ein Prozess); unter Linux und macOS nicht verhindert | `a_helper_cannot_start_a_process_of_its_own` |
+| Eigene Prozesse starten | unter Windows nicht (Job-Objekt, höchstens ein Prozess); unter Linux und macOS seit 2026-12-25 durch die Sandbox gesperrt | `a_helper_cannot_start_a_process_of_its_own`, `a_confined_helper_reaches_no_file_no_socket_and_no_program` |
 | Speicher | 2 GiB: zugesicherter Speicher unter Windows (Job-Objekt), Adressraum unter Linux (`RLIMIT_AS`); macOS setzt beides nicht durch | `the_memory_limit_refuses_a_large_allocation` |
-| Netz, übrige Dateien des Benutzers, Registry | unter Linux seit 2026-12-25 gesperrt (`no_new_privs`, Landlock, seccomp; der Hilfsprozess meldet, was gilt); unter Windows und macOS **nicht eingeschränkt**: dort läuft der Prozess mit den Rechten des Benutzers. Ein kompromittierter Hilfsprozess kann dort, was der Benutzer kann, nur nicht im Adressraum des Players | `a_confined_helper_reaches_no_file_no_socket_and_no_program`; Windows offen, siehe unten |
+| Netz, übrige Dateien des Benutzers, Registry | seit 2026-12-25 gesperrt: unter Linux mit `no_new_privs`, Landlock und seccomp, unter Windows mit einem eingeschränkten Token, niedriger Integrität und einem Job, unter macOS mit dem Sandbox-Profil für reines Rechnen. Der Hilfsprozess meldet, was gilt | `a_confined_helper_reaches_no_file_no_socket_and_no_program`; Grenzen siehe unten |
 
 **Was ein Absturz oder ein Hänger dort im Hauptprozess auslöst:** einen Fehlerwert, keinen Absturz.
 `DemuxError::Helper` nennt den Grund (beendet mit Code, Frist verpasst, Herzschlag steht, Limit überschritten,
@@ -580,7 +580,7 @@ Player linkt und lädt weder FFmpeg noch dav1d.
 | Welche Decoder laufen | eine feste Liste: `h264`, `hevc`, `vp9`, und für AV1 `libdav1d`; ein anderer Codec startet gar keinen Hilfsprozess, und der Hilfsprozess prüft die Liste selbst noch einmal | `a_stream_the_software_path_does_not_decode_starts_no_helper`, `proto::CODECS`, `av1_goes_to_dav1d_and_other_codecs_nowhere` |
 | Wie viel auf dem Weg zum Decoder liegen kann | höchstens 8 Pakete (Fenster), jedes höchstens 8 MiB: der Hilfsprozess meldet in jedem Record, wie viele Pakete er genommen hat; eine Zahl, die zurückläuft oder über das Gesendete hinausgeht, ist eine Lüge und beendet ihn | `a_helper_that_counts_packets_nobody_sent_has_lied` |
 | Speicher, eigene Prozesse, Watchdog, Ende mit dem Elternprozess | wie beim Demuxer (`takt-ipc`), Speicher 3 GiB | Tests von `takt-ipc` |
-| Netz, Dateien des Benutzers, Registry | wie beim Demuxer: unter Linux gesperrt, unter Windows und macOS **nicht eingeschränkt** | Tests von `takt-ipc`; Windows offen, siehe unten |
+| Netz, Dateien des Benutzers, Registry | wie beim Demuxer: seit 2026-12-25 unter Linux, Windows und macOS gesperrt | Tests von `takt-ipc`; Grenzen siehe unten |
 
 **Die Leseseite** (`takt_decode::intake`, dieselbe Regel wie beim Demuxer: Bytes aus einem Hilfsprozess sind fremde
 Daten):
@@ -665,7 +665,7 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 
 ### Offen
 
-1. **Sandbox des Betriebssystems: unter Linux und Windows da, unter macOS nicht.** Seit 2026-12-25 sperrt sich
+1. **Sandbox des Betriebssystems: unter Linux, Windows und macOS da.** Seit 2026-12-25 sperrt sich
    ein Hilfsprozess unter Linux selbst ein, bevor er ein fremdes Byte liest (`no_new_privs`, Landlock ohne Regel,
    seccomp-Filter als Verbotsliste; `docs/PROCESSES.md`), und meldet im Handshake, welche Schicht gilt. Fehlt
    eine (älterer Kernel, Container), läuft er weiter und sagt es. Unter Windows läuft er seit 2026-12-25 mit
@@ -673,10 +673,9 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
    Job, der ihn von Zwischenablage und Desktop fernhält; für den Start leiht sich sein erster Faden ein zweites
    Token und gibt es ab, bevor er ein fremdes Byte liest. Das Netz sperrt dort keine eigene Schicht: ein Socket
    scheitert, weil die Socket-Bibliothek unter dem Token nicht startet (gemessen, keine Zusage des Systems).
-   Unter macOS läuft er weiter mit den Rechten des Benutzers (`takt/takt-ipc-os-sandbox`).
-2. **macOS**: keine Sandbox, kein Speicherlimit, kein Verbot eigener Prozesse, seit 2026-12-25 begründet offen
-   (`docs/PROCESSES.md`: kein Mac zum Nachsehen von Hand, `RLIMIT_AS` wird dort nicht durchgesetzt, der Weg wäre
-   `sandbox_init` mit dem Profil für reines Rechnen; `takt/macos-hilfsprozesse-einsperren-sandbox-init-profil-fuer`). `takt-ipc` und der
+   Unter macOS gibt er sich mit `sandbox_init` das Profil für reines Rechnen: kein Pfad, kein Socket, kein
+   Programm; ob er dort noch einen Dienst des Systems nachschlagen kann, prüft kein Test.
+2. **macOS**: kein Speicherlimit, denn das System nimmt `RLIMIT_AS` nicht an (`docs/PROCESSES.md`). `takt-ipc` und der
    Demuxer ohne FFmpeg sind dort getestet. Der Lauf mit FFmpeg ist seit 2026-12-09 in der CI (Job `ffmpeg`, Teil 3,
    arm64): FFmpeg n9.0.2 und dav1d 1.5.5 aus dem Quelltext an gepinnten Commits (`scripts/build-ffmpeg-macos.sh`),
    `cargo test -p takt-demux -p takt-decode` mit den Bindings gegen die echte Bibliothek, und die Offsets beider

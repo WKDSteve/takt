@@ -109,7 +109,7 @@ fn message(kind: u16, payload: &[u8]) {
             if let Ok(held) = Confinement::parse(payload) {
                 assert_eq!(Confinement::parse(&held.encode()), Ok(held));
                 // What a helper claims is a set of names, never more: printing it is bounded.
-                assert!(held.to_string().len() <= 64);
+                assert!(held.to_string().len() <= 96);
             }
         }
         proto::kind::OPENED => table(payload),

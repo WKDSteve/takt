@@ -287,6 +287,12 @@ impl Decoder {
         self.helper.confinement()
     }
 
+    /// Why less holds than was asked for, when the helper said so.
+    #[must_use]
+    pub fn confinement_refused(&self) -> Option<&str> {
+        self.helper.confinement_refused()
+    }
+
     /// libavcodec's name of the decoder the helper opened (`h264`, `hevc`, `libdav1d`).
     #[must_use]
     pub fn decoder_name(&self) -> &str {

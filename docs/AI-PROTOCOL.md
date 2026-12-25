@@ -43,7 +43,7 @@ Den Aufbau des Rings (Kopf, Zähler, Prüfwort, Herzschlag) beschreibt `crates/t
 | 3 | `FAULT` | Dienst an takt | Code u32, Text; beendet den Dienst (siehe Fehler) |
 | 4 | `CANCEL` | takt an Dienst | leer; `seq` ist der Auftrag |
 | 5 | `BYE` | takt an Dienst, Dienst antwortet gleich | leer |
-| 6 | `CONFINED` | Dienst an takt, direkt nach `HELLO` | Schichten der Sandbox u32 |
+| 6 | `CONFINED` | Dienst an takt, direkt nach `HELLO` | Schichten der Sandbox u32; davor darf ein `FAULT` stehen, der sagt, warum weniger hält als verlangt (er beendet nichts) |
 
 Ein Text ist seine Länge als u16 und so viele Bytes UTF-8.
 

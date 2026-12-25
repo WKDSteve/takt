@@ -240,6 +240,12 @@ impl Demuxer {
         self.helper.confinement()
     }
 
+    /// Why less holds than was asked for, when the helper said so.
+    #[must_use]
+    pub fn confinement_refused(&self) -> Option<&str> {
+        self.helper.confinement_refused()
+    }
+
     /// What the file is and which streams it has.
     #[must_use]
     pub const fn info(&self) -> &MediaInfo {

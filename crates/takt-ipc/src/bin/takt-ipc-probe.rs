@@ -19,6 +19,7 @@
 //! | `file` | answers with the first bytes of the file it inherited |
 //! | `escape` | tries what a confined helper must not be able to do and reports one byte each, 1 for "it worked": read the file its second argument names, create a file next to it, make a socket, start a process, read the file through the directory of its own descriptors, change the mode of the file |
 //! | `fd` | reports whether the descriptor its second argument names is open in it (Unix) |
+//! | `refused` | says hello, then that the system refused to confine it and why, then that nothing holds |
 //! | `slow` | takes a second and a half to say hello, then behaves like `echo` |
 //! | `nest` | starts another probe in mode `deaf` as its own helper and reports that probe's process id |
 //!
@@ -30,7 +31,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use takt_ipc::child::{RingEnd, connect};
-use takt_ipc::message::{AppId, kind};
+use takt_ipc::frame::encode;
+use takt_ipc::message::{AppId, Confinement, Fault, Hello, kind};
 use takt_ipc::process::{HelperCommand, Limits};
 use takt_ipc::ring::pause;
 
@@ -61,6 +63,9 @@ fn main() -> ExitCode {
         println!("hello, I am not a helper");
         std::thread::sleep(Duration::from_secs(30));
         return ExitCode::SUCCESS;
+    }
+    if mode == "refused" {
+        return refused();
     }
     let (mut ctx, ring) = match connect(APP) {
         Ok(connected) => connected,
@@ -193,6 +198,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// A helper whose system refuses the confinement, as [`connect`] tells it: by hand, because the
+/// systems the tests run on refuse none.
+fn refused() -> ExitCode {
+    let fault = Fault {
+        code: 0,
+        text: "the system said no\x1b[31m".to_owned(),
+    };
+    let mut out = Vec::new();
+    for (kind, payload) in [
+        (kind::HELLO, Hello::ours(APP).encode()),
+        (kind::FAULT, fault.encode()),
+        (kind::CONFINED, Confinement::NONE.encode()),
+    ] {
+        if encode(kind, 0, &payload, 1 << 16, &mut out).is_err() {
+            return ExitCode::from(3);
+        }
+    }
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&out).and_then(|()| stdout.flush());
+    // Until the parent closes the pipe or ends the process.
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    ExitCode::SUCCESS
+}
+
 /// Whether the mode of a file of the user can be changed (to what it most likely is already).
 #[cfg(unix)]
 fn chmods(path: &std::path::Path) -> bool {
@@ -211,7 +240,12 @@ fn chmods(path: &std::path::Path) -> bool {
 #[cfg(unix)]
 fn reopens(held: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
-    std::fs::read(format!("/proc/self/fd/{}", held.as_raw_fd())).is_ok()
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    std::fs::read(format!("{dir}/{}", held.as_raw_fd())).is_ok()
 }
 
 /// Windows has no such directory.

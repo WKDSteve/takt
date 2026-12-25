@@ -118,22 +118,35 @@ pub fn helper_dir_of(name: &str) -> Result<PathBuf, String> {
 /// of it holds.
 fn say_confinement(stats: &takt_decode::PipelineStats) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let [demuxer, decoder, _sound] = stats.confined;
-    let whole = |held: Option<takt_decode::Confinement>| held.is_some_and(|held| held.is_whole());
-    if whole(demuxer) && whole(decoder) {
+    let Some(line) = confinement_line(stats) else {
         return;
-    }
-    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let name = |held: Option<takt_decode::Confinement>| {
-        held.map_or("not asked".to_owned(), |held| held.to_string())
     };
-    eprintln!(
-        "takt-player: helpers: the operating system holds them to less than asked: demuxer {}, decoder {}",
-        name(demuxer),
-        name(decoder)
-    );
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("takt-player: helpers: {line}");
+    }
+}
+
+/// What [`say_confinement`] says of these helpers; `None` when all of it holds. A film without a
+/// sound that plays has no helper for it, which is no layer that is missing.
+fn confinement_line(stats: &takt_decode::PipelineStats) -> Option<String> {
+    let [demuxer, decoder, sound] = stats.confined;
+    let whole = |held: Option<takt_decode::Confinement>| held.is_some_and(|held| held.is_whole());
+    if whole(demuxer) && whole(decoder) && (sound.is_none() || whole(sound)) {
+        return None;
+    }
+    let name = |at: usize, none: &str| {
+        let held = stats.confined[at].map_or_else(|| none.to_owned(), |held| held.to_string());
+        match &stats.confinement_refused[at] {
+            Some(why) => format!("{held} ({why})"),
+            None => held,
+        }
+    };
+    Some(format!(
+        "the operating system holds them to less than asked: demuxer {}, decoder {}, sound {}",
+        name(0, "not asked"),
+        name(1, "not asked"),
+        name(2, "none")
+    ))
 }
 
 fn own_options(helpers: Option<&Path>) -> Result<BackendOptions, String> {
@@ -495,6 +508,8 @@ impl Own {
                     .and_then(|at| Timestamp::from_samples(at, audio::SAMPLE_RATE));
                 let at = at.unwrap_or_else(|| self.clock.inner().now());
                 self.clock.release_at(at);
+                // The helper of a track that was chosen after the open is there now.
+                say_confinement(&self.source.pipeline_stats());
             }
             // A device that does not call back sets no clock either: waiting for it
             // again at every start would hold the film each time.
@@ -1802,6 +1817,37 @@ fn own_colour_note(color: takt_core::ColorDescription, detail: takt_core::ColorD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_is_held_to_less_is_named_the_one_of_the_sound_too() {
+        use takt_decode::Confinement;
+        let whole = if cfg!(target_os = "linux") {
+            Confinement::NO_NEW_PRIVS
+                .with(Confinement::LANDLOCK)
+                .with(Confinement::SECCOMP)
+        } else if cfg!(windows) {
+            Confinement::RESTRICTED_TOKEN
+                .with(Confinement::LOW_INTEGRITY)
+                .with(Confinement::JOB_UI)
+        } else {
+            Confinement::SANDBOX_PROFILE
+        };
+        let mut stats = takt_decode::PipelineStats {
+            confined: [Some(whole), Some(whole), None],
+            ..Default::default()
+        };
+        assert_eq!(confinement_line(&stats), None, "a film without sound");
+        stats.confined[2] = Some(whole);
+        assert_eq!(confinement_line(&stats), None);
+        stats.confined[2] = Some(Confinement::NONE);
+        stats.confinement_refused[2] = Some("sandbox_init: no".to_owned());
+        assert_eq!(
+            confinement_line(&stats),
+            Some(format!(
+                "the operating system holds them to less than asked: demuxer {whole}, decoder {whole}, sound not confined (sandbox_init: no)"
+            ))
+        );
+    }
 
     #[test]
     fn the_pump_asks_for_real_time_priority_unless_told_not_to() {

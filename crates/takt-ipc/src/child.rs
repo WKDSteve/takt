@@ -140,11 +140,12 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
     // Here, and no later: the ring is mapped and the files are adopted, the libraries of the
     // program were loaded before `main`, nothing foreign was read yet, and the process still has
     // one thread (Landlock binds the calling thread and the ones it starts).
-    let confinement = if confine {
-        let held = crate::ffi::confine().map_err(|e| IpcError::spawn("confinement", &e))?;
-        Some(held)
+    let (confinement, refused) = if confine {
+        let (held, refused) =
+            crate::ffi::confine().map_err(|e| IpcError::spawn("confinement", &e))?;
+        (Some(held), refused)
     } else {
-        None
+        (None, None)
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -185,6 +186,9 @@ pub fn connect(app: AppId) -> Result<(HelperContext, RingEnd), IpcError> {
     };
     context.send(kind::HELLO, 0, &Hello::ours(app).encode())?;
     if let Some(held) = confinement {
+        if let Some(why) = refused {
+            context.fault(0, 0, &why)?;
+        }
         context.send(kind::CONFINED, 0, &held.encode())?;
     }
     let first = context

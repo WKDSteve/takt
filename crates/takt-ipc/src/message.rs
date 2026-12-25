@@ -30,7 +30,8 @@ pub mod kind {
     /// Parent to helper, no payload: end now. The helper answers with the same and exits.
     pub const BYE: u16 = 5;
     /// [`super::Confinement`], helper to parent, right after its hello and only when the parent
-    /// asked for it ([`crate::process::Limits::sandbox`]).
+    /// asked for it ([`crate::process::Limits::sandbox`]). A [`FAULT`] may come between the two:
+    /// the reason why less holds than was asked for.
     pub const CONFINED: u16 = 6;
     /// First kind an application protocol may use.
     pub const APP: u16 = 0x0100;
@@ -146,7 +147,7 @@ impl Confinement {
     /// other processes' windows, the global atoms and the settings of the system.
     pub const JOB_UI: Self = Self(1 << 5);
     /// macOS: the sandbox profile for pure computation. No path can be opened, created, removed
-    /// or executed, no socket made, no process started, no service of the system looked up.
+    /// or executed, no socket made, no process started.
     pub const SANDBOX_PROFILE: Self = Self(1 << 6);
     /// Every layer this build knows a name for.
     const KNOWN: u32 = 0b111_1111;

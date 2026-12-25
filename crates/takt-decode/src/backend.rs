@@ -166,6 +166,9 @@ pub struct PipelineStats {
     /// demuxer, picture decoder, sound decoder (`None` while there is none, or when a helper was
     /// not asked). A layer that is missing is to be said, not assumed.
     pub confined: [Option<takt_ipc::message::Confinement>; 3],
+    /// Why less holds than was asked for, per helper as in `confined`, in the words of its system;
+    /// `None` when it gave no reason.
+    pub confinement_refused: [Option<String>; 3],
     /// Matrix coefficients (ITU-T H.273) of the last picture, 2 for unspecified.
     pub matrix: u8,
     /// What the last picture handed out says about its colour; `None` before the first.
@@ -671,11 +674,15 @@ impl Pump {
         };
         match AudioDecoder::open(&stream, &self.audio_options) {
             Ok(decoder) => {
-                self.shared
-                    .stats
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .confined[2] = decoder.confinement();
+                {
+                    let mut stats = self
+                        .shared
+                        .stats
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    stats.confined[2] = decoder.confinement();
+                    stats.confinement_refused[2] = decoder.confinement_refused().map(str::to_owned);
+                }
                 self.sound = Some(Sound {
                     decoder,
                     stream: stream.index,
@@ -1422,6 +1429,8 @@ impl VideoBackend for SoftwareBackend {
             stats.decoder = decoder.decoder_name().to_owned();
             stats.confined[0] = demuxer.confinement();
             stats.confined[1] = decoder.confinement();
+            stats.confinement_refused[0] = demuxer.confinement_refused().map(str::to_owned);
+            stats.confinement_refused[1] = decoder.confinement_refused().map(str::to_owned);
         }
         let (command_tx, command_rx) = std::sync::mpsc::channel();
         let sound_commands = command_tx.clone();

@@ -25,10 +25,10 @@ pub(crate) use shm::SharedMemory;
 /// An error means that the helper could not give up what it was started to give up (Windows: the
 /// token it borrowed): it must not go on. A layer this system or kernel does not have is no
 /// error; it is missing from what the helper says.
-pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
+pub(crate) fn confine() -> std::io::Result<(crate::message::Confinement, Option<String>)> {
     #[cfg(target_os = "linux")]
     {
-        Ok(linux::confine())
+        Ok((linux::confine(), None))
     }
     #[cfg(target_os = "macos")]
     {
@@ -46,10 +46,10 @@ pub(crate) fn confine() -> std::io::Result<crate::message::Confinement> {
         if held.job_ui {
             layers = layers.with(Confinement::JOB_UI);
         }
-        Ok(layers)
+        Ok((layers, None))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        Ok(crate::message::Confinement::NONE)
+        Ok((crate::message::Confinement::NONE, None))
     }
 }

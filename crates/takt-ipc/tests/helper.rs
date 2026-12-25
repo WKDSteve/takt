@@ -511,7 +511,7 @@ fn a_helper_does_not_see_a_handle_the_parent_left_inheritable() {
 fn a_helper_does_not_see_a_handle_the_parent_left_inheritable() {}
 
 /// What the probe in mode `escape` could do: read a file of the user, create one, make a socket,
-/// start a process, reopen the file it holds by a path (Linux), change the mode of the file.
+/// start a process, reopen the file it holds by a path (Unix), change the mode of the file.
 fn escapes(sandbox: bool) -> (Vec<u8>, Option<Confinement>, bool) {
     let path = std::env::temp_dir().join(format!(
         "takt-ipc-escape-{}-{sandbox}.bin",
@@ -547,6 +547,8 @@ fn escapes(sandbox: bool) -> (Vec<u8>, Option<Confinement>, bool) {
 fn a_helper_that_is_not_confined_reaches_files_sockets_and_programs() {
     let (report, confinement, was_made) = escapes(false);
     assert_eq!(report[..4], [1, 1, 1, 1]);
+    // Windows has no directory of the descriptors of a process.
+    assert_eq!(report[4], u8::from(cfg!(unix)), "reopen the file it holds");
     assert_eq!(report[5], 1, "change the mode");
     assert!(was_made);
     assert_eq!(confinement, None, "nobody asked");
@@ -609,6 +611,22 @@ fn a_confined_helper_still_reads_the_file_it_was_handed() {
     assert_eq!(reply.payload, b"0123456789abcdef");
     assert_eq!(helper.shutdown(), Some(0));
     std::fs::remove_file(&path).unwrap();
+}
+
+// The reason a system gives for refusing the confinement reaches the parent, tamed like all
+// foreign text, and what holds is still told apart from it.
+#[test]
+fn a_helper_that_could_not_confine_itself_says_why() {
+    let limits = Limits {
+        sandbox: true,
+        ..patient()
+    };
+    let (helper, _reader) = probe("refused").limits(limits).spawn_reading().unwrap();
+    assert_eq!(helper.confinement(), Some(Confinement::NONE));
+    assert_eq!(
+        helper.confinement_refused(),
+        Some("the system said no [31m")
+    );
 }
 
 // A helper that cannot be confined is not started without: the error names the confinement.

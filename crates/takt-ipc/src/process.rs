@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use crate::error::{IpcError, ProtocolError, tame};
 use crate::ffi::{Region, SharedMemory};
 use crate::frame::{Frame, FrameDecoder, encode};
-use crate::message::{AppId, Confinement, Hello, kind};
+use crate::message::{AppId, Confinement, Fault, Hello, kind};
 use crate::ring::{self, Heartbeat, RingReader, RingWriter};
 
 /// Bytes of stderr kept for the message of an [`IpcError::Exited`].
@@ -61,7 +61,9 @@ pub struct Limits {
     /// `no_new_privs`, Landlock and a seccomp filter, each as far as the kernel has it. Under
     /// Windows: a restricted token that opens nothing by a name, low integrity and a job that
     /// keeps the helper from the desktop; when the token cannot be made, nothing is started.
-    /// Elsewhere nothing holds yet, and the helper says so. A helper program that does not know
+    /// Under macOS: the sandbox profile for pure computation; when the system refuses it, the
+    /// helper runs on and says so ([`Helper::confinement_refused`]).
+    /// Elsewhere nothing holds, and the helper says so. A helper program that does not know
     /// the request fails the start.
     pub sandbox: bool,
     /// How long the heartbeat may stand still.
@@ -257,6 +259,7 @@ impl HelperCommand {
             pid,
             scratch: Vec::new(),
             confinement: None,
+            confinement_refused: None,
             _job: job,
         };
         // From here on dropping `helper` ends the process.
@@ -275,7 +278,17 @@ impl HelperCommand {
         if helper.limits.sandbox {
             // The helper says what holds right behind its hello. A program that does not know
             // the request sends something else or nothing: it must not run on unconfined.
-            let second = helper.recv_for(handshake, "confinement")?;
+            let mut second = helper.recv_for(handshake, "confinement")?;
+            if second.kind == kind::FAULT {
+                match Fault::parse(&second.payload) {
+                    Ok(fault) => helper.confinement_refused = Some(fault.text),
+                    Err(err) => {
+                        helper.guard.end(IpcError::Protocol(err.clone()));
+                        return Err(IpcError::Protocol(err));
+                    }
+                }
+                second = helper.recv_for(handshake, "confinement")?;
+            }
             let held = if second.kind == kind::CONFINED {
                 Confinement::parse(&second.payload)
             } else {
@@ -711,6 +724,7 @@ pub struct Helper {
     scratch: Vec<u8>,
     /// What the helper said holds, when it was asked ([`Limits::sandbox`]).
     confinement: Option<Confinement>,
+    confinement_refused: Option<String>,
     /// Under Windows the job that ends the helper with this process; closed after the helper is
     /// gone.
     _job: Job,
@@ -737,6 +751,13 @@ impl Helper {
     #[must_use]
     pub const fn confinement(&self) -> Option<Confinement> {
         self.confinement
+    }
+
+    /// Why less holds than was asked for, in the words of the helper's system; `None` when the
+    /// helper gave no reason.
+    #[must_use]
+    pub fn confinement_refused(&self) -> Option<&str> {
+        self.confinement_refused.as_deref()
     }
 
     /// The bounds the helper was started with.
