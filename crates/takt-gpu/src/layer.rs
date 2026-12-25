@@ -240,8 +240,8 @@ impl LayerRenderer {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PictureUniform {
     visible: (u32, u32),
-    /// Whether the chroma planes have half the size.
-    half_chroma: bool,
+    /// What the width and the height of the chroma planes are divided by.
+    chroma_divisors: (u32, u32),
     /// Where the chroma is read, beside its centred position in chroma texels.
     chroma_shift: [f32; 2],
     samples: Samples,
@@ -334,7 +334,7 @@ impl LayerSlot {
         }
         self.picture = Some(PictureUniform {
             visible: frame.size(),
-            half_chroma: frame.format().is_subsampled_420(),
+            chroma_divisors: frame.format().chroma_divisors(),
             chroma_shift: self.chroma_shift(frame.format(), frame.color()),
             samples,
             conversion,
@@ -365,7 +365,7 @@ impl LayerSlot {
         }
         self.picture = Some(PictureUniform {
             visible: view.size(),
-            half_chroma: view.format().is_subsampled_420(),
+            chroma_divisors: view.format().chroma_divisors(),
             chroma_shift: self.chroma_shift(view.format(), color),
             samples,
             conversion,
@@ -377,11 +377,16 @@ impl LayerSlot {
     /// The shift for pictures of `format` that say `color`; none where the
     /// chroma is not subsampled or not interpolated.
     fn chroma_shift(&self, format: takt_core::PixelFormat, color: FrameColor) -> [f32; 2] {
-        if format.is_subsampled_420() && self.renderer.interpolates {
-            chroma_shift(color.chroma)
-        } else {
-            [0.0; 2]
+        if !self.renderer.interpolates {
+            return [0.0; 2];
         }
+        // A direction the chroma is not divided in has a sample on every pixel.
+        let (across, down) = format.chroma_divisors();
+        let [x, y] = chroma_shift(color.chroma);
+        [
+            if across > 1 { x } else { 0.0 },
+            if down > 1 { y } else { 0.0 },
+        ]
     }
 
     fn upload(
@@ -640,11 +645,8 @@ fn uniform_bytes(
     srgb_target: bool,
 ) -> [u8; UNIFORM_BYTES] {
     let (w, h) = (float(picture.visible.0), float(picture.visible.1));
-    let chroma = if picture.half_chroma {
-        (w / 2.0, h / 2.0)
-    } else {
-        (w, h)
-    };
+    let (across, down) = picture.chroma_divisors;
+    let chroma = (w / float(across), h / float(down));
     let c = &picture.conversion;
     let floats: [[f32; 4]; 10] = [
         placement.rect,
@@ -708,7 +710,7 @@ mod tests {
         .unwrap();
         let picture = PictureUniform {
             visible: (1920, 1080),
-            half_chroma: true,
+            chroma_divisors: (2, 2),
             chroma_shift: [0.25, -0.25],
             samples: Samples::TwoPlanes,
             conversion,

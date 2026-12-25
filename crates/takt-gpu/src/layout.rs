@@ -74,19 +74,24 @@ pub fn plane_shape(
     height: u32,
 ) -> Option<PlaneShape> {
     use wgpu::TextureFormat as F;
-    let half = (width.div_ceil(2), height.div_ceil(2));
+    let (across, down) = format.chroma_divisors();
+    let chroma = (width.div_ceil(across), height.div_ceil(down));
     let full = (width, height);
     let (size, texture) = match (format, plane) {
-        (PixelFormat::Nv12, 0) | (PixelFormat::Yuv420P | PixelFormat::Yuv444P, 0) => {
-            (full, F::R8Unorm)
-        }
-        (PixelFormat::Nv12, 1) => (half, F::Rg8Unorm),
-        (PixelFormat::P010, 0) | (PixelFormat::Yuv420P10, 0) => (full, F::R16Unorm),
-        (PixelFormat::P010, 1) => (half, F::Rg16Unorm),
-        (PixelFormat::Yuv420P, 1 | 2) => (half, F::R8Unorm),
-        (PixelFormat::Yuv420P10, 1 | 2) => (half, F::R16Unorm),
-        (PixelFormat::Yuv444P, 1 | 2) => (full, F::R8Unorm),
+        (PixelFormat::Nv12, 0) => (full, F::R8Unorm),
+        (PixelFormat::Nv12, 1) => (chroma, F::Rg8Unorm),
+        (PixelFormat::P010, 0) => (full, F::R16Unorm),
+        (PixelFormat::P010, 1) => (chroma, F::Rg16Unorm),
         (PixelFormat::Rgb0 | PixelFormat::Rgba8, 0) => (full, F::Rgba8Unorm),
+        // Three planes: 8 bits a byte, more of them in the low bits of a word.
+        (_, 0..=2) if format.planes() == 3 => (
+            if plane == 0 { full } else { chroma },
+            if format.bit_depth() > 8 {
+                F::R16Unorm
+            } else {
+                F::R8Unorm
+            },
+        ),
         _ => return None,
     };
     Some(PlaneShape {

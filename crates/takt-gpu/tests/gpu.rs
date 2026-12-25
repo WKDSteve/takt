@@ -240,6 +240,39 @@ fn yuv420p10(codes: &[[u16; 3]], color: FrameColor) -> Picture {
     }
 }
 
+/// A picture of three planes in `format` whose samples differ from pixel to pixel; with
+/// `rows_only` the chroma differs from row to row alone.
+fn three_planes(format: PixelFormat, rows_only: bool, color: FrameColor) -> Picture {
+    let (w, h) = (16_u32, 8_u32);
+    let (across, down) = format.chroma_divisors();
+    let depth = u32::from(format.bit_depth());
+    let plane = |index: u32, w: u32, h: u32| {
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let x = if index > 0 && rows_only { 0 } else { x };
+                // 8-bit codes from 40 to 215, moved to the depth of the format, and there the
+                // bits below used as well.
+                let code = 40 + (x * 11 + y * 23 + index * 57) % 176;
+                let code = (code << (depth - 8)) | (x & ((1 << (depth - 8)) - 1));
+                let bytes = u16::try_from(code).unwrap().to_le_bytes();
+                data.extend_from_slice(&bytes[..if depth > 8 { 2 } else { 1 }]);
+            }
+        }
+        (data, w * if depth > 8 { 2 } else { 1 })
+    };
+    Picture {
+        format,
+        size: (w, h),
+        planes: vec![
+            plane(0, w, h),
+            plane(1, w / across, h / down),
+            plane(2, w / across, h / down),
+        ],
+        color,
+    }
+}
+
 /// PQ: bars at 203 nits (58 % of the signal), a wedge from black over 100,
 /// 203 and 1000 nits up to 4000 nits, which is above the peak of the source.
 fn hdr_pq() -> Vec<[u16; 3]> {
@@ -285,11 +318,14 @@ fn reference(view: &PlanesView<'_>, color: FrameColor) -> Vec<[u8; 3]> {
                     sample(view, 1, x / 2, y / 2, 0),
                     sample(view, 1, x / 2, y / 2, 1),
                 ],
-                PixelFormat::Yuv420P10 => [
-                    sample(view, 0, x, y, 0),
-                    sample(view, 1, x / 2, y / 2, 0),
-                    sample(view, 2, x / 2, y / 2, 0),
-                ],
+                format if format.planes() == 3 => {
+                    let (across, down) = format.chroma_divisors();
+                    [
+                        sample(view, 0, x, y, 0),
+                        sample(view, 1, x / across, y / down, 0),
+                        sample(view, 2, x / across, y / down, 0),
+                    ]
+                }
                 _ => [
                     sample(view, 0, x, y, 0),
                     sample(view, 0, x, y, 1),
@@ -759,6 +795,51 @@ fn gpu_padded_rows_and_three_planes_draw_the_same_picture() {
     let got = render(&gpu, &three.view(), pq, wgpu::FilterMode::Nearest);
     let want: Vec<[u8; 3]> = want.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
     assert_close("three planes", &got, &want, 1);
+}
+
+#[test]
+#[ignore = "SKIP: renders on a GPU adapter; TAKT_GPU_TESTS=1 cargo test -p takt-gpu gpu -- --ignored (CI: Windows with WARP)"]
+fn gpu_every_format_of_three_planes_is_drawn_as_the_cpu_reference_says() {
+    if !gpu_wanted() {
+        return;
+    }
+    let gpu = gpu();
+    let sdr = color(ColorPrimaries::Bt709, TransferFunction::Bt709);
+    for format in [
+        PixelFormat::Yuv420P,
+        PixelFormat::Yuv422P,
+        PixelFormat::Yuv444P,
+        PixelFormat::Yuv420P10,
+        PixelFormat::Yuv422P10,
+        PixelFormat::Yuv444P10,
+        PixelFormat::Yuv420P12,
+        PixelFormat::Yuv422P12,
+        PixelFormat::Yuv444P12,
+    ] {
+        if format.bit_depth() > 8 && !gpu.info().sixteen_bit {
+            println!("SKIP {format:?}: the adapter has no 16-bit normalised textures");
+            continue;
+        }
+        let picture = three_planes(format, false, sdr);
+        let want = reference(&picture.view(), sdr);
+        let got = render(&gpu, &picture.view(), sdr, wgpu::FilterMode::Nearest);
+        assert_close(&format!("{format:?}"), &got, &want, 1);
+        // 4:2:2 has chroma on every row: whatever the stream says about the place between two
+        // rows, an interpolating sampler blends none of them.
+        if format.chroma_divisors() == (2, 1) {
+            for chroma in [
+                ChromaLocation::Left,
+                ChromaLocation::TopLeft,
+                ChromaLocation::Bottom,
+            ] {
+                let color = FrameColor { chroma, ..sdr };
+                let picture = three_planes(format, true, color);
+                let want = reference(&picture.view(), color);
+                let got = render(&gpu, &picture.view(), color, wgpu::FilterMode::Linear);
+                assert_close(&format!("{format:?} {chroma:?}"), &got, &want, 1);
+            }
+        }
+    }
 }
 
 #[test]

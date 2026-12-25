@@ -27,7 +27,7 @@
 //!    what a PQ stream says about itself ([`HdrMetadata::peak_nits`]), else
 //!    the one of [`ToneMap`].
 //!
-//! Before all of that the chroma of a 4:2:0 picture is interpolated where the
+//! Before all of that the chroma of a 4:2:0 or 4:2:2 picture is interpolated where the
 //! stream says its samples lie ([`chroma_shift`]).
 //!
 //! The result is gamma-encoded R'G'B' for an SDR display. A target whose
@@ -171,9 +171,15 @@ impl Samples {
     pub const fn of(format: PixelFormat) -> Option<Self> {
         match format {
             PixelFormat::Nv12 | PixelFormat::P010 => Some(Self::TwoPlanes),
-            PixelFormat::Yuv420P | PixelFormat::Yuv420P10 | PixelFormat::Yuv444P => {
-                Some(Self::ThreePlanes)
-            }
+            PixelFormat::Yuv420P
+            | PixelFormat::Yuv420P10
+            | PixelFormat::Yuv420P12
+            | PixelFormat::Yuv422P
+            | PixelFormat::Yuv422P10
+            | PixelFormat::Yuv422P12
+            | PixelFormat::Yuv444P
+            | PixelFormat::Yuv444P10
+            | PixelFormat::Yuv444P12 => Some(Self::ThreePlanes),
             PixelFormat::Rgb0 => Some(Self::Rgb),
             PixelFormat::Rgba8 => Some(Self::Rgba),
             _ => None,
@@ -434,12 +440,13 @@ pub fn to_8bit(value: f32) -> u8 {
 /// documentation), computed in `f64` and rounded once.
 fn ycc_rows(format: PixelFormat, range: ColorRange, matrix: MatrixCoefficients) -> [[f32; 4]; 3] {
     // What a sample of 1.0 is as a code value, and the bit depth of the codes:
-    // P010 keeps its 10 bits in the high bits of a word, the planar 10 bit
-    // formats in the low bits.
-    let (code_of_one, depth) = match format {
-        PixelFormat::P010 => (65535.0 / 64.0, 10_i32),
-        PixelFormat::Yuv420P10 => (65535.0, 10),
-        _ => (255.0, 8),
+    // P010 keeps its 10 bits in the high bits of a word, the planar formats of
+    // 10 and 12 bits in the low bits.
+    let depth = i32::from(format.bit_depth());
+    let code_of_one = match format {
+        PixelFormat::P010 => 65535.0 / 64.0,
+        _ if depth > 8 => 65535.0,
+        _ => 255.0,
     };
     let step = f64::from(1_i32 << (depth - 8));
     let (luma_zero, luma_span, chroma_zero, chroma_span) = match range {
@@ -676,6 +683,7 @@ mod tests {
         );
         let high = Conversion::new(PixelFormat::P010, c, ToneMap::default()).unwrap();
         let low = Conversion::new(PixelFormat::Yuv420P10, c, ToneMap::default()).unwrap();
+        let twelve = Conversion::new(PixelFormat::Yuv422P12, c, ToneMap::default()).unwrap();
         // White, black and 75 % red as 10-bit codes (four times the 8-bit ones).
         for (codes, want) in [
             ([940_u16, 512, 512], [255_u8, 255, 255]),
@@ -684,7 +692,12 @@ mod tests {
         ] {
             let in_high = codes.map(|c| f32::from(c << 6) / 65535.0);
             let in_low = codes.map(|c| f32::from(c) / 65535.0);
-            for got in [high.apply(in_high), low.apply(in_low)] {
+            let in_twelve = codes.map(|c| f32::from(c << 2) / 65535.0);
+            for got in [
+                high.apply(in_high),
+                low.apply(in_low),
+                twelve.apply(in_twelve),
+            ] {
                 for (g, w) in got.map(to_8bit).iter().zip(want) {
                     assert!(g.abs_diff(w) <= 2, "{codes:?}: {got:?} is not {want:?}");
                 }
