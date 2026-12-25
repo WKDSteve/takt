@@ -1544,7 +1544,7 @@ impl MpvBackend {
     /// The size of the picture for the description of the file, `None` without
     /// video. The frames do not depend on it: the render thread sizes each one
     /// itself, and says when one is beyond 8K. A question to the core, so it is
-    /// asked at the end of an open only, never in a pass (module documentation).
+    /// asked once, in the pass that ends an open (module documentation).
     ///
     /// # Errors
     ///
@@ -2574,8 +2574,8 @@ mod tests {
         while started.elapsed() < Duration::from_secs(2) && !backend.is_eof() {
             // mpv says so when it likes, once right after the open: a pass that asked the core
             // for the new size then waited for the drawing (1.65 s on a busy runner, 2026-12-25).
-            backend.on_event(Event::VideoReconfig);
             let pass = Instant::now();
+            backend.on_event(Event::VideoReconfig);
             let _ = backend.next_frame(clock.as_ref()).unwrap();
             passes.push(pass.elapsed());
             std::thread::sleep(Duration::from_millis(4));
