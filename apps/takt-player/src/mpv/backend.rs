@@ -138,7 +138,7 @@ use takt_backend::{BackendStats, MediaInfo, SeekMode, VideoBackend};
 use takt_clock::{AudioClockWriter, AudioMasterClock, Clock, MonotonicSource};
 use takt_core::{
     ColorDescription, ColorPrimaries, ColorRange, Error, FrameMeta, FramePool, PixelFormat,
-    PooledFrame, Rational, Timestamp, TransferFunction,
+    PooledFrame, Rational, Source, Timestamp, TransferFunction,
 };
 
 use super::ffi::{self, Asker, Event, Mpv, Renderer, Target, Waiting, Waker};
@@ -1355,7 +1355,10 @@ impl MpvBackend {
         if !self.loaded {
             return Err(Error::SourceUnavailable("no file plays".to_owned()));
         }
-        let path = self.checked(path)?;
+        let path = match self.sources {
+            Sources::Any => path.to_owned(),
+            Sources::Files => self.checked(&Source::file(path))?,
+        };
         self.mpv
             .command("sub-add", &["sub-add", &path, "select"])
             .map_err(|_| Error::SourceUnavailable("mpv cannot read it as subtitles".to_owned()))?;
@@ -1420,11 +1423,12 @@ impl MpvBackend {
     }
 
     /// The source as mpv gets it, or why it does not get it.
-    fn checked(&self, source: &str) -> takt_core::Result<String> {
-        match self.sources {
-            Sources::Any => Ok(source.to_owned()),
-            Sources::Files => {
-                let path = std::path::absolute(source)
+    fn checked(&self, source: &Source) -> takt_core::Result<String> {
+        match source {
+            Source::Named(name) if self.sources == Sources::Any => Ok(name.clone()),
+            Source::Named(_) => Err(Error::SourceUnavailable("not a file".to_owned())),
+            Source::File(path) => {
+                let path = std::path::absolute(path)
                     .map_err(|e| Error::SourceUnavailable(e.to_string()))?;
                 if !path.is_file() {
                     return Err(Error::SourceUnavailable("not a file".to_owned()));
@@ -1433,6 +1437,8 @@ impl MpvBackend {
                     .map(str::to_owned)
                     .ok_or_else(|| Error::SourceUnavailable("its name is not Unicode".to_owned()))
             }
+            // Its header and its reconnecting are not there yet (docs/SOURCES.md).
+            _ => Err(Error::Unsupported("a live source")),
         }
     }
 
@@ -1444,7 +1450,7 @@ impl MpvBackend {
     ///
     /// When the source may not be opened ([`Sources`]) or mpv refuses the
     /// command; nothing is loading then.
-    pub fn begin_open(&mut self, source: &str) -> takt_core::Result<()> {
+    pub fn begin_open(&mut self, source: &Source) -> takt_core::Result<()> {
         let source = self.checked(source)?;
         // A picture of the file before is not one of this file.
         drop(self.shared.take());
@@ -1534,6 +1540,8 @@ impl MpvBackend {
                 .int(c"audio-params/samplerate")
                 .and_then(|rate| u32::try_from(rate).ok()),
             seekable: self.mpv.flag(c"seekable").unwrap_or(false),
+            growing: false,
+            seekable_range: None,
         }));
     }
 
@@ -1673,7 +1681,7 @@ impl VideoBackend for MpvBackend {
     /// at most ten seconds: [`MpvBackend::begin_open`] and then
     /// [`MpvBackend::poll_open`] until it answers. The window does not call
     /// this; it polls once a pass.
-    fn open(&mut self, source: &str) -> takt_core::Result<MediaInfo> {
+    fn open(&mut self, source: &Source) -> takt_core::Result<MediaInfo> {
         self.begin_open(source)?;
         loop {
             if let Some(ended) = self.poll_open() {
@@ -2006,7 +2014,7 @@ mod tests {
         assert_eq!(backend.shift_subtitles(i32::MIN).unwrap(), -60_000);
         assert_eq!(backend.shift_subtitles(i32::MIN).unwrap(), -60_000);
         // It holds for the file that is opened next.
-        backend.open(&clip()).unwrap();
+        backend.open(&Source::file(clip())).unwrap();
         assert_eq!(
             backend.mpv.string(c"sub-delay").as_deref(),
             Some("-60.000000")
@@ -2061,7 +2069,7 @@ mod tests {
         // The files are a fifth of a second long: held at their first
         // picture, they are still there when they are asked about.
         backend.set_paused(true).unwrap();
-        let info = backend.open(&colour_clip(name)).unwrap();
+        let info = backend.open(&Source::file(colour_clip(name))).unwrap();
         let mut seen = None;
         passes(&mut backend, Duration::from_secs(5), |_, frame| {
             let picture = frame.get();
@@ -2256,7 +2264,7 @@ mod tests {
     #[test]
     fn a_pattern_comes_as_rgb0_frames_on_the_clock_of_mpv() {
         let mut backend = backend(Sources::Any);
-        let info = backend.open(PATTERN).unwrap();
+        let info = backend.open(&Source::named(PATTERN)).unwrap();
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height), (320, 240));
         assert_eq!(video.format, PixelFormat::Rgb0);
@@ -2345,12 +2353,24 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "",
         ] {
-            let error = backend.open(source).unwrap_err();
-            assert!(
-                matches!(error, Error::SourceUnavailable(_)),
-                "{source}: {error}"
-            );
+            // As a file, which is what the window makes of a text, and as a name of mpv.
+            for source in [Source::file(source), Source::named(source)] {
+                let error = backend.open(&source).unwrap_err();
+                assert!(
+                    matches!(error, Error::SourceUnavailable(_)),
+                    "{source:?}: {error}"
+                );
+            }
         }
+        // A live source is refused as what it is, not as a missing file.
+        let live = Source::Live(takt_core::LiveSource {
+            url: takt_core::LoopbackUrl::parse("http://127.0.0.1:9/live").unwrap(),
+            token: takt_core::BearerToken::new("secret").unwrap(),
+        });
+        assert_eq!(
+            backend.open(&live).unwrap_err(),
+            Error::Unsupported("a live source")
+        );
         // Nothing was loaded: mpv never heard of them.
         assert_eq!(backend.mpv.string(c"path"), None);
         assert!(backend.is_eof() || !backend.loaded);
@@ -2360,7 +2380,7 @@ mod tests {
     /// whether a connection reached the port.
     fn reaches_the_network(backend: &mut MpvBackend) -> bool {
         connects_during(|port| {
-            let _ = backend.open(&format!("http://127.0.0.1:{port}/film.mkv"));
+            let _ = backend.open(&Source::named(format!("http://127.0.0.1:{port}/film.mkv")));
         })
     }
 
@@ -2411,7 +2431,7 @@ mod tests {
         assert!(!reaches_the_network(&mut files));
         // And it still plays a file.
         files.sources = Sources::Files;
-        assert!(files.open(&clip()).is_ok());
+        assert!(files.open(&Source::file(clip())).is_ok());
     }
 
     /// A folder of its own with the clip as `film.mkv`, removed on drop.
@@ -2459,7 +2479,7 @@ mod tests {
             // What the backend switches off, on again: the control.
             backend.mpv.set(c"access-references", "yes").unwrap();
         }
-        backend.open(&folder.film()).unwrap();
+        backend.open(&Source::file(folder.film())).unwrap();
         let name = |text: String| CString::new(text).unwrap();
         let tracks = backend.mpv.int(c"track-list/count").unwrap_or(0);
         let external: Vec<i64> = (0..tracks)
@@ -2552,7 +2572,7 @@ mod tests {
         let folder = Folder::new("costly-ass");
         let subtitles = folder.write("film.ass", &costly_ass(60));
         let mut backend = backend(Sources::Files);
-        backend.open(&folder.film()).unwrap();
+        backend.open(&Source::file(folder.film())).unwrap();
         backend.add_subtitles(&subtitles).unwrap();
         let clock = backend.clock();
         let started = Instant::now();
@@ -2637,7 +2657,7 @@ mod tests {
         let folder = Folder::new("costly-ass-busy");
         let subtitles = folder.write("film.ass", &costly_ass(60));
         let mut backend = backend(Sources::Files);
-        backend.open(&folder.film()).unwrap();
+        backend.open(&Source::file(folder.film())).unwrap();
         backend.add_subtitles(&subtitles).unwrap();
         let clock = backend.clock();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2745,7 +2765,7 @@ mod tests {
         // And it is the track mpv shows without being asked, although this
         // film has two subtitle tracks of its own.
         let mut chosen = backend(Sources::Files);
-        chosen.open(&plain.film()).unwrap();
+        chosen.open(&Source::file(plain.film())).unwrap();
         assert_eq!(
             chosen.mpv.flag(c"current-tracks/sub/external"),
             Some(true),
@@ -2762,7 +2782,7 @@ mod tests {
         let mut backend = self::backend(Sources::Files);
         // Nothing plays: nothing to add it to.
         assert!(backend.add_subtitles(&good).is_err());
-        backend.open(&dropped.film()).unwrap();
+        backend.open(&Source::file(dropped.film())).unwrap();
         let before = backend.mpv.int(c"track-list/count");
         assert!(
             backend.add_subtitles(&hostile).is_err(),
@@ -2827,7 +2847,7 @@ mod tests {
         let list = std::env::temp_dir().join(format!("takt-test-{}.m3u", std::process::id()));
         std::fs::write(&list, format!("#EXTM3U\n{}\n", clip())).unwrap();
         let mut backend = backend(Sources::Files);
-        let opened = backend.open(&list.to_string_lossy());
+        let opened = backend.open(&Source::file(&list));
         let _ = std::fs::remove_file(&list);
         assert!(
             matches!(opened, Err(Error::SourceUnavailable(_))),
@@ -2844,13 +2864,15 @@ mod tests {
     #[test]
     fn a_source_mpv_cannot_open_is_unavailable() {
         let mut backend = backend(Sources::Any);
-        let error = backend.open("takt-no-such-file.mkv").unwrap_err();
+        let error = backend
+            .open(&Source::named("takt-no-such-file.mkv"))
+            .unwrap_err();
         assert_eq!(
             error,
             Error::SourceUnavailable("mpv cannot open it".to_owned())
         );
         // The backend is usable afterwards.
-        assert!(backend.open(PATTERN).is_ok());
+        assert!(backend.open(&Source::named(PATTERN)).is_ok());
     }
 
     #[test]
@@ -2864,7 +2886,7 @@ mod tests {
 
         let asked = Instant::now();
         backend
-            .begin_open(&format!("http://127.0.0.1:{port}/slow.mkv"))
+            .begin_open(&Source::named(format!("http://127.0.0.1:{port}/slow.mkv")))
             .unwrap();
         assert!(
             asked.elapsed() < Duration::from_millis(500),
@@ -2887,7 +2909,7 @@ mod tests {
         // answer is the one that comes, and it comes long before the first
         // would have given up.
         let asked = Instant::now();
-        backend.begin_open(&clip()).unwrap();
+        backend.begin_open(&Source::file(clip())).unwrap();
         let info = loop {
             if let Some(ended) = backend.poll_open() {
                 break ended.unwrap();
@@ -2920,7 +2942,7 @@ mod tests {
 
         let asked = Instant::now();
         backend
-            .begin_open(&format!("http://127.0.0.1:{port}/slow.mkv"))
+            .begin_open(&Source::named(format!("http://127.0.0.1:{port}/slow.mkv")))
             .unwrap();
         let ended = loop {
             if let Some(ended) = backend.poll_open() {
@@ -2956,7 +2978,7 @@ mod tests {
         let asked = Instant::now();
         assert!(
             backend
-                .open(&format!("http://127.0.0.1:{port}/slow.mkv"))
+                .open(&Source::named(format!("http://127.0.0.1:{port}/slow.mkv")))
                 .is_err()
         );
         assert!(asked.elapsed() < Duration::from_secs(5));
@@ -2966,7 +2988,7 @@ mod tests {
         // machine opens the test file slower than that (measured: 15 of 80
         // parallel runs gave "not open after 300ms" here).
         backend.open_timeout = OPEN_TIMEOUT;
-        backend.open(&clip()).unwrap();
+        backend.open(&Source::file(clip())).unwrap();
         let mut frames = 0;
         passes(&mut backend, Duration::from_secs(2), |_, _| {
             frames += 1;
@@ -2994,7 +3016,7 @@ mod tests {
             let window_order = round % 2 == 0;
             let mut backend = backend(Sources::Files);
             backend.set_paused(true).unwrap();
-            backend.begin_open(&long_gop()).unwrap();
+            backend.begin_open(&Source::file(long_gop())).unwrap();
             // Long enough for mpv to load the file and decode its picture
             // before it is asked: both wait for the same pass.
             std::thread::sleep(Duration::from_millis(300));
@@ -3074,7 +3096,7 @@ mod tests {
         let mut frames = 0_u64;
         for round in 0..rounds {
             let asked = Instant::now();
-            backend.begin_open(&folder.film()).unwrap();
+            backend.begin_open(&Source::file(folder.film())).unwrap();
             loop {
                 let before = Instant::now();
                 let ended = backend.poll_open();
@@ -3139,7 +3161,7 @@ mod tests {
     fn the_last_picture_of_a_file_that_has_ended_is_still_handed_out() {
         let mut backend = backend(Sources::Files);
         // Five frames, a fifth of a second.
-        backend.open(&colour_clip("bt709")).unwrap();
+        backend.open(&Source::file(colour_clip("bt709"))).unwrap();
         // No pass while it plays: it has ended when the first one comes
         // (mpv is idle then).
         let started = Instant::now();
@@ -3170,7 +3192,7 @@ mod tests {
         let port = slow.local_addr().unwrap().port();
         let mut opening = backend(Sources::Any);
         opening
-            .begin_open(&format!("http://127.0.0.1:{port}/slow.mkv"))
+            .begin_open(&Source::named(format!("http://127.0.0.1:{port}/slow.mkv")))
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(opening.poll_open().is_none(), "still opening");
@@ -3202,7 +3224,7 @@ mod tests {
             let asked = Instant::now();
             // Its length may be gone already when the description is read:
             // the file can end while it opens.
-            backend.open(file).unwrap();
+            backend.open(&Source::file(file)).unwrap();
             let clock = backend.clock();
             let mut pictures = Vec::new();
             passes(&mut backend, Duration::from_secs(4), |_, frame| {
@@ -3246,7 +3268,7 @@ mod tests {
     #[test]
     fn a_file_plays_pauses_jumps_and_ends() {
         let mut backend = backend(Sources::Files);
-        let info = backend.open(&clip()).unwrap();
+        let info = backend.open(&Source::file(clip())).unwrap();
         assert_eq!(
             info.duration.map(|d| d.ticks() / 100_000),
             Some(30),
@@ -3306,7 +3328,7 @@ mod tests {
         let _ = backend.next_frame(clock.as_ref()).unwrap();
         assert!(backend.next_frame(clock.as_ref()).unwrap().is_none());
         // And the same backend opens the next file.
-        assert!(backend.open(&clip()).is_ok());
+        assert!(backend.open(&Source::file(clip())).is_ok());
         assert!(!backend.is_eof());
     }
 
@@ -3378,7 +3400,7 @@ mod tests {
         }
 
         let mut backend = backend(Sources::Files);
-        backend.open(&long_gop()).unwrap();
+        backend.open(&Source::file(long_gop())).unwrap();
         let mut seen = 0;
         passes(&mut backend, Duration::from_secs(3), |_, frame| {
             let (held, stamped) = held_and_stamped(frame);
@@ -3437,7 +3459,7 @@ mod tests {
     #[ignore = "12 s; run under load to measure the reckoned times"]
     fn every_frame_of_a_file_carries_its_own_time() {
         let mut backend = backend(Sources::Files);
-        backend.open(&long_gop()).unwrap();
+        backend.open(&Source::file(long_gop())).unwrap();
         let (mut seen, mut wrong) = (0_usize, Vec::new());
         // Where the picture that is shown now was shown first.
         let (mut shown, mut since) = (-1, 0_usize);
@@ -3484,7 +3506,7 @@ mod tests {
             let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
             let mut backend = backend(Sources::Files);
             let info = backend
-                .open(&path)
+                .open(&Source::file(&path))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(
                 info.video.map(|v| (v.width, v.height)),
@@ -3533,7 +3555,7 @@ mod tests {
     fn a_jump_lands_on_the_keyframe_before_its_target_within_one_gop() {
         const GOP_MILLIS: i64 = 4_000;
         let mut backend = backend(Sources::Files);
-        let info = backend.open(&long_gop()).unwrap();
+        let info = backend.open(&Source::file(long_gop())).unwrap();
         assert_eq!(
             info.duration.map(|d| d.ticks() / 100_000),
             Some(120),
@@ -3572,7 +3594,7 @@ mod tests {
     fn the_tracks_of_a_file_are_listed_and_one_is_chosen_by_its_number() {
         let mut backend = backend(Sources::Files);
         assert!(backend.tracks(Track::Subtitle).is_empty(), "nothing plays");
-        backend.open(&clip()).unwrap();
+        backend.open(&Source::file(clip())).unwrap();
         passes(&mut backend, Duration::from_secs(2), |_, _| false);
 
         let sound = backend.tracks(Track::Audio);
@@ -3628,7 +3650,7 @@ mod tests {
     #[test]
     fn the_tracks_of_a_file_are_cycled_and_named() {
         let mut backend = backend(Sources::Files);
-        backend.open(&clip()).unwrap();
+        backend.open(&Source::file(clip())).unwrap();
         passes(&mut backend, Duration::from_secs(2), |_, _| false);
         // The file has two subtitle tracks, "deu" and "eng".
         let mut seen = Vec::new();

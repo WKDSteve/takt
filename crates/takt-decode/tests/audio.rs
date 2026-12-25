@@ -148,7 +148,7 @@ mod with_ffmpeg {
     use std::time::{Duration, Instant};
 
     use takt_backend::VideoBackend;
-    use takt_core::Timestamp;
+    use takt_core::{Source, Timestamp};
     use takt_decode::{
         AudioBlock, AudioEvent, AudioNext, BackendOptions, Sent, SoftwareBackend, audio_proto,
     };
@@ -790,7 +790,7 @@ mod with_ffmpeg {
         let mut backend = SoftwareBackend::new(backend_options());
         assert!(backend.audio_tracks().is_empty() && backend.default_audio().is_none());
         assert!(backend.select_audio(None).is_err(), "no file is open");
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let tracks = backend.audio_tracks().to_vec();
         assert_eq!(tracks.len(), 2);
         let (flac, aac) = (&tracks[0], &tracks[1]);
@@ -843,7 +843,7 @@ mod with_ffmpeg {
         let file = film("backend-jump");
         let wanted = reference(&file);
         let mut backend = SoftwareBackend::new(backend_options());
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let tracks = backend.audio_tracks().to_vec();
         backend.select_audio(Some(tracks[0].index)).unwrap();
         // Some of the film first, so that both decoders hold something old.
@@ -929,7 +929,7 @@ mod with_ffmpeg {
         let mut options = backend_options();
         options.sound = true;
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let played = play(&mut backend, true);
         assert_eq!(played.failed, None);
         assert_eq!(played.pictures, PICTURES);
@@ -1025,7 +1025,7 @@ mod with_ffmpeg {
         let mut options = backend_options();
         options.sound = true;
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         // The default of the file: the AAC track, which starts with the file.
         assert_eq!(backend.selected_audio(), backend.default_audio());
         assert_eq!(
@@ -1054,7 +1054,7 @@ mod with_ffmpeg {
         options.sound = true;
         options.audio.helper = options.audio.helper.with_file_name("no-such-audio-helper");
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let played = play(&mut backend, true);
         assert!(played.failed.is_some());
         assert_eq!(played.pictures, PICTURES);
@@ -1099,7 +1099,7 @@ mod with_ffmpeg {
         options.sound = true;
         options.held_pictures = 4;
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         assert!(!backend.waits_for_keyframe());
         let samples = listened(&backend);
         let frames = samples.len() / 2;
@@ -1133,7 +1133,7 @@ mod with_ffmpeg {
         options.sound = true;
         options.held_pictures = 40;
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let samples = listened(&backend);
         assert_eq!(samples.len() / 2, 288_000, "six seconds of sound");
         assert!(
@@ -1171,7 +1171,7 @@ mod with_ffmpeg {
             options.sound = true;
             options.held_pictures = 40;
             let mut backend = SoftwareBackend::new(options);
-            backend.open(file.to_str().unwrap()).unwrap();
+            backend.open(&Source::file(&file)).unwrap();
             let samples = listened(&backend);
             assert_eq!(samples.len() / 2, 288_000, "{name}: six seconds of sound");
             let unfetched = backend.pipeline_stats().unfetched;
@@ -1245,7 +1245,7 @@ mod with_ffmpeg {
         options.sound = true;
         let mut backend = SoftwareBackend::new(options);
         assert!(backend.audio_tap().is_none(), "no file, no tap");
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let tap = backend.audio_tap().unwrap();
         let fetch = {
             let tap = tap.clone();
@@ -1294,7 +1294,7 @@ mod with_ffmpeg {
         let file = film("backend-ahead");
         let wanted = reference(&file);
         let mut backend = SoftwareBackend::new(backend_options());
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let index = backend.audio_tracks()[0].index;
         backend.select_audio(Some(index)).unwrap();
         // The thread has read ahead since the open, and a track picked afterwards has lost that
@@ -1335,7 +1335,7 @@ mod with_ffmpeg {
         let mut options = backend_options();
         options.audio.helper = options.audio.helper.with_file_name("no-such-audio-helper");
         let mut backend = SoftwareBackend::new(options);
-        backend.open(file.to_str().unwrap()).unwrap();
+        backend.open(&Source::file(&file)).unwrap();
         let index = backend.default_audio().unwrap();
         backend.select_audio(Some(index)).unwrap();
         let played = play(&mut backend, true);

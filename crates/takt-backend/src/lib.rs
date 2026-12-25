@@ -24,7 +24,9 @@
 mod null;
 mod scheduler;
 
-use takt_core::{ColorDescription, FrameMeta, Rational, Timestamp};
+use std::ops::Range;
+
+use takt_core::{ColorDescription, FrameMeta, Rational, Source, Timestamp};
 
 pub use null::{NullBackend, Pattern};
 pub use scheduler::{Presentation, Scheduler, SchedulerStats};
@@ -32,7 +34,7 @@ pub use scheduler::{Presentation, Scheduler, SchedulerStats};
 /// Was ein Backend ueber die geoeffnete Quelle weiss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {
-    /// Gesamtdauer, falls bekannt. Bei Live-Quellen `None`.
+    /// Gesamtdauer, falls bekannt. Bei einer wachsenden Quelle die bisherige.
     pub duration: Option<Timestamp>,
     /// Nominelle Bildwiederholrate, falls bekannt.
     pub frame_rate: Option<Rational>,
@@ -48,6 +50,11 @@ pub struct MediaInfo {
     pub sample_rate: Option<u32>,
     /// Ob die Quelle Positionierung erlaubt. Netzwerk-Streams oft nicht.
     pub seekable: bool,
+    /// Whether the source still gets longer while it plays.
+    pub growing: bool,
+    /// Where a jump may go, when that is less than the whole source: a live source keeps only its
+    /// last minutes. `None` for no such limit.
+    pub seekable_range: Option<Range<Timestamp>>,
 }
 
 impl MediaInfo {
@@ -93,7 +100,12 @@ pub trait VideoBackend: Send {
     fn name(&self) -> &'static str;
 
     /// Oeffnet eine Quelle und ermittelt ihre Eigenschaften.
-    fn open(&mut self, source: &str) -> takt_core::Result<MediaInfo>;
+    ///
+    /// # Errors
+    ///
+    /// [`takt_core::Error::Unsupported`] for a kind of source the backend does not know, and
+    /// whatever keeps it from opening the others.
+    fn open(&mut self, source: &Source) -> takt_core::Result<MediaInfo>;
 
     /// Positioniert die Quelle.
     fn seek(&mut self, to: Timestamp, mode: SeekMode) -> takt_core::Result<()>;
@@ -151,6 +163,8 @@ mod tests {
             source_color: None,
             sample_rate: Some(48_000),
             seekable: true,
+            growing: false,
+            seekable_range: None,
         }
     }
 
