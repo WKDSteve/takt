@@ -49,7 +49,15 @@ fn check_start_answers_in_one_line_without_a_window() {
 fn the_own_pipeline_asks_for_its_helpers() {
     let (code, out, _) = ask(&[], Some("own"));
     let (v, names) = names(out.trim());
-    assert_eq!(names, ["gpu", "demux-helper", "decode-helper"]);
+    assert_eq!(
+        names,
+        [
+            "gpu",
+            "demux-helper",
+            "decode-helper",
+            "audio-decode-helper"
+        ]
+    );
     assert_eq!(code, i32::from(v["ok"] != true), "{out}");
 }
 

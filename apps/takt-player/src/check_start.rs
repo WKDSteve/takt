@@ -5,8 +5,8 @@
 //! The checks:
 //! - **gpu**: a wgpu adapter and device, as the window asks for them (any backend; the software
 //!   adapter where there is no GPU, as a CI runner has).
-//! - **demux-helper**, **decode-helper**: only when `TAKT_PIPELINE=own` starts the own pipeline,
-//!   the two helper programs beside the player; they are not run.
+//! - **demux-helper**, **decode-helper**, **audio-decode-helper**: only when `TAKT_PIPELINE=own`
+//!   starts the own pipeline, the three helper programs beside the player; they are not run.
 //!
 //! A green line proves no render: no window is made. The sound falls back to a simulated clock
 //! without a device, so it is no condition of the start.
@@ -56,6 +56,10 @@ pub fn report(exe_dir: Option<&Path>, pipeline: Option<&str>, gpu: Check) -> Rep
             "decode-helper",
             helper(exe_dir, takt_decode::HELPER_NAME).as_deref(),
         ));
+        checks.push(Check::program(
+            "audio-decode-helper",
+            helper(exe_dir, takt_decode::AUDIO_HELPER_NAME).as_deref(),
+        ));
     }
     Report::new(env!("CARGO_PKG_VERSION"), checks)
 }
@@ -84,7 +88,15 @@ mod tests {
         assert!(plain.ok);
         let own = report(None, Some("own"), green());
         let names: Vec<&str> = own.checks.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["gpu", "demux-helper", "decode-helper"]);
+        assert_eq!(
+            names,
+            [
+                "gpu",
+                "demux-helper",
+                "decode-helper",
+                "audio-decode-helper"
+            ]
+        );
         assert!(!own.ok, "no folder: the helpers are not found");
     }
 
@@ -92,7 +104,11 @@ mod tests {
     fn a_helper_beside_the_player_is_found() {
         let dir = std::env::temp_dir().join(format!("takt-check-start-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for name in [takt_demux::HELPER_NAME, takt_decode::HELPER_NAME] {
+        for name in [
+            takt_demux::HELPER_NAME,
+            takt_decode::HELPER_NAME,
+            takt_decode::AUDIO_HELPER_NAME,
+        ] {
             std::fs::write(
                 dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
                 b"",

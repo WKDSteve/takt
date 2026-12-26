@@ -9,8 +9,8 @@
 `mpv`: `cargo build -p takt-player --locked` with TAKT_LIBMPV_DIR (docs/BUILD.md), and libmpv-2.dll copied next to the
 program: the sheet starts the program itself (the driver finds the window by its process), so the DLL cannot come from
 a PATH set by a wrapper. `plain`: the same without TAKT_LIBMPV_DIR and FFMPEG_DIR, the build the CI makes, whatever the
-environment of the shell says. `own`: the player with libmpv as for `mpv`, and with FFMPEG_DIR the two helper programs
-of the own pipeline (takt-demux-helper, takt-decode-helper) next to it, with the FFmpeg libraries they load copied
+environment of the shell says. `own`: the player with libmpv as for `mpv`, and with FFMPEG_DIR the three helper programs
+of the own pipeline (takt-demux-helper, takt-decode-helper, takt-audio-decode-helper) next to it, with the FFmpeg libraries they load copied
 beside them: the player starts the helpers itself, and they find their DLLs next to themselves. The other builds of the
 checkout are not touched. Windows only, as desktop sheets are.
 

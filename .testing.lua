@@ -95,13 +95,13 @@ return {
             },
             -- The window playing the test clip through the own pipeline (takt-demux and takt-decode in their helper
             -- processes), with libmpv in the same build to switch to: built by scripts/build-sheet-app.py into
-            -- target/sheets-own with the two helpers, libmpv-2.dll and the FFmpeg libraries beside the program (needs
+            -- target/sheets-own with the three helpers, libmpv-2.dll and the FFmpeg libraries beside the program (needs
             -- TAKT_LIBMPV_DIR and FFMPEG_DIR, docs/BUILD.md). TAKT_PIPELINE=own starts with the own pipeline.
             ["takt-own-pipeline"] = {
                 build = { "python", "scripts/build-sheet-app.py", "own" },
                 prepare = { "python", "scripts/sheet-prepare.py", "film", "${temp}" },
                 run = { "target/sheets-own/debug/takt-player.exe", "--overlay", "${temp}/film.mkv" },
-                -- `testing check-start`: the GPU and, with TAKT_PIPELINE=own of this env, the two helpers beside it.
+                -- `testing check-start`: the GPU and, with TAKT_PIPELINE=own of this env, the three helpers beside it.
                 check_start = { exe = "target/sheets-own/debug/takt-player.exe", args = { "--check-start" } },
                 env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
                 window = "Takt",
