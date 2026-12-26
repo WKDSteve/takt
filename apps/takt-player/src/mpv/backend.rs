@@ -330,9 +330,9 @@ pub(super) struct Shared {
     /// again, so two frames with one time are no error of the stamp.
     redrawn: AtomicU64,
     /// Draws asked for by a test ([`MpvBackend::draw_again`]), and the last one served.
-    #[cfg(test)]
+    #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
     draws_asked: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
     draws_done: AtomicU64,
     /// How many frames carry a reckoned time, because the position of mpv
     /// was read too late to be theirs ([`super::stamp`]).
@@ -425,7 +425,7 @@ fn render_loop(mut renderer: Renderer, shared: &Shared, clock: &AudioMasterClock
                 *shared.fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
             }
         }
-        #[cfg(test)]
+        #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
         {
             let asked = shared.draws_asked.load(Ordering::Acquire);
             if asked != shared.draws_done.load(Ordering::Relaxed) {
@@ -1239,7 +1239,7 @@ impl MpvBackend {
     /// Has the render thread draw the current picture of mpv once more, after whatever waits
     /// to be rendered. For a test that needs the picture of now: the one in the slot may be
     /// that of the jump before, however long mpv has been there.
-    #[cfg(test)]
+    #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
     pub fn draw_again(&self) -> u64 {
         let ask = self.shared.draws_asked.fetch_add(1, Ordering::AcqRel) + 1;
         self.waker.wake();
@@ -1248,7 +1248,7 @@ impl MpvBackend {
 
     /// Whether the draw `ask` is done: what [`VideoBackend::next_frame`] gives from now on is
     /// that picture or a later one.
-    #[cfg(test)]
+    #[cfg(all(test, takt_libmpv, takt_ffmpeg))]
     pub fn drawn(&self, ask: u64) -> bool {
         self.shared.draws_done.load(Ordering::Acquire) >= ask
     }
