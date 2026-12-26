@@ -239,7 +239,12 @@ try {
                 Write-Check ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $new $extra))) 'install: --with-libmpv puts it next to the player'
                 $r = Invoke-Entry ([string](Get-ItemProperty -LiteralPath $key).UninstallString)
                 Write-Check ($r.Code -eq 0 -and -not (Test-Path -LiteralPath $new)) 'install: and the uninstall takes it away again'
-                if ($r.Code -ne 0) { Write-Output $r.Output }
+                # A folder that something holds stays with exit 0 and says why: without the output a
+                # red check of a runner names no reason.
+                if ($r.Code -ne 0 -or (Test-Path -LiteralPath $new)) {
+                    Write-Output $r.Output
+                    if (Test-Path -LiteralPath $new) { Write-Output "left in ${new}: $((Get-Names $new) -join ', ')" }
+                }
             }
             Remove-Item -LiteralPath $file
         }
