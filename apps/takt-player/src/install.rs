@@ -56,7 +56,10 @@ const WITH_LIBMPV: Product = Product {
 
 const USAGE: &str = "usage: takt-player --install [--desktop-shortcut] [--payload <folder>] [--install-dir <folder>]
                              [--start-menu-dir <folder>] [--desktop-dir <folder>] [--registry-root HKCU:\\<key>]
-                             [--with-libmpv] [--allow-elevated]";
+                             [--with-libmpv] [--allow-elevated]
+A place that is not named comes from TAKT_INSTALL_DIR, TAKT_START_MENU_DIR, TAKT_DESKTOP_DIR or
+TAKT_REGISTRY_ROOT, else it is %LOCALAPPDATA%\\takt\\bin, the Start menu and the desktop of the user and
+HKCU:\\Software. Without --payload the folder of this program is installed.";
 
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -421,6 +424,34 @@ mod tests {
 
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    #[test]
+    fn the_usage_names_the_variables_and_the_default_places() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let options = Options {
+            desktop_shortcut: true,
+            ..Options::default()
+        };
+        let found = places(
+            &options,
+            &|name| {
+                asked.borrow_mut().push(name.to_owned());
+                None
+            },
+            &|_| Some(PathBuf::from(r"C:\u")),
+        )
+        .unwrap();
+        let asked = asked.into_inner();
+        assert_eq!(asked.len(), 4, "{asked:?}");
+        for name in asked {
+            assert!(USAGE.contains(&name), "{name}: {USAGE}");
+        }
+        let install = found.install.strip_prefix(r"C:\u").unwrap();
+        let install = format!(r"%LOCALAPPDATA%\{}", install.display());
+        assert!(USAGE.contains(&install), "{install}: {USAGE}");
+        let software = format!(r"HKCU:\{}", found.software);
+        assert!(USAGE.contains(&software), "{software}: {USAGE}");
     }
 
     #[test]
