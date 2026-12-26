@@ -16,9 +16,9 @@ Takt hat nicht eine Lizenz, sondern drei Zonen. Achte darauf, in welcher du arbe
 
 | Zone | Pfade | Lizenz |
 |---|---|---|
-| 1 | `crates/takt-core`, `takt-clock`, `takt-audio`, `takt-graph`, `takt-fmt` | `Apache-2.0 OR MIT` |
-| 2 | `crates/takt-demux`, `takt-decode`, `takt-gpu`, alles unter `apps/` | `GPL-3.0-or-later` |
-| 3 | alles unter `bridges/` | eigene Lizenz je Prozess, siehe dortige `LICENSE` |
+| 1 | `crates/takt-core`, `takt-clock`, `takt-audio`, `takt-ipc`, `takt-ai` | `Apache-2.0 OR MIT` |
+| 2 | `crates/takt-backend`, `takt-demux`, `takt-decode`, `takt-gpu`, alles unter `apps/` | `GPL-3.0-or-later` |
+| 3 | alles unter `bridges/` (noch keins da) | eigene Lizenz je Prozess, siehe dortige `LICENSE` |
 
 Zwei Regeln, die daraus folgen:
 
@@ -46,6 +46,6 @@ Falls das Projekt einmal reguläre externe Beitragende hat, wird ein CLA eingef�
 * `cargo fmt` und `cargo clippy -- -D warnings` müssen sauber durchlaufen.
 * Zeitstempel niemals als `f64`. Immer `Timestamp` mit rationaler Basis.
 * Im Audio-Callback: keine Allokation, kein Lock, kein I/O, kein Logging. `assert_no_alloc` bleibt aktiv.
-* `unsafe` ist im Workspace verboten (`unsafe_code = "deny"` in `Cargo.toml`). Erlaubt nur in benannten FFI-Modulen (`ffi`/`sys`, heute nur der Link-Test `apps/takt-player/tests/ffi_native_link.rs`), die das mit `#![allow(unsafe_code)]` sagen; jeder Block dort braucht einen `// SAFETY:`-Kommentar, der die Invariante benennt. Zone 1 bleibt ganz ohne `unsafe`.
+* `unsafe` ist im Workspace verboten (`unsafe_code = "deny"` in `Cargo.toml`). Erlaubt nur in benannten Modulen an der Grenze zum System oder zu C (`takt-ipc/src/ffi/`, die `ffi.rs` der Hilfsprozesse, `takt-gpu/src/interop/`, im Player `mpv/ffi.rs`, `console.rs`, `install_sys.rs`, dazu Tests), die das mit `#![allow(unsafe_code)]` sagen; jeder Block dort braucht einen `// SAFETY:`-Kommentar, der die Invariante benennt. In Zone 1 hat nur `takt-ipc` solche Module.
 * Formatierung nach `rustfmt.toml` (LF auch unter Windows). Textdateien enthalten keine Steuerzeichen außer Tab und Zeilenende (`python scripts/check-control-chars.py`), jede Action in `.github/workflows` ist per Commit-SHA gepinnt (`python scripts/check-action-pins.py`); beides prüft die CI.
 * Commit-Nachrichten im Stil `bereich: was` — etwa `decode: NV12-Import über DMA-BUF`.
