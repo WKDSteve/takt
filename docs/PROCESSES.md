@@ -7,10 +7,11 @@ with `app-proc-watch`.
 **Cut and export: `ffprobe` and `ffmpeg`, one at a time, only after `i` or `o`.** See
 [below](#ffmpeg-and-ffprobe-for-the-cut). Whoever marks no part never starts them.
 
-**`takt-player` with the own pipeline: two per file.** When files play through the own pipeline
-(`F6` in the window, or `TAKT_PIPELINE=own` at start; the default is libmpv), the player starts
-`takt-demux-helper` and `takt-decode-helper` for the file that plays, through the one place
-described below, and ends both with the file. It looks for them next to `takt-player`
+**`takt-player` with the own pipeline: two per file, three with a sound track.** When files play through
+the own pipeline (`F6` in the window, or `TAKT_PIPELINE=own` at start; the default is libmpv), the player
+starts `takt-demux-helper` and `takt-decode-helper` for the file that plays, and
+`takt-audio-decode-helper` for the sound track that plays, through the one place
+described below, and ends them with the file. It looks for them next to `takt-player`
 (`TAKT_HELPER_DIR` names another directory). **Any other process started by the player is a bug.**
 
 The release build is a window program (GUI subsystem): a double click and the Start menu link
@@ -145,7 +146,7 @@ endpoint protection: a process created suspended with a restricted token, whose 
 token from outside, is the shape such software watches for.
 
 An install does not carry the helpers yet (`scripts/build-install.ps1`, the rolling zip): the own
-pipeline plays from a checkout, where cargo puts all three programs into one directory.
+pipeline plays from a checkout, where cargo puts the player and the helpers into one directory.
 
 `takt-demux-helper --about`, `takt-decode-helper --about` and `takt-audio-decode-helper --about`
 print the FFmpeg they run with (the decode helpers also which decoder they have for each codec). Started by hand without that argument a
