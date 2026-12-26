@@ -43,7 +43,7 @@ Pfad und Zeit kommen oft von außen (eine Seite, ein Text, ein Handy). Geprüft 
    ihrem Ordner liegt, auch über Links und `..`.
 2. Abgelehnt werden: relative Pfade, Netzwerkpfade (`\\server\…`: schon das Nachsehen meldet den Rechner dort an),
    Datenströme (`a.mkv:b`), Steuerzeichen, Adressen (`http:`, `file:`) und alles, was keine vorhandene Videodatei ist.
-   Ein Netzwerkordner, den der Benutzer in der App selbst als seinen Ordner eingetragen hat, bleibt erlaubt.
+   Das gilt auch für einen Netzwerkordner, den der Benutzer in der App selbst eingetragen hat (so auch `appkit_hub::takt`).
 3. Die Zeit ist eine ganze Zahl von Millisekunden von 0 bis 359 999 999. Alles andere startet nichts.
 4. Eine Fehlermeldung an die Seite nennt keinen Pfad.
 
