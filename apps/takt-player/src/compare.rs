@@ -289,13 +289,19 @@ fn mpv_pictures(name: &str, pictures: &[i64]) -> Vec<(i64, Vec<u8>)> {
             .unwrap();
         let asked = Instant::now();
         let mut rendered = None;
-        let mut arrived: Option<(i64, Instant)> = None;
+        // Where mpv arrived, and the draw asked for there.
+        let mut arrived = None;
         loop {
             assert!(
                 asked.elapsed() < Duration::from_secs(10),
                 "{name}: libmpv did not arrive at picture {picture}"
             );
-            // The newest picture since the jump was asked: the one of the jump.
+            // The picture of the jump is put down by the render thread, not by the call that
+            // jumped, and on a busy machine long after mpv has arrived; until then the one of
+            // the jump before is still to be had, even under the time of this one. So the
+            // picture is drawn once more after the arrival, and the newest one taken once that
+            // draw is done counts.
+            let drawn = arrived.is_some_and(|(_, ask)| backend.drawn(ask));
             if let Some(frame) = backend.next_frame(clock.as_ref()).unwrap() {
                 rendered = Some(rgb_of(frame.get()));
             }
@@ -303,13 +309,9 @@ fn mpv_pictures(name: &str, pictures: &[i64]) -> Vec<(i64, Vec<u8>)> {
                 && !backend.seeking()
                 && let Some(position) = backend.position_millis()
             {
-                arrived = Some((position, Instant::now()));
+                arrived = Some((position, backend.draw_again()));
             }
-            // A few passes more after it arrived: the picture of the jump is put down by the
-            // render thread, not by the call that jumped.
-            if let (Some((position, at)), Some(bytes)) = (arrived, &rendered)
-                && at.elapsed() >= Duration::from_millis(80)
-            {
+            if drawn && let (Some((position, _)), Some(bytes)) = (arrived, &rendered) {
                 shown.push((position, bytes.clone()));
                 break;
             }

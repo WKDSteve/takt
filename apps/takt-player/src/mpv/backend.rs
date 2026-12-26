@@ -329,6 +329,11 @@ pub(super) struct Shared {
     /// it is paused. Such a picture carries the time of the frame it shows
     /// again, so two frames with one time are no error of the stamp.
     redrawn: AtomicU64,
+    /// Draws asked for by a test ([`MpvBackend::draw_again`]), and the last one served.
+    #[cfg(test)]
+    draws_asked: AtomicU64,
+    #[cfg(test)]
+    draws_done: AtomicU64,
     /// How many frames carry a reckoned time, because the position of mpv
     /// was read too late to be theirs ([`super::stamp`]).
     reckoned: AtomicU64,
@@ -418,6 +423,18 @@ fn render_loop(mut renderer: Renderer, shared: &Shared, clock: &AudioMasterClock
             }
             if let Err(error) = render_one(&mut renderer, &mut pool, &mut stamper, shared, clock) {
                 *shared.fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            }
+        }
+        #[cfg(test)]
+        {
+            let asked = shared.draws_asked.load(Ordering::Acquire);
+            if asked != shared.draws_done.load(Ordering::Relaxed) {
+                if let Err(error) =
+                    render_one(&mut renderer, &mut pool, &mut stamper, shared, clock)
+                {
+                    *shared.fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                }
+                shared.draws_done.store(asked, Ordering::Release);
             }
         }
     }
@@ -1217,6 +1234,23 @@ impl MpvBackend {
     #[cfg(test)]
     pub fn seeking(&mut self) -> bool {
         self.jump != Jump::Done || self.mpv.flag(c"seeking").unwrap_or(false)
+    }
+
+    /// Has the render thread draw the current picture of mpv once more, after whatever waits
+    /// to be rendered. For a test that needs the picture of now: the one in the slot may be
+    /// that of the jump before, however long mpv has been there.
+    #[cfg(test)]
+    pub fn draw_again(&self) -> u64 {
+        let ask = self.shared.draws_asked.fetch_add(1, Ordering::AcqRel) + 1;
+        self.waker.wake();
+        ask
+    }
+
+    /// Whether the draw `ask` is done: what [`VideoBackend::next_frame`] gives from now on is
+    /// that picture or a later one.
+    #[cfg(test)]
+    pub fn drawn(&self, ask: u64) -> bool {
+        self.shared.draws_done.load(Ordering::Acquire) >= ask
     }
 
     /// Where mpv is in the file, in milliseconds: the time of the frame it
