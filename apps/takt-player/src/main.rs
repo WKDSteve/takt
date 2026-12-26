@@ -9,7 +9,7 @@
 //! playlist it starts with, and `--start=<time>` or `film.mkv#t=<time>` says
 //! where the first one starts (`start_at`). `--reuse-window` gives them to the
 //! window that is open already (`handover`). `--headless` runs the measuring loop of Phase 0
-//! without a window instead.
+//! without a window instead. `--help` or `-h` lists the switches (`help`).
 //!
 //! For the test picture, sound goes to the default output device
 //! (`takt-audio`, cpal) and drives the audio master clock; without a device,
@@ -40,6 +40,7 @@ mod cut;
 mod diagnostics;
 mod handover;
 mod headless;
+mod help;
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
@@ -107,6 +108,12 @@ fn run() -> ExitCode {
     console::attach_parent();
     // A panic also goes to the log, and without a console into a message window (`startlog`).
     startlog::install_panic_hook();
+    // `--help`, `-h`: in front of every other switch, so that asking changes nothing (`help`).
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    if help::wanted(&given) {
+        println!("{}", help::USAGE);
+        return ExitCode::SUCCESS;
+    }
     // `--install`, as the first argument: the player puts the release it lies in in place, in this
     // process (`install`).
     #[cfg(windows)]
