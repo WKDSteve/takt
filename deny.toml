@@ -58,6 +58,8 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; accesskit_unix (Linux screen reader) is on zbus 5" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; same path as RUSTSEC-2026-0370" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; same path as RUSTSEC-2026-0370" },
+    # A vulnerability, ignored until 2027-01-31 (task tasks-desktop/zbus-6-in-den-tauri-plugins-ausnahmen-in-deny-toml-entfernen).
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5, Linux only, local denial of service; until 2027-01-31, approved by the owner" },
     { id = "RUSTSEC-2024-0436", reason = "paste: a proc-macro at build time of metal, the macOS backend of wgpu 27" },
 ]
 
