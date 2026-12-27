@@ -3169,7 +3169,9 @@ mod tests {
         backend.open_timeout = OPEN_TIMEOUT;
         backend.open(&Source::file(clip())).unwrap();
         let mut frames = 0;
-        passes(&mut backend, Duration::from_secs(2), |_, _| {
+        // The pass ends at the third frame; the budget only ends a run that does
+        // not play (one frame in 2 s on a busy machine).
+        passes(&mut backend, Duration::from_secs(10), |_, _| {
             frames += 1;
             frames < 3
         });
@@ -3375,12 +3377,22 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         assert!(opening.poll_open().is_none(), "still opening");
+        // A drop that waited for the source would take as long as the core
+        // waits for it. The limit below only has to be well under that: the
+        // drop itself joins the threads and ends the core, which took 727 ms
+        // once on a busy machine.
+        let waits = opening.mpv.string(c"network-timeout").unwrap();
+        let waits: f64 = waits.parse().unwrap();
+        assert!(
+            waits >= 30.0,
+            "the core gives a silent source up after {waits} s"
+        );
         let before = Instant::now();
         drop(opening);
         let took = before.elapsed();
         // For the task and docs/reviews/phase-0.md (`--nocapture`).
         println!("dropping a backend that opens: {took:?}");
-        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
         drop(slow);
     }
 
