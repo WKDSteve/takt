@@ -146,6 +146,57 @@ return {
                 env = { TAKT_AUDIO = "sim" },
                 window = "Takt",
             },
+            -- The test picture with TEMP in the folder of the run: the file F4 writes goes with it.
+            ["takt-diagnostics"] = {
+                build = { "python", "scripts/build-sheet-app.py", "plain" },
+                run = { "target/sheets-plain/debug/takt-player.exe" },
+                env = { TAKT_AUDIO = "sim", TEMP = "${temp}", TMP = "${temp}" },
+                window = "Takt",
+            },
+            -- A playlist file, a folder and a film with chapters, through libmpv.
+            ["takt-playlist-file"] = {
+                build = { "python", "scripts/build-sheet-app.py", "mpv" },
+                prepare = { "python", "scripts/sheet-prepare.py", "list", "${temp}" },
+                run = { "target/sheets-mpv/debug/takt-player.exe", "${temp}/list.m3u" },
+                env = { TAKT_AUDIO = "sim" },
+                window = "Takt",
+            },
+            ["takt-folder"] = {
+                build = { "python", "scripts/build-sheet-app.py", "mpv" },
+                prepare = { "python", "scripts/sheet-prepare.py", "folder", "${temp}" },
+                run = { "target/sheets-mpv/debug/takt-player.exe", "${temp}/media" },
+                env = { TAKT_AUDIO = "sim" },
+                window = "Takt",
+            },
+            ["takt-chapters"] = {
+                build = { "python", "scripts/build-sheet-app.py", "mpv" },
+                prepare = { "python", "scripts/sheet-prepare.py", "chapters", "${temp}" },
+                run = { "target/sheets-mpv/debug/takt-player.exe", "--start=40", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim" },
+                window = "Takt",
+            },
+            ["takt-mpv-hdr10"] = {
+                build = { "python", "scripts/build-sheet-app.py", "mpv" },
+                prepare = { "python", "scripts/sheet-prepare.py", "hdr10", "${temp}" },
+                run = { "target/sheets-mpv/debug/takt-player.exe", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim" },
+                window = "Takt",
+            },
+            -- The own pipeline with a gray clip of the tests, then a film it can show.
+            ["takt-own-gray"] = {
+                build = { "python", "scripts/build-sheet-app.py", "own" },
+                prepare = { "python", "scripts/sheet-prepare.py", "film", "${temp}" },
+                run = { "target/sheets-own/debug/takt-player.exe", "apps/takt-player/tests/data/decode-hevc-gray.mp4", "${temp}/film.mkv" },
+                env = { TAKT_AUDIO = "sim", TAKT_PIPELINE = "own" },
+                window = "Takt",
+            },
+            -- `--ai-null`: takt-ai-null is built beside the player.
+            ["takt-ai-null"] = {
+                build = { "python", "scripts/build-sheet-app.py", "ai" },
+                run = { "target/sheets-plain/debug/takt-player.exe", "--ai-null", "--overlay" },
+                env = { TAKT_AUDIO = "sim" },
+                window = "Takt",
+            },
         },
     },
 }

@@ -26,6 +26,13 @@ return {
         { expect = { name = "1 (deu)" } },
         { expect = { name = "2 (eng)" } },
         { shot = "subtitles" },
+        { click = "3 (srt)", note = "the list closes" },
+        { press = "z", note = "z: 100 ms earlier" },
+        { wait = { contains = "subtitles: 100 ms earlier" } },
+        { press = "x", note = "x: back to the times of the file" },
+        { wait = { contains = "subtitles: as the file says" } },
+        { press = "x", note = "x: 100 ms later" },
+        { wait = { contains = "subtitles: 100 ms later" } },
     },
     judge = {
         "in the picture audio: the list of the sound tracks open (off, 1) with 1 marked",

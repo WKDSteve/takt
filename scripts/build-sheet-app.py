@@ -5,6 +5,7 @@
     python scripts/build-sheet-app.py mpv     # app `takt-file`: with libmpv, into target/sheets-mpv
     python scripts/build-sheet-app.py plain   # app `takt-test-picture`: without libmpv, into target/sheets-plain
     python scripts/build-sheet-app.py own     # app `takt-own-pipeline`: with libmpv and FFmpeg, into target/sheets-own
+    python scripts/build-sheet-app.py ai      # app `takt-ai-null`: as plain, with takt-ai-null beside the player
 
 `mpv`: `cargo build -p takt-player --locked` with TAKT_LIBMPV_DIR (docs/BUILD.md), and libmpv-2.dll copied next to the
 program: the sheet starts the program itself (the driver finds the window by its process), so the DLL cannot come from
@@ -39,13 +40,17 @@ def cargo(target, env, packages=("takt-player",)):
     return done.returncode == 0
 
 
-def plain():
+def plain(packages=("takt-player",)):
     env = {k: v for k, v in os.environ.items() if k not in ("TAKT_LIBMPV_DIR", "FFMPEG_DIR")}
     target = ROOT / "target" / "sheets-plain"
-    if not cargo(target, env):
+    if not cargo(target, env, packages):
         return 1
     print(target / "debug" / "takt-player.exe")
     return 0
+
+
+def ai():
+    return plain(("takt-player", "takt-ai"))
 
 
 def mpv():
@@ -93,9 +98,9 @@ def own():
 
 
 def main():
-    kinds = {"mpv": mpv, "plain": plain, "own": own}
+    kinds = {"mpv": mpv, "plain": plain, "own": own, "ai": ai}
     if len(sys.argv) != 2 or sys.argv[1] not in kinds:
-        print("usage: build-sheet-app.py mpv|plain|own", file=sys.stderr)
+        print("usage: build-sheet-app.py mpv|plain|own|ai", file=sys.stderr)
         return 2
     return kinds[sys.argv[1]]()
 
