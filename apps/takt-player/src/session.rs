@@ -2123,15 +2123,17 @@ mod tests {
     /// Passes of 4 ms until the clock has reached `millis`. It does not run backwards on the
     /// way, but for what the thread in the place of a device is late with a callback on a
     /// loaded machine: the clock reckons on for up to 20 ms and is set to where the device is
-    /// when the callback comes.
+    /// when the callback comes. A failure names the line of the call and the state of the sound.
     #[cfg(takt_ffmpeg)]
+    #[track_caller]
     fn played_to(session: &mut Session, millis: i64) {
         let asked = std::time::Instant::now();
         let mut last = session.now_millis();
         while last < millis {
             assert!(
                 asked.elapsed() < std::time::Duration::from_secs(5),
-                "the clock stands at {last} ms, waiting for {millis}"
+                "the clock stands at {last} ms, waiting for {millis}; {}",
+                session.audio_line()
             );
             let _ = session.next_frame().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(4));
