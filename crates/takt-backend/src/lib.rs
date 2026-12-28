@@ -23,6 +23,7 @@
 
 mod null;
 mod scheduler;
+mod scrub;
 
 use std::ops::Range;
 
@@ -30,6 +31,7 @@ use takt_core::{ColorDescription, FrameMeta, Rational, Source, Timestamp};
 
 pub use null::{NullBackend, Pattern};
 pub use scheduler::{Presentation, Scheduler, SchedulerStats};
+pub use scrub::ScrubCache;
 
 /// Was ein Backend ueber die geoeffnete Quelle weiss.
 #[derive(Clone, Debug, PartialEq, Eq)]
