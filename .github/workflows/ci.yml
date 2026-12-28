@@ -182,6 +182,8 @@ jobs:
       - name: Test des Lastlaufs (load.yml)
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p "test_load_test.py"
+      - name: Rolling-Build ohne macOS
+        run: python3 -m unittest discover -s scripts -p "test_rolling_files.py"
       - name: Jede uses-Zeile per SHA gepinnt (NREL-03)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-action-pins.py

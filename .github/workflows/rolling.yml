@@ -11,7 +11,8 @@
 #   SHA256SUMS                the checksums of the files
 #
 # Runs on the hosted runners (takt is public and has no runner of its own, unlike pult). Windows and Linux must
-# build for the pre-release to move, and so must macOS (it was `experimental` until it had been green in ten runs in
+# build for the pre-release to move, and so must macOS (but for a Mac GitHub did not have, see scripts/rolling-files.py;
+# it was `experimental` until it had been green in ten runs in
 # a row; there is no test device, the build is only known to compile and to answer `--keys`). The Linux and macOS
 # archives are scripts/package-release.py, their install scripts scripts/install.sh and uninstall.sh (appkit's own install.sh is for a single program or an AppImage,
 # takt is a payload of several files, like its Windows zip). appkit is public and read without credentials.
@@ -157,6 +158,9 @@ jobs:
   # commit.
   publish:
     needs: [prepare, build]
+    # A failed leg makes the result of build `failure` and stops here; a cancelled one leaves its file missing, and
+    # the step "Which files go up" stops publish then, unless it is the Mac job that never got a runner.
+    if: ${{ !cancelled() && needs.prepare.outputs.current == 'true' && needs.build.result != 'failure' }}
     # Never cancelled once running (see above); a newer publish waits for this one.
     concurrency:
       group: rolling-publish
@@ -203,17 +207,27 @@ jobs:
           pattern: rolling-*
           path: dist
           merge-multiple: true
-      # All three archives are required: a run whose macOS build failed does not move the pre-release.
-      - name: Which files are there
+      # Windows and Linux are required. macOS is too, unless GitHub never gave its job a runner
+      # (scripts/rolling-files.py reads that from the jobs of this run, which anybody may read on a public repository):
+      # then the build goes up without a macOS file, the page says so, and publish takes the earlier one off.
+      - name: Which files go up
         id: files
         if: ${{ steps.tip.outputs.current == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           ls -la dist
           test -f dist/takt-windows-x86_64.zip
           test -f dist/takt-linux-x86_64.tar.gz
-          test -f dist/takt-macos-aarch64.tar.gz
-          echo "count=3" >> "$GITHUB_OUTPUT"
+          if [ -f dist/takt-macos-aarch64.tar.gz ]; then
+            echo "expect=3" >> "$GITHUB_OUTPUT"
+            cp .github/rolling-notes.md rolling-notes.md
+          else
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+            python scripts/rolling-files.py --dist dist --notes .github/rolling-notes.md --notes-out rolling-notes.md \
+              < jobs.json >> "$GITHUB_OUTPUT"
+          fi
       - if: ${{ steps.tip.outputs.current == 'true' }}
         uses: WKDSteve/appkit/release-kit/publish@7c0dc5c44e4841179970e62a90e498bfa3ed7664 # v0.123.0
         with:
@@ -221,6 +235,6 @@ jobs:
           tag: latest
           sha: ${{ needs.prepare.outputs.sha }}
           files: dist
-          expect: ${{ steps.files.outputs.count }}
+          expect: ${{ steps.files.outputs.expect }}
           app: takt
-          notes-file: .github/rolling-notes.md
+          notes-file: rolling-notes.md
