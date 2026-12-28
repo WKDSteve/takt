@@ -38,4 +38,24 @@ return {
         title = "A file that cannot play is named in the bar once, and the next entry of the playlist plays",
         docs = "docs/PHASE-0.md",
     },
+    {
+        id = "takt.window-diagnostics",
+        title = "F4 saves the diagnostics to a file and the clipboard, ? lists the keys",
+        docs = "docs/KEYS.md",
+    },
+    {
+        id = "takt.window-playlist",
+        title = "A folder or a playlist file becomes the playlist, and F8 shows it with what was skipped",
+        docs = "docs/KEYS.md",
+    },
+    {
+        id = "takt.window-chapters",
+        title = "A film starts at the time asked for, and the chapters beside it can be chosen and stepped through",
+        docs = "docs/KAPITEL.md",
+    },
+    {
+        id = "takt.window-ai-null",
+        title = "The AI service without a model reports its dummy job in the diagnostic overlay",
+        docs = "docs/AI-PROTOCOL.md",
+    },
 }
