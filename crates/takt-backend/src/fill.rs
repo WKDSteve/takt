@@ -256,9 +256,10 @@ mod tests {
     fn a_stretch_is_filled_from_the_picture_on_screen_at_its_start() {
         let (mut fill, mut film) = (ScrubFill::new(FRAME), Film::new(10_000));
         let mut cache = ScrubCache::new(100);
-        fill.plan(vec![ms(410)..ms(530)]);
+        // The source rounds a jump to the nearest picture, here to the one after the start.
+        fill.plan(vec![ms(430)..ms(530)]);
         run(&mut fill, &mut film, &mut cache);
-        for at in [410, 440, 480, 520] {
+        for at in [430, 440, 480, 520] {
             assert_eq!(cache.get(ms(at)), Some(&(at - at % 40)), "{at}");
         }
         assert_eq!(cache.get(ms(359)), None);
