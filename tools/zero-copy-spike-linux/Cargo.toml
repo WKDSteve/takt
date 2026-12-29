@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Spike takt/spike-zero-copy-linux-vulkan-import: can the wgpu of the workspace import a picture a VA-API decoder
+# wrote (as a DMA-BUF) on its Vulkan backend, without a detour through system memory? Its own workspace, no member
+# of Takt's.
+[package]
+name = "zero-copy-spike-linux"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The versions Cargo.lock of the workspace pins (eframe/egui-wgpu 0.33): the question is about exactly these.
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+# Pinned as well: Cargo.lock of a tool is not committed, and the answer is about these patch versions.
+wgpu-core = { version = "=27.0.3", default-features = false }
+wgpu-hal = { version = "=27.0.4", default-features = false }
+# The `ash` wgpu-hal 27 is built against: the import runs on the device of wgpu. Only here, not in a workspace crate.
+ash = "=0.38.0"
+libc = "0.2"
+# The messages of wgpu, and through it those of the Vulkan validation layer.
+log = "0.4"
+
+[build-dependencies]
+cc = "1"
