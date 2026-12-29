@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod fill;
 mod null;
 mod scheduler;
 mod scrub;
@@ -29,6 +30,7 @@ use std::ops::Range;
 
 use takt_core::{ColorDescription, FrameMeta, Rational, Source, Timestamp};
 
+pub use fill::{ScrubFill, Step};
 pub use null::{NullBackend, Pattern};
 pub use scheduler::{Presentation, Scheduler, SchedulerStats};
 pub use scrub::ScrubCache;
