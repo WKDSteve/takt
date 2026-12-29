@@ -244,8 +244,9 @@ Maschine ruhig ist (CPU-Last zehn Sekunden lang höchstens 10 %).
 
 ## Was fehlt
 
-- Import unter Linux (Vulkan, DMA-BUF) und macOS (IOSurface, Metal): `takt/spike-zero-copy-linux-vulkan-import`.
-  Dort liefert ein Decoder bis dahin Frames im Systemspeicher.
+- Import unter Linux (Vulkan, DMA-BUF) und macOS (IOSurface, Metal). Dort liefert ein Decoder bis dahin Frames im
+  Systemspeicher. Für Linux zeigt ein Prototyp, dass und wie es geht
+  ([reviews/phase-1.md](reviews/phase-1.md#zero-copy-unter-linux-2026-12-29)).
 - Der Hardware-Decoder selbst (`takt/hardware-decode-vulkan-video-d3d`) und D3D12VA ohne Kopie.
 - HDR-Ausgabe (ein Ziel, das selbst HDR ist), Metadaten, die mit dem Bild wechseln (HDR10+, Dolby Vision),
   Farbmanagement des Bildschirms (ICC), Skalierer besser als bilinear.

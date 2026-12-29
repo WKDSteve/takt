@@ -21,6 +21,7 @@ Performance-Grenzen? Welche Angriffsfläche ist neu entstanden? Dazu kommt die G
     - [Bildgleichheit gegen libmpv](#bildgleichheit-gegen-libmpv)
     - [HDR10 gegen mpv (2026-12-23)](#hdr10-gegen-mpv-2026-12-23)
     - [Zero-Copy-Spike (2026-11-17)](#zero-copy-spike-2026-11-17)
+    - [Zero-Copy unter Linux (2026-12-29)](#zero-copy-unter-linux-2026-12-29)
     - [Compositing in takt-gpu (2026-11-17)](#compositing-in-takt-gpu-2026-11-17)
     - [A/V-Versatz der eigenen Pipeline (2026-12-24)](#av-versatz-der-eigenen-pipeline-2026-12-24)
     - [Timing und CPU-Last der eigenen Pipeline (2026-12-25)](#timing-und-cpu-last-der-eigenen-pipeline-2026-12-25)
@@ -296,9 +297,56 @@ Prototyp liegt beim 0,5- bis 0,7-fachen, mit viel weniger Arbeit als ein Player)
 Drei- bis Fünffache und schafft 4K60 nicht mehr in Echtzeit. Die Messlatte des Gates bleibt die ganze Pipeline
 über einen Film.
 
-Nicht gemessen: Linux, Vulkan (auch Vulkan Video), macOS, Intel- und AMD-Grafik, Frame-Timing, 1080p H.264.
+Nicht gemessen: Linux, Vulkan (auch Vulkan Video), macOS, Intel- und AMD-Grafik, Frame-Timing, 1080p H.264. Linux mit
+Intel-Grafik ist seit dem 2026-12-29 gemessen, siehe [unten](#zero-copy-unter-linux-2026-12-29).
 Nebenbefund: D3D12VA von FFmpeg 9.0.2 scheitert auf dieser Maschine an `hevc_nvenc`-Material in 3840x2160
 (`hardware accelerator failed to decode picture`), D3D11VA spielt dieselbe Datei.
+
+### Zero-Copy unter Linux (2026-12-29)
+
+`takt/spike-zero-copy-linux-vulkan-import`, Prototyp [`tools/zero-copy-spike-linux/`](../../tools/zero-copy-spike-linux/README.md):
+dasselbe wgpu nimmt auf Vulkan ein mit VA-API dekodiertes Bild ohne Kopie an. Die DMA-BUFs der Decoder-Oberfläche
+werden mit `ash` auf dem Gerät von wgpu zu einem `VkImage` mit DRM-Modifier, das `vulkan::Device::texture_from_raw`
+einhüllt; die Extensions dafür kommen über `open_with_callback` dazu. Das Bild ist byte-gleich zum CPU-Kopierweg,
+verglichen für jedes von mindestens 300 Bildern: H.264 und HEVC 8 bit in 3840x2160, 1920x1080 und 1366x766. Der
+Validation-Layer (1.3.275, mit Synchronisationsprüfung) meldet über 120 Bilder je Clip nichts; dieser alte Layer braucht
+dafür den Stellvertreter für den Treiber aus `compat/` (README des Prototyps), sonst stürzt er ab.
+
+Hardware: i5-6400T (4 Kerne), Intel HD Graphics 530, Mesa 25.2.8 (ANV), iHD 24.1.0, FFmpeg 9.0.2. 1200 Bilder je Lauf,
+drei verschränkte Durchgänge, Median (kleinster bis größter Wert). CPU-Last in Prozent eines Kerns über die ganze
+Prozesszeit, kopflos. Der Desktop lief weiter und brauchte daneben 25 bis 87 % eines Kerns.
+
+| Datei | Pfad | CPU-Last bei 60 fps | Bildzeit bei 60 fps, p50 / p99 | Höchste Rate |
+|---|---|---|---|---|
+| 4K H.264 | Prototyp, ohne Kopie | 12,8 % (12,5 bis 13,0) | 9,7 / 14,4 ms | 116 fps (116 bis 117) |
+| 4K H.264 | Prototyp, CPU-Kopierweg | 72,6 % (72,3 bis 73,3), hält 60 fps nicht | 50,4 / 59,1 ms | 19,5 fps (19,4 bis 19,7) |
+| 4K H.264 | `ffmpeg`, nur dekodieren | 9,6 % (9,6 bis 9,7) | | 208 fps (206 bis 208) |
+| 4K HEVC | Prototyp, ohne Kopie | 12,6 % (12,4 bis 12,9) | 5,4 / 12,8 ms | 116 fps (113 bis 116) |
+| 4K HEVC | Prototyp, CPU-Kopierweg | 71,9 % (71,7 bis 71,9), hält 60 fps nicht | 52,2 / 62,5 ms | 19,4 fps (19,2 bis 19,4) |
+| 4K HEVC | `ffmpeg`, nur dekodieren | 9,2 % (9,1 bis 9,4) | | 159 fps (158 bis 160) |
+| 1080p H.264 | Prototyp, ohne Kopie | 10,2 % (10,1 bis 10,3) | 2,8 / 7,1 ms | 470 fps (464 bis 471) |
+| 1080p H.264 | Prototyp, CPU-Kopierweg | 55,5 % (55,3 bis 56,3) | 15,0 / 23,0 ms | 69 fps (69 bis 70) |
+| 1080p H.264 | `ffmpeg`, nur dekodieren | 7,3 % (6,9 bis 7,4) | | 642 fps (638 bis 646) |
+| 1080p HEVC | Prototyp, ohne Kopie | 10,0 % (10,0 bis 10,5) | 2,9 / 7,1 ms | 398 fps (396 bis 401) |
+| 1080p HEVC | Prototyp, CPU-Kopierweg | 56,5 % (55,9 bis 56,7) | 12,9 / 20,3 ms | 72 fps (70 bis 73) |
+| 1080p HEVC | `ffmpeg`, nur dekodieren | 6,9 % (6,7 bis 7,0) | | 550 fps (546 bis 551) |
+
+Was der Import in `takt-gpu` beachten muss, am Gerät geprüft:
+
+- **Auf den Decoder muss jemand warten.** Vulkan tut es hier nicht von selbst: ohne Wartepunkt waren bei 4K H.264 299 von
+  300 Bildern falsch. Es genügt `vaSyncSurface` oder, ohne den Thread anzuhalten, der Zaun des DMA-BUF als Semaphor.
+  `av_hwframe_map` ruft `vaSyncSurface` selbst; wer die Importe je Oberfläche behält, ruft es nicht mehr je Bild.
+- **Der Übergang aus `VK_IMAGE_LAYOUT_UNDEFINED`**, den wgpu bei importierten Texturen macht, hat den Inhalt hier nie
+  verändert (Modifier `Y_TILED`, ohne Kompression). Zugesichert ist das nicht. Der Prototyp lässt wgpu den Übergang
+  machen, bevor der Decoder schreibt, und holt und gibt die Bilder danach mit eigenen Barrieren
+  (`VK_QUEUE_FAMILY_FOREIGN_EXT`).
+- **Rohe Befehle gehören in einen eigenen Encoder.** wgpu-core 27 zeichnet die Befehle eines Encoders erst in `finish`
+  auf, `as_hal_mut` sofort: eine Barriere hinter dem Zeichnen landet sonst davor.
+- **Je Ebene ein Bild** (`R8Unorm`, `Rg8Unorm`) statt eines `NV12`-Bilds: es geht auch mit getrennten Objekten (ANV
+  bietet `DISJOINT` für DRM-Modifier nicht an), und der Layer beanstandet beim `NV12`-Bild die Formate der Ebenen.
+
+Nicht gemessen: Vulkan Video (der Treiber hat es nicht), mpv (nicht installiert), AMD, der Kerneltreiber `xe`, 10 bit,
+komprimierte Modifier, ein Fenster.
 
 ### Compositing in takt-gpu (2026-11-17)
 
@@ -741,8 +789,8 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
     ([GPU.md](../GPU.md#ein-zaun-der-nie-kommt)). Offen bleibt der Preis: eine Quelle, die jedes Bild knapp vor der
     Frist signalisiert, bremst das Fenster.
 16. **Der Import ist nur unter Windows auf DX12 umgesetzt und nur auf einer Nvidia-Karte und WARP geprüft.**
-    Intel und AMD (`takt/takt-gpu-import-texture-array-und-andere-grafikkarten`) und Linux/macOS
-    (`takt/spike-zero-copy-linux-vulkan-import`) stehen aus. Der Texture-Array-Modus eines Decoders ist seit dem
+    Intel und AMD (`takt/takt-gpu-import-texture-array-und-andere-grafikkarten`) und macOS stehen aus. Für Linux gibt es
+    einen gemessenen Prototyp ([oben](#zero-copy-unter-linux-2026-12-29)), in `takt-gpu` noch nichts. Der Texture-Array-Modus eines Decoders ist seit dem
     2026-12-22 geprüft: Bilder aus beiden Scheiben eines geteilten Arrays, NV12 und P010
     ([GPU.md](../GPU.md#fremde-texturen-importieren)).
 17. **Tonemapping ohne Metadaten** (erledigt am 2026-12-23, `takt/takt-gpu-hdr-metadaten-und-chroma-lage`): `FrameMeta`
@@ -778,7 +826,7 @@ Die Naht zwischen Decoder und GPU ([GPU.md](../GPU.md)) nimmt Daten an, die aus 
 | 2026-11-17: das `SoftwareBackend` positioniert in beiden Modi frame-genau | Die Uhr des Aufrufers steht am Ziel, nicht am Keyframe; Bilder vor dem Ziel werden gezählt und nicht kopiert. Preis: bei langen GOPs dekodiert ein Sprung bis zu einer GOP | ja, wenn ein Modus „zum Keyframe“ mit eigener Uhr gebraucht wird |
 | 2026-11-17: nach dem Umschalten der Pipeline geht die Datei frame-genau weiter | Ein Sprung zum Keyframe davor würde eine lange GOP um Sekunden zurückwerfen (gemessen am Testclip mit Keyframes alle 4 s) | ja |
 | 2026-11-17: die Bildgleichheit wird an angehaltenem libmpv mit exakten Sprüngen gemessen, nicht im Lauf | Im Lauf stempelt das `MpvBackend` mit der Position beim Rendern; unter Last ist das die Zeit eines Nachbarn, und ein Test, der davon abhängt, ist ein Lasttest | ja |
-| `takt-gpu` bleibt auf wgpu; fremde Texturen kommen über wgpu-hal-Interop herein, nicht über `ash` direkt (2026-11-17, Empfehlung des Zero-Copy-Spikes) | Auf Windows gemessen: Import ohne CPU-Kopie gelingt mit dem gelockten wgpu 27.0.1, NV12 und P010, ohne Fork. Für Linux nach Quelltext von wgpu-hal 27.0.4 erwartbar (`vulkan::Device::texture_from_raw`), dort mit eigenem `ash`-Code für den DMA-BUF-Import auf dem Gerät von wgpu; nicht gemessen | Ja: zeigt der Linux-Prototyp eine Sackgasse (Layout importierter Bilder, Vulkan-Video-Queues), gilt „Neu bewerten“ aus der Technologie-Tabelle des KONZEPTs |
+| `takt-gpu` bleibt auf wgpu; fremde Texturen kommen über wgpu-hal-Interop herein, nicht über `ash` direkt (2026-11-17, Empfehlung des Zero-Copy-Spikes) | Auf Windows gemessen: Import ohne CPU-Kopie gelingt mit dem gelockten wgpu 27.0.1, NV12 und P010, ohne Fork. Unter Linux seit 2026-12-29 mit VA-API auf Intel-Grafik ebenso gemessen (`vulkan::Device::texture_from_raw`), dort mit eigenem `ash`-Code für den DMA-BUF-Import, die Barrieren und das Warten auf dem Gerät von wgpu | Ja: zeigt Vulkan Video (Nvidia, nicht gemessen) eine Sackgasse bei den Queues, gilt „Neu bewerten“ aus der Technologie-Tabelle des KONZEPTs |
 | Windows: D3D11VA mit geteilter Textur (`OpenSharedHandle`, eine GPU-Kopie) als erster Hardware-Weg, D3D12VA direkt (keine Kopie) als spätere Optimierung (2026-11-17, Empfehlung des Spikes) | Gleiche CPU-Last wie der direkte Weg, aber Decoder und Renderer teilen keinen Zustand an Referenzbildern, und FFmpegs D3D11VA spielt Material, an dem sein D3D12VA hier scheitert | Ja, hinter der Schnittstelle von `takt-decode` |
 | `GpuFrame` trägt eine `wgpu::Texture` (NV12/P010, zwei Ebenen-Views) plus sichtbare Größe, Bereitschaftssignal und Rückgabe-Guard; der CPU-Puffer bleibt die zweite Variante (2026-11-17, Vorschlag des Spikes für `takt-gpu`) | Beide Wege enden im selben Shader und Bind-Group-Layout; das wgpu-Gerät entsteht vor dem Decoder und braucht `TEXTURE_FORMAT_NV12` und `TEXTURE_FORMAT_P010` | Ja, bis `takt-gpu` die Schnittstelle festschreibt |
 | 2026-11-17: ein Shader (`layer.wgsl`) für alle Formate statt je einem für NV12 und `rgb0`; die Umrechnung reist als affine Matrix im Uniform | Zwei und drei Ebenen, 8 und 10 bit, limited und full, drei Matrizen und vier Transferpfade wären sonst ein Dutzend Shader; die CPU-Referenz (`colour.rs`) rechnet dieselbe Matrix, also gibt es eine Quelle der Zahlen | ja |
