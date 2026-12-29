@@ -1870,6 +1870,11 @@ mod tests {
         Session::silent(Arc::new(SystemMonotonic::new()))
     }
 
+    /// How long a test waits for something that stands still before it calls it hung. Far
+    /// above what a loaded machine needs, and above the helper's own limit for an open, so
+    /// that the helper's word is the one a failure shows.
+    const HUNG: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// Passes of 4 ms, as the window makes them, until the open has ended.
     fn opened(session: &mut Session) -> Result<(), String> {
         let asked = std::time::Instant::now();
@@ -1877,10 +1882,7 @@ mod tests {
             if let Some(ended) = session.poll_open() {
                 return ended;
             }
-            assert!(
-                asked.elapsed() < std::time::Duration::from_secs(15),
-                "the open never ended"
-            );
+            assert!(asked.elapsed() < HUNG, "the open never ended");
             let _ = session.next_frame();
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
@@ -2123,15 +2125,17 @@ mod tests {
     /// Passes of 4 ms until the clock has reached `millis`. It does not run backwards on the
     /// way, but for what the thread in the place of a device is late with a callback on a
     /// loaded machine: the clock reckons on for up to 20 ms and is set to where the device is
-    /// when the callback comes. A failure names the line of the call and the state of the sound.
+    /// when the callback comes. There is no limit for the whole wait, only for a clock that
+    /// does not move: how far a loaded machine gets in a given time says nothing. A failure
+    /// names the line of the call and the state of the sound.
     #[cfg(takt_ffmpeg)]
     #[track_caller]
     fn played_to(session: &mut Session, millis: i64) {
-        let asked = std::time::Instant::now();
+        let mut moved = std::time::Instant::now();
         let mut last = session.now_millis();
         while last < millis {
             assert!(
-                asked.elapsed() < std::time::Duration::from_secs(5),
+                moved.elapsed() < HUNG,
                 "the clock stands at {last} ms, waiting for {millis}; {}",
                 session.audio_line()
             );
@@ -2139,8 +2143,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(4));
             let now = session.now_millis();
             assert!(now + 20 >= last, "the clock went back from {last} to {now}");
-            last = last.max(now);
+            if now > last {
+                (moved, last) = (std::time::Instant::now(), now);
+            }
         }
+    }
+
+    /// A wait that takes longer than any fixed limit of a few seconds is no failure while
+    /// the clock moves.
+    #[cfg(takt_ffmpeg)]
+    #[test]
+    fn waiting_for_the_clock_fails_only_when_it_stands_still() {
+        let mut session = session();
+        let from = session.now_millis();
+        played_to(&mut session, from + 5_500);
     }
 
     /// A file with sound: its default track plays through the sound path of the player (here
@@ -2211,7 +2227,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         while !session.is_eof() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert!(started.elapsed() < HUNG, "the end never came");
             let _ = session.next_frame().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
