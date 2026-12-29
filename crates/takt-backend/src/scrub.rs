@@ -10,6 +10,7 @@
 //! texture) is up to the caller, and so is its cost, in any unit (bytes, slots of a decoder).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use takt_core::{Rational, Timestamp};
 
@@ -139,6 +140,93 @@ impl<V> ScrubCache<V> {
         true
     }
 
+    /// What to decode next: the stretches without a picture within `ahead` of the playhead in
+    /// the direction of the scrub and `behind` it on the other side, nearest first and all of
+    /// those ahead before those behind. Each stretch is to be decoded forward, from its start;
+    /// one longer than `piece` comes in pieces, the one nearest the playhead first (a piece of
+    /// zero or less leaves them whole). Nothing is asked for before the time zero.
+    #[must_use]
+    pub fn wanted(
+        &self,
+        ahead: Timestamp,
+        behind: Timestamp,
+        piece: Timestamp,
+    ) -> Vec<Range<Timestamp>> {
+        let (Some(ahead), Some(behind), Some(piece)) = (nanos(ahead), nanos(behind), nanos(piece))
+        else {
+            return Vec::new();
+        };
+        let (before, after) = if self.backwards {
+            (ahead, behind)
+        } else {
+            (behind, ahead)
+        };
+        let head = self.playhead.max(0);
+        let low = head.saturating_sub(before.max(0)).max(0);
+        let high = head.saturating_add(after.max(0));
+        let later = self.pieces(self.gaps(head, high), piece, false);
+        let earlier = self.pieces(self.gaps(low, head), piece, true);
+        let (mut first, second) = if self.backwards {
+            (earlier, later)
+        } else {
+            (later, earlier)
+        };
+        first.extend(second);
+        first
+    }
+
+    /// The stretches of `[from, to)` that no picture covers, in order of time.
+    fn gaps(&self, from: i64, to: i64) -> Vec<Range<i64>> {
+        let mut gaps = Vec::new();
+        // The picture that starts before `from` may reach into the stretch.
+        let mut covered = self
+            .entries
+            .range(..from)
+            .next_back()
+            .map_or(from, |(_, entry)| entry.end.max(from));
+        for (&start, entry) in self.entries.range(from..to) {
+            if start > covered {
+                gaps.push(covered..start);
+            }
+            covered = covered.max(entry.end);
+        }
+        if covered < to {
+            gaps.push(covered..to);
+        }
+        gaps
+    }
+
+    /// Cuts `gaps` into pieces of at most `piece` and orders them from the playhead outwards:
+    /// with `earlier` the gaps lie before it.
+    fn pieces(&self, gaps: Vec<Range<i64>>, piece: i64, earlier: bool) -> Vec<Range<Timestamp>> {
+        let at = |nanos| Timestamp::new(nanos, Rational::NANOS);
+        let mut all = Vec::new();
+        let mut cut = |gap: Range<i64>| {
+            let mut rest = gap;
+            while rest.start < rest.end {
+                let length = if piece > 0 { piece } else { i64::MAX };
+                let next = if earlier {
+                    let from = rest.end.saturating_sub(length).max(rest.start);
+                    let next = from..rest.end;
+                    rest.end = from;
+                    next
+                } else {
+                    let to = rest.start.saturating_add(length).min(rest.end);
+                    let next = rest.start..to;
+                    rest.start = to;
+                    next
+                };
+                all.push(at(next.start)..at(next.end));
+            }
+        };
+        if earlier {
+            gaps.into_iter().rev().for_each(&mut cut);
+        } else {
+            gaps.into_iter().for_each(&mut cut);
+        }
+        all
+    }
+
     /// Forgets every picture, after a change of the track that makes them wrong.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -261,6 +349,61 @@ mod tests {
         let mut cache = ScrubCache::new(2);
         assert!(!cache.insert(ms(0), ms(0), 1, 0));
         assert!(cache.is_empty());
+    }
+
+    fn stretches(cache: &ScrubCache<i64>, ahead: i64, behind: i64, piece: i64) -> Vec<(i64, i64)> {
+        let millis = |at: Timestamp| at.ticks() / 1_000_000;
+        cache
+            .wanted(ms(ahead), ms(behind), ms(piece))
+            .into_iter()
+            .map(|r| (millis(r.start), millis(r.end)))
+            .collect()
+    }
+
+    #[test]
+    fn what_is_wanted_is_ahead_first_then_behind_and_without_what_is_held() {
+        let mut cache = filled(8, &[100, 180]);
+        cache.set_playhead(ms(110));
+        // The picture at the playhead runs to 140, the next one stands from 180 to 220.
+        assert_eq!(
+            stretches(&cache, 200, 50, 0),
+            [(140, 180), (220, 310), (60, 100)]
+        );
+    }
+
+    #[test]
+    fn a_long_stretch_comes_in_pieces_from_the_playhead_outwards() {
+        let mut cache = ScrubCache::<i64>::new(8);
+        cache.set_playhead(ms(100));
+        assert_eq!(
+            stretches(&cache, 100, 100, 40),
+            [
+                (100, 140),
+                (140, 180),
+                (180, 200),
+                (60, 100),
+                (20, 60),
+                (0, 20)
+            ]
+        );
+    }
+
+    #[test]
+    fn backwards_the_earlier_side_is_ahead_and_nothing_is_before_zero() {
+        let mut cache = ScrubCache::<i64>::new(8);
+        cache.set_playhead(ms(500));
+        cache.set_playhead(ms(100));
+        assert_eq!(
+            stretches(&cache, 150, 60, 50),
+            [(50, 100), (0, 50), (100, 150), (150, 160)]
+        );
+    }
+
+    #[test]
+    fn a_stretch_that_is_held_all_over_wants_nothing() {
+        let mut cache = filled(8, &[0, 40, 80]);
+        cache.set_playhead(ms(40));
+        assert_eq!(stretches(&cache, 80, 40, 0), []);
     }
 
     #[test]
