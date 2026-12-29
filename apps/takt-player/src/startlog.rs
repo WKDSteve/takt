@@ -75,14 +75,19 @@ pub fn report(message: &str) {
     show_when_unread(message);
 }
 
-/// What a panic says: where, and its message when it has one.
-fn panic_text(info: &PanicHookInfo<'_>) -> String {
+/// The message of a panic, if it has one.
+fn panic_message<'a>(info: &'a PanicHookInfo<'_>) -> &'a str {
     let payload = info.payload();
-    let what = payload
+    payload
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("(no message)");
+        .unwrap_or("(no message)")
+}
+
+/// What a panic says: where, and its message when it has one.
+fn panic_text(info: &PanicHookInfo<'_>) -> String {
+    let what = panic_message(info);
     match info.location() {
         Some(at) => format!("panic at {}:{}: {what}", at.file(), at.line()),
         None => format!("panic: {what}"),
@@ -90,14 +95,25 @@ fn panic_text(info: &PanicHookInfo<'_>) -> String {
 }
 
 /// Lets every panic go to the log as well, after the default hook has written it to stderr. A
-/// panic of the main thread is shown in a message window when nobody reads stderr: the process
+/// panic of the main thread, which calls this, is shown in a message window when nobody reads stderr: the process
 /// ends with it, and nothing else would tell.
+///
+/// A panic of the main thread over a lost GPU device ends the process right here, with its reason
+/// and the exit code 1: to unwind would drop the surface with its picture still in it, a second
+/// panic that aborts the process.
 pub fn install_panic_hook() {
     let default = std::panic::take_hook();
+    let main_thread = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
-        default(info);
+        let main = std::thread::current().id() == main_thread;
         // A panic after the GPU device was lost (egui-wgpu draws on it once more) is that loss.
-        let text = match crate::render::loss::recorded() {
+        let lost = crate::render::loss::behind_panic(panic_message(info));
+        if let (true, Some(reason)) = (main, lost) {
+            crate::render::loss::tell(&crate::render::loss::ending_text(reason));
+            std::process::exit(1);
+        }
+        default(info);
+        let text = match lost {
             Some(reason) => format!(
                 "{}; {}",
                 crate::render::loss::ending_text(reason),
@@ -108,7 +124,7 @@ pub fn install_panic_hook() {
         if let Some(log) = path() {
             record_at(&log, &text);
         }
-        if std::thread::current().name() == Some("main") {
+        if main {
             show_when_unread(&format!("takt-player stopped: {text}"));
         }
     }));
@@ -174,6 +190,48 @@ mod tests {
             !needs_window(false, true),
             "stderr to a file or a pipe: no click to wait for"
         );
+    }
+
+    /// The hook ends the process, so it runs in one of its own: this test again, with a folder
+    /// for temporary files of its own for the log.
+    #[test]
+    fn a_picture_drawn_on_a_lost_device_ends_the_player_with_the_reason() {
+        const CHILD: &str = "TAKT_TEST_LOSS_IN_A_PICTURE";
+        /// Panics when it is dropped, as the surface with its picture still in it does.
+        struct Surface;
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                panic!("still in use by a SurfaceTexture");
+            }
+        }
+        if std::env::var_os(CHILD).is_some() {
+            install_panic_hook();
+            let _surface = Surface;
+            panic!(
+                "Error in Surface::present: Validation Error\n\nCaused by:\n  Parent device is lost\n"
+            );
+        }
+        let temp = std::env::temp_dir().join(format!("takt-loss-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let name =
+            "startlog::tests::a_picture_drawn_on_a_lost_device_ends_the_player_with_the_reason";
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .envs(["TMP", "TEMP", "TMPDIR"].map(|key| (key, &temp)))
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(temp.join("takt-player.log"));
+        let _ = std::fs::remove_dir_all(&temp);
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert_eq!(done.status.code(), Some(1), "{said}");
+        assert!(said.contains("the GPU device was lost ("), "{said}");
+        assert!(!said.contains("panicked"), "{said}");
+        if cfg!(windows) {
+            let log = log.unwrap();
+            assert!(log.contains("the GPU device was lost ("), "{log}");
+            assert!(!log.contains("panic"), "{log}");
+        }
     }
 
     #[test]

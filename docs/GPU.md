@@ -173,8 +173,11 @@ im nächsten Bild, das etwas zu zeichnen hat, mit einer Panik („Failed to crea
 war unter starker GPU-Last zu sehen. eframe kann für sein Fenster kein neues Gerät anlegen; also endet der Player
 geordnet: er hört den Rückruf von wgpu für ein verlorenes Gerät, zeichnet ab dem nächsten Bild nichts mehr, nennt den
 Grund auf stderr, in `%TEMP%\takt-player.log` (und ohne Konsole in einem Meldungsfenster), schließt das Fenster und
-endet mit Exit-Code 1 (`apps/takt-player/src/render/loss.rs`). Geht das Gerät genau zwischen der App und dem Zeichnen
-desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dann den Verlust mit.
+endet mit Exit-Code 1 (`apps/takt-player/src/render/loss.rs`). Geht das Gerät verloren, während ein Bild unterwegs zum
+Bildschirm ist (meistens, denn dort wartet der Player), gerät wgpu selbst in Panik („Error in Surface::present: … Parent
+device is lost“) oder egui-wgpu, das keinen Zwischenpuffer mehr bekommt, und niemand kann das fangen. Der Panic-Hook
+(`startlog.rs`) erkennt daran den Verlust, nennt denselben Grund und beendet den Prozess dort mit Exit-Code 1; ohne ihn
+bricht eine zweite Panik beim Aufräumen das Programm ab.
 
 ## Tests
 
@@ -192,7 +195,8 @@ desselben Bildes verloren, bleibt es bei der Panik; deren Zeile im Log nennt dan
 | Warten auf einen Zaun mit Frist, einmal je totem Zaun | `src/interop/dx12.rs` | Windows, `cargo test -p takt-gpu` |
 | Ein Zaunwert, der nie kommt: Fehler des Frames, Queue und Lage arbeiten weiter | `tests/gpu.rs`, `import::gpu_a_fence_*` | Windows, auf einem Adapter |
 | Ein verlorenes Gerät: egui-wgpu endet mit einem Mesh in der Panik, der Player zeichnet keins | `apps/takt-player/src/render/loss.rs`, `a_lost_device_*` | auf einem Adapter |
-| Ein verlorenes Gerät im echten Fenster: Fenster schließt von selbst, Exit-Code 1 (der Testschalter `TAKT_TEST_LOSE_DEVICE_AFTER_MS` zerstört das Gerät; die Zeile im Log prüft danach `python scripts/check-device-loss-log.py`) | `TESTS/sheets/device-loss-window.sheet.lua`, `render::loss::test_loss_wait` | privater Rechner, `testing sheets run --all` (noch nicht gelaufen) |
+| Ein verlorenes Gerät im echten Fenster: Fenster schließt von selbst, Exit-Code 1 (der Testschalter `TAKT_TEST_LOSE_DEVICE_AFTER_MS` zerstört das Gerät; die Zeile im Log prüft danach `python scripts/check-device-loss-log.py`) | `TESTS/sheets/device-loss-window.sheet.lua`, `render::loss::test_loss_wait` | privater Rechner, `testing sheets run --all` |
+| Ein verlorenes Gerät mitten im Bild: derselbe Grund und Exit-Code 1 statt eines Abbruchs | `apps/takt-player/src/startlog.rs`, `a_picture_drawn_*` | überall |
 | Der Importweg im echten Fenster | `TESTS/sheets/imported-picture-window.sheet.lua` | privater Rechner, `testing sheets run --all` |
 | Farbbalken als HDR10, HLG und PAL über die eigene Pipeline im Fenster; das Overlay nennt die Farbe des Frames und den Weg (Tonemapping, Gamut) | `TESTS/sheets/colour-{hdr10,hlg,sd}-window.sheet.lua`, Zeile in `session::own_colour_note` | privater Rechner, `testing sheets run --all` (noch nicht gelaufen) |
 

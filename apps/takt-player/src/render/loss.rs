@@ -12,9 +12,10 @@
 //! eframe cannot make a new device for its window, so the player ends: [`DeviceLoss`] hears the
 //! lost callback, and [`EndsOnLoss`] lets the app draw nothing more from the next frame on (egui
 //! has no mesh then, and egui-wgpu asks for no staging buffer), says why on stderr and in the log
-//! (`startlog`), and closes the window. A loss in the moment between the app and the paint of
-//! the same frame still ends in that panic; the panic hook then names the loss as well
-//! ([`recorded`]).
+//! (`startlog`), and closes the window. A loss while a frame is on its way to the screen, which
+//! is most of the time at a display that makes the player wait, is a panic inside wgpu or
+//! egui-wgpu that nothing can catch: the panic hook takes it for the loss it is
+//! ([`behind_panic`]) and ends the player there, with the same reason and exit code.
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -30,6 +31,22 @@ static RECORDED: OnceLock<String> = OnceLock::new();
 #[must_use]
 pub fn recorded() -> Option<&'static str> {
     RECORDED.get().map(String::as_str)
+}
+
+/// What wgpu (a call on a device that is gone) and egui-wgpu (no staging buffer from it) say in
+/// their panics; the lost callback may come only after them.
+const LOST_IN_PANICS: [&str; 2] = ["Parent device is lost", "Failed to create staging buffer"];
+
+/// Why the device was lost, when that is what the panic with `message` is about: a loss heard of
+/// before it, or one the message itself names.
+#[must_use]
+pub fn behind_panic(message: &str) -> Option<&'static str> {
+    loss_or_named(recorded(), message)
+}
+
+fn loss_or_named(recorded: Option<&'static str>, message: &str) -> Option<&'static str> {
+    let named = LOST_IN_PANICS.iter().any(|said| message.contains(said));
+    recorded.or_else(|| named.then_some("while a picture was drawn"))
 }
 
 /// What the lost callback of wgpu says, as one short line.
@@ -139,7 +156,7 @@ pub struct EndsOnLoss<A> {
 }
 
 /// Tells the end on stderr, in the log and, when nobody reads stderr, in a message window.
-fn tell(text: &str) {
+pub fn tell(text: &str) {
     eprintln!("takt-player: {text}");
     crate::startlog::report(text);
 }
@@ -238,6 +255,27 @@ mod tests {
             one_frame(&mut ends),
             (0, true),
             "and so in every frame after"
+        );
+    }
+
+    #[test]
+    fn a_panic_over_a_lost_device_is_that_loss() {
+        let present =
+            "Error in Surface::present: Validation Error\n\nCaused by:\n  Parent device is lost\n";
+        assert_eq!(
+            loss_or_named(None, present),
+            Some("while a picture was drawn")
+        );
+        assert_eq!(loss_or_named(Some("destroyed"), present), Some("destroyed"));
+        assert_eq!(
+            loss_or_named(Some("Out of memory"), "no staging buffer"),
+            Some("Out of memory")
+        );
+        assert_eq!(loss_or_named(None, "index out of bounds"), None);
+        let staging = "Failed to create staging buffer for index data. Index count: 3690.";
+        assert_eq!(
+            loss_or_named(None, staging),
+            Some("while a picture was drawn")
         );
     }
 

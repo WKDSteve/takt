@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-LOST = "the GPU device was lost (destroyed)"
+LOST = "the GPU device was lost ("
 LINE = re.compile(r"(\d+) takt-player \S+: (.*)")
 
 
