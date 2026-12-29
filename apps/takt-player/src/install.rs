@@ -336,6 +336,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// A folder of one test, removed with it.
     struct Scratch(PathBuf);
@@ -375,6 +376,15 @@ mod tests {
         }
     }
 
+    /// The shell of Windows ends the whole process (`0xc0000409` in `ucrtbase.dll`) when
+    /// several threads of it write or read shortcuts at once, each in an apartment of its own.
+    /// The player does that from one thread only; the tests take turns.
+    static SHELL: Mutex<()> = Mutex::new(());
+
+    fn shell() -> MutexGuard<'static, ()> {
+        SHELL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Stands in for the system: shortcuts are real files in the folder of the test, the entry of
     /// Settings > Apps is only remembered. No test writes the registry.
     #[derive(Default)]
@@ -385,6 +395,7 @@ mod tests {
             fs::rename(from, to)
         }
         fn write_shortcut(&mut self, link: &Path, shortcut: &Shortcut) -> Result<(), String> {
+            let _turn = shell();
             Native.write_shortcut(link, shortcut)
         }
         fn read_entry(&mut self, key: &str) -> Option<Entry> {
@@ -474,8 +485,12 @@ mod tests {
         for dir in ["menu", "desk"] {
             // The shell answers with the long form of a temp folder that is named in 8.3 form.
             let link = root.0.join(dir).join("Takt.lnk");
+            let target = {
+                let _turn = shell();
+                appkit_install::shortcut_target(&link).unwrap()
+            };
             assert_eq!(
-                fs::canonicalize(appkit_install::shortcut_target(&link).unwrap()).unwrap(),
+                fs::canonicalize(target).unwrap(),
                 fs::canonicalize(&app).unwrap()
             );
         }
@@ -498,6 +513,30 @@ mod tests {
                 .any(|l| l.starts_with("installed takt 1.2.3+0123456 to ")),
             "{said:?}"
         );
+    }
+
+    /// Threads that come and go, as those of the test harness do, each writing and reading
+    /// shortcuts. Without the turns this ends the test process in many runs.
+    #[test]
+    fn shortcuts_written_from_many_threads_take_turns() {
+        for _ in 0..12 {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    std::thread::spawn(|| {
+                        let (payload, root) = (release(), Scratch::new());
+                        let places = test_places(&root, true);
+                        install_files(&PRODUCT, &payload.0, &places, &mut StandIn::default())
+                            .unwrap();
+                        let _turn = shell();
+                        let link = root.0.join("menu/Takt.lnk");
+                        assert!(appkit_install::shortcut_target(&link).is_some());
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        }
     }
 
     #[test]
