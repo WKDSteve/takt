@@ -186,7 +186,7 @@ dependencies = [
 [[package]]
 name = "appkit-check-start"
 version = "0.0.0"
-source = "git+https://github.com/WKDSteve/appkit?tag=v0.123.0#7c0dc5c44e4841179970e62a90e498bfa3ed7664"
+source = "git+https://github.com/WKDSteve/appkit?tag=v0.127.0#460b53b84928b5d758d4a6b00b0f7c283ed06b4c"
 dependencies = [
  "serde",
  "serde_json",
@@ -196,12 +196,12 @@ dependencies = [
 [[package]]
 name = "appkit-install"
 version = "0.0.0"
-source = "git+https://github.com/WKDSteve/appkit?tag=v0.123.0#7c0dc5c44e4841179970e62a90e498bfa3ed7664"
+source = "git+https://github.com/WKDSteve/appkit?tag=v0.127.0#460b53b84928b5d758d4a6b00b0f7c283ed06b4c"
 
 [[package]]
 name = "appkit-uninstall"
 version = "0.0.0"
-source = "git+https://github.com/WKDSteve/appkit?tag=v0.123.0#7c0dc5c44e4841179970e62a90e498bfa3ed7664"
+source = "git+https://github.com/WKDSteve/appkit?tag=v0.127.0#460b53b84928b5d758d4a6b00b0f7c283ed06b4c"
 
 [[package]]
 name = "arboard"

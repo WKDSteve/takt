@@ -70,7 +70,7 @@ jobs:
       short: ${{ steps.prepare.outputs.short }}
     steps:
       - id: prepare
-        uses: WKDSteve/appkit/release-kit/prepare@7c0dc5c44e4841179970e62a90e498bfa3ed7664 # v0.123.0
+        uses: WKDSteve/appkit/release-kit/prepare@460b53b84928b5d758d4a6b00b0f7c283ed06b4c # v0.127.0
         with:
           sha: ${{ github.event.inputs.sha }}
           channels: latest
@@ -229,7 +229,7 @@ jobs:
               < jobs.json >> "$GITHUB_OUTPUT"
           fi
       - if: ${{ steps.tip.outputs.current == 'true' }}
-        uses: WKDSteve/appkit/release-kit/publish@7c0dc5c44e4841179970e62a90e498bfa3ed7664 # v0.123.0
+        uses: WKDSteve/appkit/release-kit/publish@460b53b84928b5d758d4a6b00b0f7c283ed06b4c # v0.127.0
         with:
           token: ${{ github.token }}
           tag: latest
